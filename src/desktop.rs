@@ -675,6 +675,14 @@ fn get_or_init_desktopd_client(
     client
 }
 
+/// Returns the shared lazy `ManagedDesktopClient` if `lyon-desktopd` is available/configured
+/// (zero startup cost if neither desktop tools nor M6 duplex are used).
+pub(crate) fn shared_desktopd_client(
+) -> Option<std::sync::Arc<lyon_desktop_client::ManagedDesktopClient>> {
+    let cfg = desktopd_ipc_config()?;
+    Some(get_or_init_desktopd_client(cfg))
+}
+
 /// Cleanly shuts down any cached lazy `lyon-desktopd` client & managed daemon (zero leftover process).
 /// Keeps the cached client in place if shutdown fails so a subsequent call can retry cleanup.
 pub fn shutdown_desktopd_client() -> Result<()> {

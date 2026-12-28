@@ -393,21 +393,60 @@ pub fn matches_desktop_event(
     }
 }
 
+pub type RoutineCallback = Arc<
+    dyn Fn(RoutineSpec) -> std::pin::Pin<Box<dyn Future<Output = io::Result<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 struct EngineState {
     closed: bool,
-    shutdown_started: bool,
     tasks: HashMap<String, JoinHandle<()>>,
+    draining: Vec<JoinHandle<()>>,
+    in_flight_drains: usize,
 }
 
-/// Bounded, zero-idle-overhead personal routine runner with fail-closed `lyon-sandbox` risk gating
-/// and shared `watch` shutdown-completion barrier.
+/// Drop guard tracking `in_flight_drains` and ensuring that if a `shutdown()` caller is
+/// cancelled/timed-out while awaiting a drained task handle, the handle is placed back into
+/// `draining` and any waiting `shutdown()` callers are woken immediately!
+struct RequeueOnDrop {
+    state: Arc<AsyncMutex<EngineState>>,
+    wakeup: Arc<tokio::sync::Notify>,
+    handle: Option<JoinHandle<()>>,
+    accounted: bool,
+}
+
+impl Drop for RequeueOnDrop {
+    fn drop(&mut self) {
+        if self.accounted {
+            self.accounted = false;
+            if let Ok(mut st) = self.state.try_lock() {
+                st.in_flight_drains = st.in_flight_drains.saturating_sub(1);
+                if let Some(h) = self.handle.take() {
+                    st.draining.push(h);
+                }
+            } else if let Some(h) = self.handle.take() {
+                h.abort();
+            }
+            self.wakeup.notify_waiters();
+        }
+    }
+}
+
+/// Bounded, zero-idle-overhead personal routine runner with fail-closed `lyon-sandbox` risk gating,
+/// real on-demand `Interval`/`FileWatch`/`DesktopEvent` trigger scheduling, and cancellation-safe
+/// shutdown barrier.
 pub struct LocalRoutineEngine {
+    workspace_root: PathBuf,
+    allow_write: bool,
     max_concurrency: usize,
     slots: Arc<Semaphore>,
     state: Arc<AsyncMutex<EngineState>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    drain_wakeup: Arc<tokio::sync::Notify>,
+    desktop_tx: tokio::sync::broadcast::Sender<(String, String)>,
     policy: RiskPolicyEngine,
 }
 
@@ -415,21 +454,26 @@ impl LocalRoutineEngine {
     pub fn new(workspace_root: PathBuf, max_concurrency: usize, allow_write: bool) -> Self {
         let cap = max_concurrency.max(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (desktop_tx, _) = tokio::sync::broadcast::channel(64);
         let mut rp = RiskPolicy::default();
         rp.readable_roots = vec![workspace_root.clone()];
         if allow_write {
             rp.max_tier = RiskTier::ReversibleWrite;
-            rp.writable_roots = vec![workspace_root];
+            rp.writable_roots = vec![workspace_root.clone()];
         } else {
             rp.max_tier = RiskTier::ReadOnly;
         }
         let policy = RiskPolicyEngine::new(rp);
         Self {
+            workspace_root,
+            allow_write,
             max_concurrency: cap,
             slots: Arc::new(Semaphore::new(cap)),
             state: Arc::new(AsyncMutex::new(EngineState::default())),
             shutdown_tx,
             shutdown_rx,
+            drain_wakeup: Arc::new(tokio::sync::Notify::new()),
+            desktop_tx,
             policy,
         }
     }
@@ -438,13 +482,45 @@ impl LocalRoutineEngine {
         self.max_concurrency
     }
 
+    pub fn allow_write(&self) -> bool {
+        self.allow_write
+    }
+
     /// Returns number of active background routine tasks (strictly `0` when idle!).
     pub async fn active_task_count(&self) -> usize {
         self.state.lock().await.tasks.len()
     }
 
-    /// Executes a single routine run immediately under bounded concurrency, risk policy check,
-    /// and strict timeout deadline.
+    /// Broadcasts a desktop surface observation to any active `DesktopEvent` routine triggers.
+    pub fn dispatch_desktop_event(&self, surface: &str, observed_text: &str) -> usize {
+        self.desktop_tx
+            .send((surface.to_owned(), observed_text.to_owned()))
+            .unwrap_or(0)
+    }
+
+    fn enforce_policy(&self, spec: &RoutineSpec, workspace_root: &Path, allow_write: bool) -> io::Result<()> {
+        if spec.requires_write {
+            if !allow_write || !self.allow_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("routine `{}` requires write permission (denied in read-only mode)", spec.id),
+                ));
+            }
+            let check = self.policy.decide(&Operation::WriteFile {
+                path: workspace_root.join(".routine_check"),
+            });
+            if !check.allowed {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("sandbox policy denied routine `{}`: {}", spec.id, check.reason),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a single routine run under bounded concurrency semaphore, `RiskPolicyEngine` check,
+    /// and strict per-run timeout deadline.
     pub async fn run_once<F, Fut>(
         &self,
         spec: &RoutineSpec,
@@ -463,23 +539,7 @@ impl LocalRoutineEngine {
                 "routine engine is shut down",
             ));
         }
-        if spec.requires_write {
-            if !allow_write {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("routine `{}` requires write permission (denied in read-only mode)", spec.id),
-                ));
-            }
-            let check = self.policy.decide(&Operation::WriteFile {
-                path: workspace_root.join(".routine_check"),
-            });
-            if !check.allowed {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("sandbox policy denied routine `{}`: {}", spec.id, check.reason),
-                ));
-            }
-        }
+        self.enforce_policy(spec, workspace_root, allow_write)?;
 
         let _permit = self.slots.acquire().await.map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "routine engine semaphore closed")
@@ -511,21 +571,24 @@ impl LocalRoutineEngine {
                 ok: false,
                 output: String::new(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                error: Some(format!("routine `{}` timed out after {}ms", spec.id, spec.timeout_ms)),
+                error: Some(format!(
+                    "routine `{}` timed out after {}ms",
+                    spec.id, spec.timeout_ms
+                )),
             }),
         }
     }
 
-    /// Spawns a background interval task ONLY for an enabled routine (holding state mutex across
-    /// `tokio::spawn` so `shutdown()` can NEVER miss a live task!).
+    /// Spawns a guarded background task ONLY for an enabled routine, enforcing `RiskPolicyEngine`,
+    /// `allow_write`, concurrency semaphore, AND per-run timeout on EVERY execution!
     pub async fn spawn_background<F, Fut>(
-        &self,
+        self: &Arc<Self>,
         spec: RoutineSpec,
         task_fn: F,
     ) -> io::Result<()>
     where
         F: FnOnce(RoutineSpec) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = io::Result<String>> + Send + 'static,
     {
         validate_routine_spec(&spec)?;
         if !spec.enabled {
@@ -534,6 +597,9 @@ impl LocalRoutineEngine {
                 "refusing to spawn disabled routine",
             ));
         }
+        // #12: Enforce RiskPolicyEngine & allow_write BEFORE spawning!
+        self.enforce_policy(&spec, &self.workspace_root, self.allow_write)?;
+
         let mut st = self.state.lock().await;
         if st.closed {
             return Err(io::Error::new(
@@ -548,36 +614,182 @@ impl LocalRoutineEngine {
             ));
         }
         let id = spec.id.clone();
-        let handle = tokio::spawn(task_fn(spec));
+        let eng = Arc::clone(self);
+        let ws = self.workspace_root.clone();
+        let aw = self.allow_write;
+        let handle = tokio::spawn(async move {
+            let _ = eng.run_once(&spec, &ws, aw, task_fn).await;
+        });
         st.tasks.insert(id, handle);
         Ok(())
     }
 
-    /// 2-pass abort-all + shared `watch` barrier shutdown: zero leftover tasks, concurrent callers
-    /// wait until EVERY routine task has exited!
+    /// Schedules a real on-demand trigger loop (`Interval`, `FileWatch`, or `DesktopEvent`) for an
+    /// enabled routine, routing EVERY trigger fire through the guarded `run_once` path!
+    pub async fn schedule_routine(
+        self: &Arc<Self>,
+        spec: RoutineSpec,
+        on_fire: RoutineCallback,
+    ) -> io::Result<()> {
+        validate_routine_spec(&spec)?;
+        if !spec.enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to schedule disabled routine",
+            ));
+        }
+        self.enforce_policy(&spec, &self.workspace_root, self.allow_write)?;
+
+        let mut st = self.state.lock().await;
+        if st.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "routine engine is shut down",
+            ));
+        }
+        // Cancel any prior schedule for the same ID cleanly before replacing.
+        if let Some(prev) = st.tasks.remove(&spec.id) {
+            prev.abort();
+            st.draining.push(prev);
+        }
+
+        let id = spec.id.clone();
+        let eng = Arc::clone(self);
+        let ws = self.workspace_root.clone();
+        let aw = self.allow_write;
+        let mut desktop_rx = self.desktop_tx.subscribe();
+
+        let handle = tokio::spawn(async move {
+            match spec.trigger.clone() {
+                RoutineTrigger::Interval { interval_secs } => {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // Skip immediate tick 0 so interval fires after `interval_secs`
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        let cb = Arc::clone(&on_fire);
+                        let _ = eng.run_once(&spec, &ws, aw, move |s| cb(s)).await;
+                    }
+                }
+                RoutineTrigger::FileWatch { rel_paths } => {
+                    let mut prev_hashes = BTreeMap::new();
+                    let _ = poll_file_watch_trigger(&ws, &rel_paths, &mut prev_hashes);
+                    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        ticker.tick().await;
+                        if let Ok(changed) = poll_file_watch_trigger(&ws, &rel_paths, &mut prev_hashes) {
+                            if !changed.is_empty() {
+                                let cb = Arc::clone(&on_fire);
+                                let _ = eng.run_once(&spec, &ws, aw, move |s| cb(s)).await;
+                            }
+                        }
+                    }
+                }
+                RoutineTrigger::DesktopEvent { .. } => {
+                    loop {
+                        match desktop_rx.recv().await {
+                            Ok((surface, text)) => {
+                                if matches_desktop_event(&spec.trigger, &surface, &text) {
+                                    let cb = Arc::clone(&on_fire);
+                                    let _ = eng.run_once(&spec, &ws, aw, move |s| cb(s)).await;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        st.tasks.insert(id, handle);
+        Ok(())
+    }
+
+    /// Cancels and awaits a single scheduled routine, releasing background resources back to 0
+    /// when the last enabled routine stops.
+    pub async fn cancel_routine(&self, id: &str) -> bool {
+        let handle = {
+            let mut st = self.state.lock().await;
+            st.tasks.remove(id)
+        };
+        if let Some(h) = handle {
+            h.abort();
+            let _ = h.await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancellation-safe 2-pass abort-all + shared `watch` barrier shutdown (#13):
+    /// - Marks closed & moves ALL live tasks into `draining`, calling `abort()` on every handle.
+    /// - Drains handles one-by-one using a `RequeueOnDrop` guard: if THIS caller is cancelled by
+    ///   an outer timeout while awaiting a handle, the handle is automatically returned to `draining`
+    ///   so any concurrent or retry `shutdown()` caller finishes the drain and publishes `true`!
     pub async fn shutdown(&self) {
         self.slots.close();
-        let (is_leader, handles): (bool, Vec<JoinHandle<()>>) = {
+        {
             let mut st = self.state.lock().await;
             st.closed = true;
-            if !st.shutdown_started {
-                st.shutdown_started = true;
-                (true, st.tasks.drain().map(|(_, h)| h).collect())
-            } else {
-                (false, Vec::new())
+            let drained: Vec<JoinHandle<()>> = st.tasks.drain().map(|(_, h)| h).collect();
+            for h in drained {
+                h.abort();
+                st.draining.push(h);
             }
-        };
-        if is_leader {
-            for h in &handles {
+            for h in &st.draining {
                 h.abort();
             }
-            for h in handles {
-                let _ = h.await;
+        }
+
+        loop {
+            let notified = self.drain_wakeup.notified();
+            let next = {
+                let mut st = self.state.lock().await;
+                if let Some(h) = st.draining.pop() {
+                    st.in_flight_drains += 1;
+                    Some(h)
+                } else if st.tasks.is_empty() && st.in_flight_drains == 0 {
+                    let _ = self.shutdown_tx.send(true);
+                    self.drain_wakeup.notify_waiters();
+                    return;
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = next {
+                let mut guard = RequeueOnDrop {
+                    state: Arc::clone(&self.state),
+                    wakeup: Arc::clone(&self.drain_wakeup),
+                    handle: Some(h),
+                    accounted: true,
+                };
+                if let Some(handle_ref) = guard.handle.as_mut() {
+                    let _ = handle_ref.await;
+                    guard.handle = None;
+                }
+                {
+                    let mut st = self.state.lock().await;
+                    st.in_flight_drains = st.in_flight_drains.saturating_sub(1);
+                    guard.accounted = false;
+                    if st.tasks.is_empty() && st.draining.is_empty() && st.in_flight_drains == 0 {
+                        let _ = self.shutdown_tx.send(true);
+                    }
+                }
+                self.drain_wakeup.notify_waiters();
+            } else {
+                // Another caller is currently awaiting a handle: wait for either full completion
+                // or a wakeup if that caller is cancelled and requeues its handle!
+                let mut rx = self.shutdown_rx.clone();
+                if *rx.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    _ = rx.wait_for(|done| *done) => return,
+                    _ = notified => {}
+                }
             }
-            let _ = self.shutdown_tx.send(true);
-        } else {
-            let mut rx = self.shutdown_rx.clone();
-            let _ = rx.wait_for(|done| *done).await;
         }
     }
 }

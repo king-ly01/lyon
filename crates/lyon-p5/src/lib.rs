@@ -8,5 +8,5 @@ pub use duplex::{
 };
 pub use routines::{
     matches_desktop_event, poll_file_watch_trigger, validate_routine_id, validate_routine_spec,
-    LocalRoutineEngine, LocalRoutineStore, RoutineRunReceipt, RoutineSpec, RoutineTrigger,
+    LocalRoutineEngine, LocalRoutineStore, RoutineCallback, RoutineRunReceipt, RoutineSpec, RoutineTrigger,
 };

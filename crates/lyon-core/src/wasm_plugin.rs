@@ -1,19 +1,22 @@
 //! Phase-2 Pure-Rust Capability-Sandboxed WASM Plugin Runtime (zero external VM crates).
 //!
-//! Runs alongside Phase-1 [`crate::plugin_runtime::OutOfProcPluginHost`]:
-//! - Zero-TOCTOU SHA-256 Lockfile enforcement via [`verify_plugin_lock_bytes`] BEFORE decoding.
-//! - Validates `PluginManifest`, `PluginLockEntry`, `PluginLockfile`, and `PluginToolInvoke`
-//!   against `lyon-contracts/rust` `plugins` schemas.
-//! - Zero ambient authority: rejects any undeclared WASM import; ONLY permits explicitly
-//!   manifest-declared capabilities.
-//! - Hard deterministic resource bounds: instruction fuel (`max_fuel`), linear memory page cap
-//!   (`max_memory_pages`), call stack depth (`max_call_depth`), wall-clock deadline (`timeout`),
-//!   and module size cap (`max_module_bytes`).
-//! - Clean teardown: [`WasmPluginInstance::close`] zeroes & drops linear memory and fails closed
-//!   on any subsequent call.
+//! Hardened invariants (R1A):
+//! - Bounded single-fd zero-TOCTOU read (`O_NOFOLLOW|O_NONBLOCK` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT`
+//!   + `GetFileInformationByHandle` on Windows) enforcing `max_module_bytes` BEFORE hashing/decoding.
+//! - Zero ambient authority: `env.lyon_log` requires explicit `permissions: ["log" | "env.lyon_log"]`
+//!   in `PluginManifest`; raw execution is private behind capability-checked `invoke_tool`.
+//! - Body-bounded subslice decoding + explicit arity/section caps + `try_reserve_exact` (zero panics / OOM).
+//! - Precomputed block jump tables + shared `Arc<DecodedModule>` (zero per-call body cloning) + shared
+//!   cross-call `ExecBudget { fuel, ticks, deadline }` checked at entry, every 256 steps, and expensive ops.
+//! - Fail-closed UTF-8/JSON decoding on `lyon_invoke` with all execution traps routed into
+//!   contract-validated negative `PluginToolInvoke` receipts.
+//! - Non-elidable `write_volatile` + `compiler_fence(SeqCst)` zeroization on `memory.grow` reallocation,
+//!   `close()`, and `Drop`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lyon_contracts::plugins::{
@@ -22,7 +25,7 @@ use lyon_contracts::plugins::{
 use lyon_contracts::validate;
 use serde_json::{json, Value};
 
-use crate::plugin_runtime::{verify_lockfile, verify_plugin_lock_bytes, PluginError};
+use crate::plugin_runtime::{verify_lockfile, verify_plugin_lock_bytes_bounded, PluginError};
 
 pub const WASM_PAGE_BYTES: usize = 65_536;
 pub const DEFAULT_MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
@@ -30,8 +33,27 @@ pub const DEFAULT_MAX_MEMORY_PAGES: u32 = 16; // 1 MiB max linear memory per plu
 pub const DEFAULT_MAX_FUEL: u64 = 1_000_000;
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 64;
 pub const DEFAULT_MAX_EXEC_MS: u64 = 500;
+
+const MAX_WASM_TYPES: usize = 256;
+const MAX_WASM_PARAMS: usize = 32;
+const MAX_WASM_RESULTS: usize = 8;
+const MAX_WASM_IMPORTS: usize = 64;
+const MAX_WASM_FUNCS: usize = 512;
+const MAX_WASM_EXPORTS: usize = 256;
+const MAX_WASM_DATA_SEGS: usize = 256;
 const MAX_WASM_LOCALS: usize = 1024;
 const MAX_WASM_STACK: usize = 4096;
+
+/// Non-elidable memory wipe preventing LLVM dead-store elimination before freeing linear memory.
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone)]
 pub struct WasmLimits {
@@ -97,8 +119,8 @@ impl std::error::Error for WasmTrap {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FuncType {
-    params: Vec<u8>,  // 0x7F = i32
-    results: Vec<u8>, // 0x7F = i32
+    params: Vec<u8>,
+    results: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +134,8 @@ struct ImportEntry {
 struct FuncBody {
     local_i32_count: usize,
     code: Vec<u8>,
+    /// Precomputed jump targets indexed by `pc` of block/loop/if body start -> `(else_pc, end_pc)`.
+    block_jumps: BTreeMap<usize, (Option<usize>, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,9 +151,48 @@ struct DecodedModule {
     func_type_indices: Vec<u32>,
     initial_mem_pages: u32,
     max_mem_pages: Option<u32>,
-    exports: BTreeMap<String, (u8, u32)>, // name -> (kind: 0=func,2=mem, index)
+    exports: BTreeMap<String, (u8, u32)>,
     bodies: Vec<FuncBody>,
     data_segments: Vec<DataSegment>,
+}
+
+struct ExecBudget {
+    fuel: u64,
+    ticks: u64,
+    deadline: Instant,
+}
+
+impl ExecBudget {
+    fn new(fuel: u64, timeout: Duration) -> Self {
+        Self {
+            fuel,
+            ticks: 0,
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    #[inline]
+    fn check_deadline(&self) -> Result<(), WasmTrap> {
+        if Instant::now() >= self.deadline {
+            Err(WasmTrap::TimeoutExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, cost: u64) -> Result<(), WasmTrap> {
+        if self.fuel < cost {
+            self.fuel = 0;
+            return Err(WasmTrap::FuelExhausted);
+        }
+        self.fuel -= cost;
+        self.ticks = self.ticks.wrapping_add(cost);
+        if (self.ticks & 0xFF) == 0 {
+            self.check_deadline()?;
+        }
+        Ok(())
+    }
 }
 
 /// Capability-sandboxed WASM plugin instance verified against a SHA-256 lockfile.
@@ -137,18 +200,19 @@ pub struct WasmPluginInstance {
     manifest: PluginManifest,
     sha256: String,
     wasm_path: PathBuf,
-    module: DecodedModule,
+    module: Arc<DecodedModule>,
     memory: Vec<u8>,
     limits: WasmLimits,
     allowed_tools: BTreeSet<String>,
+    allow_log_import: bool,
     logs: Vec<String>,
     closed: bool,
 }
 
 impl WasmPluginInstance {
-    /// Verifies `lockfile` + `manifest` + `wasm_path` SHA-256 (zero-TOCTOU single-fd read),
-    /// decodes & validates the WebAssembly 1.0 binary, checks zero-ambient-authority imports,
-    /// and initializes bounded linear memory.
+    /// Verifies `lockfile` + `manifest` + `wasm_path` SHA-256 via bounded single-fd zero-TOCTOU read
+    /// (enforcing `max_module_bytes` BEFORE hashing/decoding!), validates WebAssembly 1.0 structure
+    /// & explicit import capability grants, and initializes bounded linear memory.
     pub fn load_verified(
         manifest: PluginManifest,
         lockfile: &PluginLockfile,
@@ -176,43 +240,60 @@ impl WasmPluginInstance {
                     manifest.name, manifest.version
                 ))
             })?;
-
         if lock_entry.runtime != Some(PluginRuntime::Wasm) {
             return Err(PluginError::Protocol(format!(
                 "lock entry runtime must be `wasm`, got `{:?}`",
                 lock_entry.runtime
             )));
         }
-        // Zero-TOCTOU: read bytes once via O_NOFOLLOW regular fd & verify SHA-256 BEFORE decoding!
-        let wasm_bytes = verify_plugin_lock_bytes(lock_entry, wasm_path)?;
-        if wasm_bytes.len() > limits.max_module_bytes {
-            return Err(PluginError::Protocol(format!(
-                "wasm module exceeds max_module_bytes ({} > {})",
-                wasm_bytes.len(),
-                limits.max_module_bytes
-            )));
-        }
+
+        // #1 + #2: Bounded single-fd O_NOFOLLOW|O_NONBLOCK (or Win FILE_FLAG_OPEN_REPARSE_POINT)
+        // check `max_module_bytes` BEFORE reading/hashing!
+        let wasm_bytes =
+            verify_plugin_lock_bytes_bounded(lock_entry, wasm_path, limits.max_module_bytes)?;
 
         let module = decode_wasm_module(&wasm_bytes, limits.max_memory_pages)
             .map_err(|t| PluginError::Protocol(t.to_string()))?;
 
-        // Zero ambient authority: reject ANY import except safe explicitly permitted `env.lyon_log`.
+        // #3: Enforce manifest permissions <= lockfile permissions AND require explicit `"ui"` grant
+        // in BOTH `manifest.permissions` and `lock_entry.permissions` for `env.lyon_log`!
+        let manifest_perms = manifest.permissions.as_deref().unwrap_or(&[]);
+        for mp in manifest_perms {
+            if !lock_entry.permissions.contains(mp) {
+                return Err(PluginError::Protocol(format!(
+                    "manifest requests permission `{mp}` not granted by SHA-256 lockfile"
+                )));
+            }
+        }
+        let allow_log_import = manifest_perms.iter().any(|p| p == "ui")
+            && lock_entry.permissions.iter().any(|p| p == "ui");
+
         for imp in &module.imports {
-            if !(imp.module == "env" && imp.name == "lyon_log") {
+            if imp.module == "env" && imp.name == "lyon_log" {
+                if !allow_log_import {
+                    return Err(PluginError::Protocol(
+                        WasmTrap::UnauthorizedImport {
+                            module: imp.module.clone(),
+                            name: imp.name.clone(),
+                        }
+                        .to_string(),
+                    ));
+                }
+                let ty = module.types.get(imp.type_idx as usize).ok_or_else(|| {
+                    PluginError::Protocol("invalid import type index".into())
+                })?;
+                if ty.params != vec![0x7F, 0x7F] || !ty.results.is_empty() {
+                    return Err(PluginError::Protocol(
+                        "env.lyon_log signature must be (i32, i32) -> ()".into(),
+                    ));
+                }
+            } else {
                 return Err(PluginError::Protocol(
                     WasmTrap::UnauthorizedImport {
                         module: imp.module.clone(),
                         name: imp.name.clone(),
                     }
                     .to_string(),
-                ));
-            }
-            let ty = module.types.get(imp.type_idx as usize).ok_or_else(|| {
-                PluginError::Protocol("invalid import type index".into())
-            })?;
-            if ty.params != vec![0x7F, 0x7F] || !ty.results.is_empty() {
-                return Err(PluginError::Protocol(
-                    "env.lyon_log signature must be (i32, i32) -> ()".into(),
                 ));
             }
         }
@@ -226,13 +307,20 @@ impl WasmPluginInstance {
             }
         }
 
-        let pages = module.initial_mem_pages.min(limits.max_memory_pages);
         if module.initial_mem_pages > limits.max_memory_pages {
             return Err(PluginError::Protocol(
                 WasmTrap::MemoryLimitExceeded.to_string(),
             ));
         }
-        let mut memory = vec![0u8; (pages as usize) * WASM_PAGE_BYTES];
+        let init_bytes = (module.initial_mem_pages as usize)
+            .checked_mul(WASM_PAGE_BYTES)
+            .ok_or_else(|| PluginError::Protocol(WasmTrap::MemoryLimitExceeded.to_string()))?;
+        let mut memory = Vec::new();
+        memory
+            .try_reserve_exact(init_bytes)
+            .map_err(|_| PluginError::Protocol(WasmTrap::MemoryLimitExceeded.to_string()))?;
+        memory.resize(init_bytes, 0u8);
+
         for seg in &module.data_segments {
             let start = seg.offset as usize;
             let end = start
@@ -248,10 +336,11 @@ impl WasmPluginInstance {
             manifest,
             sha256: lock_entry.sha256.clone(),
             wasm_path: wasm_path.to_path_buf(),
-            module,
+            module: Arc::new(module),
             memory,
             limits,
             allowed_tools,
+            allow_log_import,
             logs: Vec::new(),
             closed: false,
         })
@@ -277,8 +366,8 @@ impl WasmPluginInstance {
         &self.logs
     }
 
-    /// Invokes a raw exported `i32` WASM function with deterministic fuel, depth, memory, and time caps.
-    pub fn call_i32(&mut self, export_name: &str, args: &[i32]) -> Result<Vec<i32>, WasmTrap> {
+    /// Private raw WASM export invocation (external callers MUST go through capability-checked `invoke_tool`!).
+    fn call_i32(&mut self, export_name: &str, args: &[i32]) -> Result<Vec<i32>, WasmTrap> {
         if self.closed {
             return Err(WasmTrap::Closed);
         }
@@ -292,20 +381,14 @@ impl WasmPluginInstance {
                 "export `{export_name}` is not a function"
             )));
         }
-        let mut fuel = self.limits.max_fuel;
-        let deadline = Instant::now() + self.limits.timeout;
-        self.exec_func(func_idx, args, &mut fuel, deadline, 0)
+        let mut budget = ExecBudget::new(self.limits.max_fuel, self.limits.timeout);
+        let module = Arc::clone(&self.module);
+        self.exec_func(&module, func_idx, args, &mut budget, 0)
     }
 
     /// Invokes a manifest-declared tool inside the WASM sandbox, emitting a contract-validated
-    /// `PluginToolInvoke` receipt (`lyon-contracts/rust` `plugins` domain).
-    ///
-    /// Convention for WASM tool plugins:
-    /// - If export `<tool_name>` exists with `(i32, i32) -> i32`, passes `(arg0, arg1)` from JSON
-    ///   `args["a"]` / `args["b"]` (default 0) and returns `{ "value": <i32> }`.
-    /// - If export `lyon_invoke` exists with `(i32, i32) -> i32`, writes UTF-8 JSON `args` at
-    ///   offset `1024` in linear memory, calls `lyon_invoke(1024, len)` returning output byte len
-    ///   at offset `4096`, and parses UTF-8 JSON output from linear memory!
+    /// `PluginToolInvoke` receipt. Rejects `Closed` or undeclared tools pre-invocation; routes
+    /// ALL runtime traps, OOB errors, and invalid UTF-8/JSON outputs into negative receipts (`ok=Some(false)`).
     pub fn invoke_tool(
         &mut self,
         tool_name: &str,
@@ -319,53 +402,69 @@ impl WasmPluginInstance {
                 "tool `{tool_name}` is not declared in plugin manifest capabilities"
             )));
         }
-        static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let req_id = format!("wasm_{}", REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+        let req_id = format!("wasm_{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
         let timeout_ms = self.limits.timeout.as_millis().min(u32::MAX as u128) as u32;
-        let outcome: Result<Value, WasmTrap> = if self.module.exports.contains_key(tool_name) {
-            let a = args.get("a").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let b = args.get("b").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let func_idx = self.module.exports[tool_name].1;
-            let param_count = self.func_type_of(func_idx)?.params.len();
-            let call_args = match param_count {
-                0 => vec![],
-                1 => vec![a],
-                2 => vec![a, b],
-                n => {
-                    return Err(WasmTrap::TypeMismatch(format!(
-                        "unsupported arity {n} for direct tool export `{tool_name}`"
-                    )));
-                }
-            };
-            self.call_i32(tool_name, &call_args).map(|res| {
+
+        // #7: Route ALL execution/decode/OOB failures through the unified `outcome` so negative
+        // `PluginToolInvoke` receipts are always emitted & contract-validated!
+        let outcome: Result<Value, WasmTrap> = (|| {
+            if self.module.exports.contains_key(tool_name) {
+                let a = args.get("a").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let b = args.get("b").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let func_idx = self.module.exports[tool_name].1;
+                let param_count = self.func_type_of(&self.module, func_idx)?.params.len();
+                let call_args = match param_count {
+                    0 => vec![],
+                    1 => vec![a],
+                    2 => vec![a, b],
+                    n => {
+                        return Err(WasmTrap::TypeMismatch(format!(
+                            "unsupported arity {n} for direct tool export `{tool_name}`"
+                        )));
+                    }
+                };
+                let res = self.call_i32(tool_name, &call_args)?;
                 if res.len() == 1 {
-                    json!({ "value": res[0] })
+                    Ok(json!({ "value": res[0] }))
                 } else {
-                    json!({ "values": res })
+                    Ok(json!({ "values": res }))
                 }
-            })
-        } else if self.module.exports.contains_key("lyon_invoke") {
-            let payload = serde_json::to_vec(args)
-                .map_err(|e| WasmTrap::Contract(format!("failed to encode tool args: {e}")))?;
-            let in_off = 1024usize;
-            let out_off = 4096usize;
-            if in_off + payload.len() > out_off || out_off > self.memory.len() {
-                return Err(WasmTrap::MemoryOutOfBounds);
+            } else if self.module.exports.contains_key("lyon_invoke") {
+                let payload = serde_json::to_vec(args)
+                    .map_err(|e| WasmTrap::Contract(format!("failed to encode tool args: {e}")))?;
+                let in_off = 1024usize;
+                let out_off = 4096usize;
+                let in_end = in_off
+                    .checked_add(payload.len())
+                    .ok_or(WasmTrap::MemoryOutOfBounds)?;
+                if in_end > out_off || out_off > self.memory.len() {
+                    return Err(WasmTrap::MemoryOutOfBounds);
+                }
+                self.memory[in_off..in_end].copy_from_slice(&payload);
+                let res = self.call_i32("lyon_invoke", &[in_off as i32, payload.len() as i32])?;
+                let out_len = *res.first().unwrap_or(&-1);
+                if out_len < 0 {
+                    return Err(WasmTrap::MemoryOutOfBounds);
+                }
+                let out_end = out_off
+                    .checked_add(out_len as usize)
+                    .ok_or(WasmTrap::MemoryOutOfBounds)?;
+                if out_end > self.memory.len() {
+                    return Err(WasmTrap::MemoryOutOfBounds);
+                }
+                let slice = &self.memory[out_off..out_end];
+                // Fail-closed: require strictly valid UTF-8 AND valid JSON!
+                let text = std::str::from_utf8(slice)
+                    .map_err(|e| WasmTrap::TypeMismatch(format!("invalid UTF-8 tool output: {e}")))?;
+                serde_json::from_str::<Value>(text)
+                    .map_err(|e| WasmTrap::TypeMismatch(format!("invalid JSON tool output: {e}")))
+            } else {
+                Err(WasmTrap::MissingExport(format!(
+                    "neither `{tool_name}` nor `lyon_invoke` exported"
+                )))
             }
-            self.memory[in_off..in_off + payload.len()].copy_from_slice(&payload);
-            let res = self.call_i32("lyon_invoke", &[in_off as i32, payload.len() as i32])?;
-            let out_len = *res.first().unwrap_or(&0);
-            if out_len < 0 || out_off + (out_len as usize) > self.memory.len() {
-                return Err(WasmTrap::MemoryOutOfBounds);
-            }
-            let slice = &self.memory[out_off..out_off + (out_len as usize)];
-            serde_json::from_slice(slice)
-                .or_else(|_| Ok(Value::String(String::from_utf8_lossy(slice).into_owned())))
-        } else {
-            Err(WasmTrap::MissingExport(format!(
-                "neither `{tool_name}` nor `lyon_invoke` exported"
-            )))
-        };
+        })();
 
         let receipt = match outcome {
             Ok(result) => PluginToolInvoke {
@@ -396,31 +495,33 @@ impl WasmPluginInstance {
         Ok(receipt)
     }
 
-    /// Clean teardown: zeroes linear memory, releases heap buffer, and marks instance closed
-    /// so any subsequent call fails closed with `WasmTrap::Closed`.
+    /// Clean teardown: non-elidable volatile wipe of linear memory + logs, releases heap buffer,
+    /// and marks instance closed so any subsequent call fails closed with `WasmTrap::Closed`.
     pub fn close(&mut self) {
         self.closed = true;
-        for b in &mut self.memory {
-            *b = 0;
-        }
+        zeroize_bytes(&mut self.memory);
         self.memory.clear();
         self.memory.shrink_to_fit();
+        for log in &mut self.logs {
+            unsafe {
+                zeroize_bytes(log.as_bytes_mut());
+            }
+        }
         self.logs.clear();
     }
 
-    fn func_type_of(&self, func_idx: u32) -> Result<&FuncType, WasmTrap> {
+    fn func_type_of<'a>(&self, module: &'a DecodedModule, func_idx: u32) -> Result<&'a FuncType, WasmTrap> {
         let idx = func_idx as usize;
-        let type_idx = if idx < self.module.imports.len() {
-            self.module.imports[idx].type_idx as usize
+        let type_idx = if idx < module.imports.len() {
+            module.imports[idx].type_idx as usize
         } else {
-            *self
-                .module
+            *module
                 .func_type_indices
-                .get(idx - self.module.imports.len())
+                .get(idx - module.imports.len())
                 .ok_or_else(|| WasmTrap::InvalidModule(format!("invalid func idx {func_idx}")))?
                 as usize
         };
-        self.module
+        module
             .types
             .get(type_idx)
             .ok_or_else(|| WasmTrap::InvalidModule(format!("invalid type idx {type_idx}")))
@@ -428,20 +529,23 @@ impl WasmPluginInstance {
 
     fn exec_func(
         &mut self,
+        module: &DecodedModule,
         func_idx: u32,
         args: &[i32],
-        fuel: &mut u64,
-        deadline: Instant,
+        budget: &mut ExecBudget,
         depth: usize,
     ) -> Result<Vec<i32>, WasmTrap> {
+        // #6: Check deadline & charge call entry cost on EVERY function invocation!
+        budget.check_deadline()?;
+        budget.charge(1)?;
         if depth >= self.limits.max_call_depth {
             return Err(WasmTrap::CallStackOverflow);
         }
         let idx = func_idx as usize;
-        // Handle permitted safe host import (`env.lyon_log`)
-        if idx < self.module.imports.len() {
-            let imp = &self.module.imports[idx];
-            if imp.module == "env" && imp.name == "lyon_log" {
+        if idx < module.imports.len() {
+            let imp = &module.imports[idx];
+            if imp.module == "env" && imp.name == "lyon_log" && self.allow_log_import {
+                budget.check_deadline()?;
                 if args.len() != 2 {
                     return Err(WasmTrap::TypeMismatch("env.lyon_log expects 2 i32 args".into()));
                 }
@@ -463,8 +567,8 @@ impl WasmPluginInstance {
             });
         }
 
-        let body_idx = idx - self.module.imports.len();
-        let ty = self.func_type_of(func_idx)?.clone();
+        let body_idx = idx - module.imports.len();
+        let ty = self.func_type_of(module, func_idx)?;
         if args.len() != ty.params.len() {
             return Err(WasmTrap::TypeMismatch(format!(
                 "expected {} args, got {}",
@@ -472,12 +576,10 @@ impl WasmPluginInstance {
                 args.len()
             )));
         }
-        let body = self
-            .module
+        let body = module
             .bodies
             .get(body_idx)
-            .ok_or_else(|| WasmTrap::InvalidModule(format!("missing body {body_idx}")))?
-            .clone();
+            .ok_or_else(|| WasmTrap::InvalidModule(format!("missing body {body_idx}")))?;
 
         let mut locals = Vec::with_capacity(args.len() + body.local_i32_count);
         locals.extend_from_slice(args);
@@ -502,17 +604,9 @@ impl WasmPluginInstance {
 
         let code = &body.code;
         let mut pc = 0usize;
-        let mut ticks = 0u32;
 
         while pc < code.len() {
-            if *fuel == 0 {
-                return Err(WasmTrap::FuelExhausted);
-            }
-            *fuel -= 1;
-            ticks = ticks.wrapping_add(1);
-            if (ticks & 0x3FF) == 0 && Instant::now() >= deadline {
-                return Err(WasmTrap::TimeoutExceeded);
-            }
+            budget.charge(1)?;
 
             let op = code[pc];
             pc += 1;
@@ -521,7 +615,6 @@ impl WasmPluginInstance {
                 0x00 => return Err(WasmTrap::Unreachable),
                 0x01 => {} // nop
                 0x02 | 0x03 | 0x04 => {
-                    // block (0x02), loop (0x03), if (0x04)
                     if pc >= code.len() {
                         return Err(WasmTrap::InvalidModule("truncated blocktype".into()));
                     }
@@ -532,7 +625,11 @@ impl WasmPluginInstance {
                         0x7F => 1,
                         _ => return Err(WasmTrap::InvalidModule(format!("unsupported blocktype 0x{bt:02x}"))),
                     };
-                    let (else_pc, end_pc) = find_block_ends(code, pc)?;
+                    // #6: O(log N) lookup in precomputed validated jump table (zero runtime scans!)
+                    let &(else_pc, end_pc) = body
+                        .block_jumps
+                        .get(&pc)
+                        .ok_or_else(|| WasmTrap::InvalidModule("missing precomputed block target".into()))?;
                     if op == 0x04 {
                         let cond = pop_i32(&mut stack)?;
                         if cond == 0 {
@@ -560,21 +657,18 @@ impl WasmPluginInstance {
                     });
                 }
                 0x05 => {
-                    // else -> jump to end of current if-frame
                     let fr = frames
                         .pop()
                         .ok_or_else(|| WasmTrap::InvalidModule("unexpected else".into()))?;
                     pc = fr.end_pc + 1;
                 }
                 0x0B => {
-                    // end
                     frames.pop();
                     if frames.is_empty() {
                         break;
                     }
                 }
                 0x0C | 0x0D => {
-                    // br / br_if
                     let rel_depth = read_leb_u32(code, &mut pc)? as usize;
                     let take = if op == 0x0D {
                         pop_i32(&mut stack)? != 0
@@ -607,16 +701,15 @@ impl WasmPluginInstance {
                         }
                     }
                 }
-                0x0F => break, // return
+                0x0F => break,
                 0x10 => {
-                    // call
                     let target_fn = read_leb_u32(code, &mut pc)?;
-                    let callee_ty = self.func_type_of(target_fn)?.clone();
-                    let mut call_args = vec![0i32; callee_ty.params.len()];
-                    for i in (0..callee_ty.params.len()).rev() {
+                    let param_len = self.func_type_of(module, target_fn)?.params.len();
+                    let mut call_args = vec![0i32; param_len];
+                    for i in (0..param_len).rev() {
                         call_args[i] = pop_i32(&mut stack)?;
                     }
-                    let out = self.exec_func(target_fn, &call_args, fuel, deadline, depth + 1)?;
+                    let out = self.exec_func(module, target_fn, &call_args, budget, depth + 1)?;
                     for v in out {
                         push_i32(&mut stack, v)?;
                     }
@@ -654,7 +747,6 @@ impl WasmPluginInstance {
                         .ok_or_else(|| WasmTrap::InvalidModule("local.tee oob".into()))? = v;
                 }
                 0x28 => {
-                    // i32.load
                     let _align = read_leb_u32(code, &mut pc)?;
                     let offset = read_leb_u32(code, &mut pc)?;
                     let base = pop_i32(&mut stack)? as u32;
@@ -674,7 +766,6 @@ impl WasmPluginInstance {
                     push_i32(&mut stack, val)?;
                 }
                 0x2D => {
-                    // i32.load8_u
                     let _align = read_leb_u32(code, &mut pc)?;
                     let offset = read_leb_u32(code, &mut pc)?;
                     let base = pop_i32(&mut stack)? as u32;
@@ -687,7 +778,6 @@ impl WasmPluginInstance {
                     push_i32(&mut stack, self.memory[ea] as i32)?;
                 }
                 0x36 => {
-                    // i32.store
                     let _align = read_leb_u32(code, &mut pc)?;
                     let offset = read_leb_u32(code, &mut pc)?;
                     let val = pop_i32(&mut stack)?;
@@ -702,7 +792,6 @@ impl WasmPluginInstance {
                     self.memory[ea..end].copy_from_slice(&val.to_le_bytes());
                 }
                 0x3A => {
-                    // i32.store8
                     let _align = read_leb_u32(code, &mut pc)?;
                     let offset = read_leb_u32(code, &mut pc)?;
                     let val = pop_i32(&mut stack)?;
@@ -716,25 +805,33 @@ impl WasmPluginInstance {
                     self.memory[ea] = (val & 0xFF) as u8;
                 }
                 0x3F => {
-                    // memory.size
                     let _mem_idx = read_leb_u32(code, &mut pc)?;
                     push_i32(&mut stack, (self.memory.len() / WASM_PAGE_BYTES) as i32)?;
                 }
                 0x40 => {
-                    // memory.grow (strictly bounded by `max_memory_pages`!)
+                    // #6 + #8: Check deadline + charge fuel + copy-then-zeroize old buffer on grow!
+                    budget.check_deadline()?;
                     let _mem_idx = read_leb_u32(code, &mut pc)?;
                     let delta = pop_i32(&mut stack)? as u32;
+                    budget.charge(u64::from(delta).saturating_mul(64).max(1))?;
                     let cur_pages = (self.memory.len() / WASM_PAGE_BYTES) as u32;
-                    let hard_cap = self
-                        .module
+                    let hard_cap = module
                         .max_mem_pages
                         .map(|m| m.min(self.limits.max_memory_pages))
                         .unwrap_or(self.limits.max_memory_pages);
                     if let Some(next_pages) = cur_pages.checked_add(delta) {
                         if next_pages <= hard_cap {
-                            self.memory
-                                .resize((next_pages as usize) * WASM_PAGE_BYTES, 0);
-                            push_i32(&mut stack, cur_pages as i32)?;
+                            let new_len = (next_pages as usize) * WASM_PAGE_BYTES;
+                            let mut next_buf = Vec::new();
+                            if next_buf.try_reserve_exact(new_len).is_ok() {
+                                next_buf.resize(new_len, 0u8);
+                                next_buf[..self.memory.len()].copy_from_slice(&self.memory);
+                                let mut old_buf = std::mem::replace(&mut self.memory, next_buf);
+                                zeroize_bytes(&mut old_buf);
+                                push_i32(&mut stack, cur_pages as i32)?;
+                            } else {
+                                push_i32(&mut stack, -1)?;
+                            }
                         } else {
                             push_i32(&mut stack, -1)?;
                         }
@@ -845,6 +942,18 @@ fn pop_i32(stack: &mut Vec<i32>) -> Result<i32, WasmTrap> {
         .ok_or_else(|| WasmTrap::InvalidModule("value stack underflow".into()))
 }
 
+fn checked_reserve<T>(count: usize, cap: usize, remaining_bytes: usize, label: &str) -> Result<Vec<T>, WasmTrap> {
+    if count > cap || count > remaining_bytes {
+        return Err(WasmTrap::InvalidModule(format!(
+            "{label} count {count} exceeds cap ({cap}) or remaining bytes ({remaining_bytes})"
+        )));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(count)
+        .map_err(|_| WasmTrap::InvalidModule(format!("failed to reserve {label} count {count}")))?;
+    Ok(v)
+}
+
 fn read_leb_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, WasmTrap> {
     let mut result = 0u32;
     let mut shift = 0u32;
@@ -865,9 +974,8 @@ fn read_leb_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, WasmTrap> {
 fn read_leb_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, WasmTrap> {
     let mut result = 0i32;
     let mut shift = 0u32;
-    let mut b;
     for _ in 0..5 {
-        b = *bytes
+        let b = *bytes
             .get(*pos)
             .ok_or_else(|| WasmTrap::InvalidModule("unexpected EOF reading i32 LEB128".into()))?;
         *pos += 1;
@@ -898,28 +1006,36 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, WasmTrap> {
     Ok(s)
 }
 
-fn find_block_ends(code: &[u8], start_pc: usize) -> Result<(Option<usize>, usize), WasmTrap> {
-    let mut pc = start_pc;
-    let mut depth = 0usize;
-    let mut else_pc = None;
+/// Single-pass O(N) block/loop/if jump-table precomputation at module decode time!
+fn precompute_block_jumps(code: &[u8]) -> Result<BTreeMap<usize, (Option<usize>, usize)>, WasmTrap> {
+    let mut jumps: BTreeMap<usize, (Option<usize>, usize)> = BTreeMap::new();
+    // stack entries: (start_pc_after_blocktype, else_pc_opt)
+    let mut open: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut pc = 0usize;
     while pc < code.len() {
         let op = code[pc];
         pc += 1;
         match op {
             0x02 | 0x03 | 0x04 => {
-                pc += 1; // blocktype
-                depth += 1;
+                if pc >= code.len() {
+                    return Err(WasmTrap::InvalidModule("truncated blocktype".into()));
+                }
+                pc += 1; // skip blocktype
+                open.push((pc, None));
             }
             0x05 => {
-                if depth == 0 && else_pc.is_none() {
-                    else_pc = Some(pc - 1);
+                let top = open
+                    .last_mut()
+                    .ok_or_else(|| WasmTrap::InvalidModule("stray else".into()))?;
+                if top.1.is_some() {
+                    return Err(WasmTrap::InvalidModule("duplicate else".into()));
                 }
+                top.1 = Some(pc - 1);
             }
             0x0B => {
-                if depth == 0 {
-                    return Ok((else_pc, pc - 1));
+                if let Some((start_pc, else_pc)) = open.pop() {
+                    jumps.insert(start_pc, (else_pc, pc - 1));
                 }
-                depth -= 1;
             }
             0x0C | 0x0D | 0x10 | 0x20 | 0x21 | 0x22 | 0x3F | 0x40 => {
                 let _ = read_leb_u32(code, &mut pc)?;
@@ -934,7 +1050,10 @@ fn find_block_ends(code: &[u8], start_pc: usize) -> Result<(Option<usize>, usize
             _ => {}
         }
     }
-    Err(WasmTrap::InvalidModule("unterminated block/loop/if".into()))
+    if !open.is_empty() {
+        return Err(WasmTrap::InvalidModule("unterminated block/loop/if".into()));
+    }
+    Ok(jumps)
 }
 
 fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule, WasmTrap> {
@@ -963,42 +1082,44 @@ fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule,
         if sec_end > bytes.len() {
             return Err(WasmTrap::InvalidModule("section truncated".into()));
         }
+        // #4: Parse every section strictly inside its bounded subslice!
+        let sec = &bytes[pos..sec_end];
+        let mut spos = 0usize;
 
         match sec_id {
             0 => {
-                // custom section (skip)
-                pos = sec_end;
+                spos = sec.len();
             }
             1 => {
-                // Type section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)? as usize;
+                types = checked_reserve(count, MAX_WASM_TYPES, sec.len() - spos, "types")?;
                 for _ in 0..count {
-                    let tag = *bytes
-                        .get(pos)
+                    let tag = *sec
+                        .get(spos)
                         .ok_or_else(|| WasmTrap::InvalidModule("truncated func type".into()))?;
-                    pos += 1;
+                    spos += 1;
                     if tag != 0x60 {
                         return Err(WasmTrap::InvalidModule("expected 0x60 func type".into()));
                     }
-                    let p_cnt = read_leb_u32(bytes, &mut pos)? as usize;
-                    let mut params = Vec::with_capacity(p_cnt);
+                    let p_cnt = read_leb_u32(sec, &mut spos)? as usize;
+                    let mut params = checked_reserve(p_cnt, MAX_WASM_PARAMS, sec.len() - spos, "params")?;
                     for _ in 0..p_cnt {
-                        let vt = *bytes
-                            .get(pos)
+                        let vt = *sec
+                            .get(spos)
                             .ok_or_else(|| WasmTrap::InvalidModule("truncated param type".into()))?;
-                        pos += 1;
+                        spos += 1;
                         if vt != 0x7F {
                             return Err(WasmTrap::InvalidModule("only i32 params supported".into()));
                         }
                         params.push(vt);
                     }
-                    let r_cnt = read_leb_u32(bytes, &mut pos)? as usize;
-                    let mut results = Vec::with_capacity(r_cnt);
+                    let r_cnt = read_leb_u32(sec, &mut spos)? as usize;
+                    let mut results = checked_reserve(r_cnt, MAX_WASM_RESULTS, sec.len() - spos, "results")?;
                     for _ in 0..r_cnt {
-                        let vt = *bytes
-                            .get(pos)
+                        let vt = *sec
+                            .get(spos)
                             .ok_or_else(|| WasmTrap::InvalidModule("truncated result type".into()))?;
-                        pos += 1;
+                        spos += 1;
                         if vt != 0x7F {
                             return Err(WasmTrap::InvalidModule("only i32 results supported".into()));
                         }
@@ -1008,19 +1129,19 @@ fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule,
                 }
             }
             2 => {
-                // Import section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)? as usize;
+                imports = checked_reserve(count, MAX_WASM_IMPORTS, sec.len() - spos, "imports")?;
                 for _ in 0..count {
-                    let module = read_name(bytes, &mut pos)?;
-                    let name = read_name(bytes, &mut pos)?;
-                    let kind = *bytes
-                        .get(pos)
+                    let module = read_name(sec, &mut spos)?;
+                    let name = read_name(sec, &mut spos)?;
+                    let kind = *sec
+                        .get(spos)
                         .ok_or_else(|| WasmTrap::InvalidModule("truncated import kind".into()))?;
-                    pos += 1;
+                    spos += 1;
                     if kind != 0x00 {
                         return Err(WasmTrap::UnauthorizedImport { module, name });
                     }
-                    let type_idx = read_leb_u32(bytes, &mut pos)?;
+                    let type_idx = read_leb_u32(sec, &mut spos)?;
                     imports.push(ImportEntry {
                         module,
                         name,
@@ -1029,64 +1150,72 @@ fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule,
                 }
             }
             3 => {
-                // Function section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)? as usize;
+                func_type_indices =
+                    checked_reserve(count, MAX_WASM_FUNCS, sec.len() - spos, "functions")?;
                 for _ in 0..count {
-                    func_type_indices.push(read_leb_u32(bytes, &mut pos)?);
+                    func_type_indices.push(read_leb_u32(sec, &mut spos)?);
                 }
             }
             5 => {
-                // Memory section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)?;
                 if count > 1 {
                     return Err(WasmTrap::InvalidModule("multiple memories unsupported".into()));
                 }
                 if count == 1 {
-                    let flags = *bytes
-                        .get(pos)
+                    let flags = *sec
+                        .get(spos)
                         .ok_or_else(|| WasmTrap::InvalidModule("truncated mem flags".into()))?;
-                    pos += 1;
-                    initial_mem_pages = read_leb_u32(bytes, &mut pos)?;
+                    spos += 1;
+                    initial_mem_pages = read_leb_u32(sec, &mut spos)?;
                     if initial_mem_pages > max_mem_pages {
                         return Err(WasmTrap::MemoryLimitExceeded);
                     }
                     if flags == 1 {
-                        max_mem_pages_decl = Some(read_leb_u32(bytes, &mut pos)?);
+                        max_mem_pages_decl = Some(read_leb_u32(sec, &mut spos)?);
                     }
                 }
             }
             7 => {
-                // Export section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)? as usize;
+                if count > MAX_WASM_EXPORTS || count > sec.len() - spos {
+                    return Err(WasmTrap::InvalidModule("export count exceeds cap".into()));
+                }
                 for _ in 0..count {
-                    let name = read_name(bytes, &mut pos)?;
-                    let kind = *bytes
-                        .get(pos)
+                    let name = read_name(sec, &mut spos)?;
+                    let kind = *sec
+                        .get(spos)
                         .ok_or_else(|| WasmTrap::InvalidModule("truncated export kind".into()))?;
-                    pos += 1;
-                    let idx = read_leb_u32(bytes, &mut pos)?;
+                    spos += 1;
+                    let idx = read_leb_u32(sec, &mut spos)?;
                     exports.insert(name, (kind, idx));
                 }
             }
             10 => {
-                // Code section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)? as usize;
+                bodies = checked_reserve(count, MAX_WASM_FUNCS, sec.len() - spos, "code bodies")?;
                 for _ in 0..count {
-                    let body_len = read_leb_u32(bytes, &mut pos)? as usize;
-                    let body_end = pos
+                    let body_len = read_leb_u32(sec, &mut spos)? as usize;
+                    let body_end = spos
                         .checked_add(body_len)
                         .ok_or_else(|| WasmTrap::InvalidModule("body length overflow".into()))?;
-                    if body_end > sec_end {
+                    if body_end > sec.len() {
                         return Err(WasmTrap::InvalidModule("code body truncated".into()));
                     }
-                    let local_decl_cnt = read_leb_u32(bytes, &mut pos)?;
+                    // #4: Parse locals strictly inside body subslice `body_bytes` (zero host panic!)
+                    let body_bytes = &sec[spos..body_end];
+                    let mut bpos = 0usize;
+                    let local_decl_cnt = read_leb_u32(body_bytes, &mut bpos)? as usize;
+                    if local_decl_cnt > MAX_WASM_LOCALS {
+                        return Err(WasmTrap::InvalidModule("too many local decl groups".into()));
+                    }
                     let mut local_i32_count = 0usize;
                     for _ in 0..local_decl_cnt {
-                        let n = read_leb_u32(bytes, &mut pos)? as usize;
-                        let vt = *bytes
-                            .get(pos)
+                        let n = read_leb_u32(body_bytes, &mut bpos)? as usize;
+                        let vt = *body_bytes
+                            .get(bpos)
                             .ok_or_else(|| WasmTrap::InvalidModule("truncated local type".into()))?;
-                        pos += 1;
+                        bpos += 1;
                         if vt != 0x7F {
                             return Err(WasmTrap::InvalidModule("only i32 locals supported".into()));
                         }
@@ -1095,43 +1224,46 @@ fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule,
                             return Err(WasmTrap::InvalidModule("too many locals".into()));
                         }
                     }
-                    let code = bytes[pos..body_end].to_vec();
-                    pos = body_end;
+                    let code = body_bytes[bpos..].to_vec();
+                    let block_jumps = precompute_block_jumps(&code)?;
                     bodies.push(FuncBody {
                         local_i32_count,
                         code,
+                        block_jumps,
                     });
+                    spos = body_end;
                 }
             }
             11 => {
-                // Data section
-                let count = read_leb_u32(bytes, &mut pos)?;
+                let count = read_leb_u32(sec, &mut spos)? as usize;
+                data_segments =
+                    checked_reserve(count, MAX_WASM_DATA_SEGS, sec.len() - spos, "data segments")?;
                 for _ in 0..count {
-                    let mem_idx = read_leb_u32(bytes, &mut pos)?;
+                    let mem_idx = read_leb_u32(sec, &mut spos)?;
                     if mem_idx != 0 {
                         return Err(WasmTrap::InvalidModule("non-zero data memory index".into()));
                     }
-                    if bytes.get(pos) != Some(&0x41) {
+                    if sec.get(spos) != Some(&0x41) {
                         return Err(WasmTrap::InvalidModule("data offset must be i32.const".into()));
                     }
-                    pos += 1;
-                    let offset = read_leb_i32(bytes, &mut pos)? as u32;
-                    if bytes.get(pos) != Some(&0x0B) {
+                    spos += 1;
+                    let offset = read_leb_i32(sec, &mut spos)? as u32;
+                    if sec.get(spos) != Some(&0x0B) {
                         return Err(WasmTrap::InvalidModule("data offset missing end".into()));
                     }
-                    pos += 1;
-                    let dlen = read_leb_u32(bytes, &mut pos)? as usize;
-                    let dend = pos
+                    spos += 1;
+                    let dlen = read_leb_u32(sec, &mut spos)? as usize;
+                    let dend = spos
                         .checked_add(dlen)
                         .ok_or_else(|| WasmTrap::InvalidModule("data segment overflow".into()))?;
-                    if dend > sec_end {
+                    if dend > sec.len() {
                         return Err(WasmTrap::InvalidModule("data segment truncated".into()));
                     }
                     data_segments.push(DataSegment {
                         offset,
-                        bytes: bytes[pos..dend].to_vec(),
+                        bytes: sec[spos..dend].to_vec(),
                     });
-                    pos = dend;
+                    spos = dend;
                 }
             }
             other => {
@@ -1140,11 +1272,12 @@ fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule,
                 )));
             }
         }
-        if pos != sec_end {
+        if spos != sec.len() {
             return Err(WasmTrap::InvalidModule(format!(
                 "section {sec_id} trailing bytes"
             )));
         }
+        pos = sec_end;
     }
 
     if func_type_indices.len() != bodies.len() {
@@ -1187,21 +1320,15 @@ pub mod wasm_builder {
         out.extend_from_slice(payload);
     }
 
-    /// Builds a valid WASM 1.0 module exporting `add(i32, i32) -> i32`.
     pub fn build_add_module() -> Vec<u8> {
         let mut m = b"\0asm\x01\x00\x00\x00".to_vec();
-        // Type section: 1 type: (i32, i32) -> i32
         section(1, &[1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F], &mut m);
-        // Function section: 1 func of type 0
         section(3, &[1, 0], &mut m);
-        // Memory section: 1 memory, min 1 page, max 2 pages
         section(5, &[1, 1, 1, 2], &mut m);
-        // Export section: "add" -> func 0
         let mut exp = vec![1, 3];
         exp.extend_from_slice(b"add");
         exp.extend_from_slice(&[0x00, 0]);
         section(7, &exp, &mut m);
-        // Code section: local.get 0, local.get 1, i32.add, end
         let body = [0u8, 0x20, 0, 0x20, 1, 0x6A, 0x0B];
         let mut code = vec![1, body.len() as u8];
         code.extend_from_slice(&body);
@@ -1209,7 +1336,6 @@ pub mod wasm_builder {
         m
     }
 
-    /// Builds a valid WASM 1.0 module with an infinite loop `spin() -> i32` to test fuel exhaustion.
     pub fn build_infinite_loop_module() -> Vec<u8> {
         let mut m = b"\0asm\x01\x00\x00\x00".to_vec();
         section(1, &[1, 0x60, 0, 1, 0x7F], &mut m);
@@ -1218,7 +1344,6 @@ pub mod wasm_builder {
         exp.extend_from_slice(b"spin");
         exp.extend_from_slice(&[0x00, 0]);
         section(7, &exp, &mut m);
-        // loop (void) br 0 end i32.const 0 end
         let body = [0u8, 0x03, 0x40, 0x0C, 0, 0x0B, 0x41, 0, 0x0B];
         let mut code = vec![1, body.len() as u8];
         code.extend_from_slice(&body);
@@ -1226,7 +1351,6 @@ pub mod wasm_builder {
         m
     }
 
-    /// Builds a WASM module attempting an ambient `wasi_snapshot_preview1.fd_write` import (MUST be rejected!).
     pub fn build_ambient_wasi_import_module() -> Vec<u8> {
         let mut m = b"\0asm\x01\x00\x00\x00".to_vec();
         section(1, &[1, 0x60, 0, 0], &mut m);
@@ -1241,6 +1365,40 @@ pub mod wasm_builder {
         section(2, &imp, &mut m);
         m
     }
+
+    pub fn build_env_log_module() -> Vec<u8> {
+        let mut m = b"\0asm\x01\x00\x00\x00".to_vec();
+        section(1, &[1, 0x60, 2, 0x7F, 0x7F, 0], &mut m);
+        let mut imp = vec![1, 3];
+        imp.extend_from_slice(b"env");
+        imp.push(8);
+        imp.extend_from_slice(b"lyon_log");
+        imp.extend_from_slice(&[0x00, 0]);
+        section(2, &imp, &mut m);
+        m
+    }
+
+    /// Builds a WASM module exporting `lyon_invoke(i32, i32) -> i32` writing invalid JSON (`{bad`) at offset 4096.
+    pub fn build_bad_json_invoke_module() -> Vec<u8> {
+        let mut m = b"\0asm\x01\x00\x00\x00".to_vec();
+        section(1, &[1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F], &mut m);
+        section(3, &[1, 0], &mut m);
+        section(5, &[1, 1, 1, 2], &mut m);
+        let mut exp = vec![1, 11];
+        exp.extend_from_slice(b"lyon_invoke");
+        exp.extend_from_slice(&[0x00, 0]);
+        section(7, &exp, &mut m);
+        // Write 4 bytes (`{bad`) via data segment at 4096, return 4
+        let body = [0u8, 0x41, 4, 0x0B];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        section(10, &code, &mut m);
+        // Data segment: count=1, mem=0, i32.const 4096 (0x41 0x80 0x20), end (0x0B), len=4, "{bad"
+        let mut data = vec![1, 0, 0x41, 0x80, 0x20, 0x0B, 4];
+        data.extend_from_slice(b"{bad");
+        section(11, &data, &mut m);
+        m
+    }
 }
 
 #[cfg(test)]
@@ -1251,7 +1409,7 @@ mod tests {
 
     const TEST_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn test_manifest(tool: &str) -> PluginManifest {
+    fn test_manifest(tool: &str, perms: Vec<String>) -> PluginManifest {
         PluginManifest {
             name: "wasm_calc".into(),
             version: "1.0.0".into(),
@@ -1267,7 +1425,7 @@ mod tests {
                 widget_id: None,
                 cluster: None,
             }],
-            permissions: Some(vec![]),
+            permissions: Some(perms),
         }
     }
 
@@ -1280,7 +1438,7 @@ mod tests {
         // 1. Valid SHA-256 pinned WASM plugin executes deterministically & emits valid PluginToolInvoke
         let add_path = dir.join("add.wasm");
         std::fs::write(&add_path, wasm_builder::build_add_module()).unwrap();
-        let manifest = test_manifest("add");
+        let manifest = test_manifest("add", vec![]);
         let entry = pin_entry(
             &manifest.name,
             &manifest.version,
@@ -1305,10 +1463,24 @@ mod tests {
         assert_eq!(receipt.ok, Some(true));
         assert_eq!(receipt.result, Some(json!({"value": 42})));
 
+        // #1: Oversized module MUST fail BEFORE hashing!
+        assert!(
+            WasmPluginInstance::load_verified(
+                manifest.clone(),
+                &lock,
+                &add_path,
+                WasmLimits {
+                    max_module_bytes: 8,
+                    ..WasmLimits::default()
+                }
+            )
+            .is_err()
+        );
+
         // Undeclared tool is rejected fail-closed!
         assert!(inst.invoke_tool("secret_tool", &json!({})).is_err());
 
-        // Clean teardown zeroes memory and fails closed on subsequent calls!
+        // #8: Clean teardown volatile-zeroes memory and fails closed on subsequent calls!
         inst.close();
         assert!(inst.is_closed());
         assert_eq!(
@@ -1322,14 +1494,13 @@ mod tests {
         std::fs::write(&add_path, &tampered).unwrap();
         assert!(
             WasmPluginInstance::load_verified(manifest, &lock, &add_path, WasmLimits::default())
-                .is_err(),
-            "tampered wasm bytes must fail SHA-256 lockfile check"
+                .is_err()
         );
 
-        // 3. Infinite loop MUST trap on FuelExhausted (never hang!)
+        // 3. Infinite loop MUST trap on FuelExhausted & emit negative PluginToolInvoke receipt!
         let spin_path = dir.join("spin.wasm");
         std::fs::write(&spin_path, wasm_builder::build_infinite_loop_module()).unwrap();
-        let spin_manifest = test_manifest("spin");
+        let spin_manifest = test_manifest("spin", vec![]);
         let spin_entry = pin_entry(
             &spin_manifest.name,
             &spin_manifest.version,
@@ -1361,10 +1532,10 @@ mod tests {
         assert_eq!(spin_receipt.ok, Some(false));
         assert!(spin_receipt.error.unwrap().contains("fuel"));
 
-        // 4. Ambient WASI FS/net import MUST be rejected fail-closed at load time!
+        // 4. Ambient WASI import MUST be rejected fail-closed!
         let wasi_path = dir.join("wasi.wasm");
         std::fs::write(&wasi_path, wasm_builder::build_ambient_wasi_import_module()).unwrap();
-        let wasi_manifest = test_manifest("noop");
+        let wasi_manifest = test_manifest("noop", vec![]);
         let wasi_entry = pin_entry(
             &wasi_manifest.name,
             &wasi_manifest.version,
@@ -1378,16 +1549,102 @@ mod tests {
             lockfile_version: 1,
             plugins: vec![wasi_entry],
         };
+        assert!(WasmPluginInstance::load_verified(
+            wasi_manifest,
+            &wasi_lock,
+            &wasi_path,
+            WasmLimits::default()
+        )
+        .is_err());
+
+        // 5. #3: `env.lyon_log` MUST be denied without explicit `"ui"` permission in BOTH manifest & lockfile!
+        let log_path = dir.join("log.wasm");
+        std::fs::write(&log_path, wasm_builder::build_env_log_module()).unwrap();
+        let m_no_log = test_manifest("noop", vec![]);
+        let e_no_log = pin_entry(
+            &m_no_log.name,
+            &m_no_log.version,
+            TEST_COMMIT,
+            PluginRuntime::Wasm,
+            &[],
+            &log_path,
+        )
+        .unwrap();
+        let l_no_log = PluginLockfile {
+            lockfile_version: 1,
+            plugins: vec![e_no_log],
+        };
         assert!(
-            WasmPluginInstance::load_verified(
-                wasi_manifest,
-                &wasi_lock,
-                &wasi_path,
-                WasmLimits::default()
-            )
-            .is_err(),
-            "ambient WASI import must be refused (zero ambient authority)"
+            WasmPluginInstance::load_verified(m_no_log, &l_no_log, &log_path, WasmLimits::default())
+                .is_err(),
+            "env.lyon_log must be denied without explicit ui permission"
         );
+        // Manifest claiming `"ui"` when lockfile does NOT grant `"ui"` MUST fail closed!
+        let m_with_ui = test_manifest("noop", vec!["ui".into()]);
+        assert!(
+            WasmPluginInstance::load_verified(m_with_ui.clone(), &l_no_log, &log_path, WasmLimits::default())
+                .is_err(),
+            "manifest cannot escalate permissions beyond lockfile"
+        );
+        let e_with_ui = pin_entry(
+            &m_with_ui.name,
+            &m_with_ui.version,
+            TEST_COMMIT,
+            PluginRuntime::Wasm,
+            &["ui".into()],
+            &log_path,
+        )
+        .unwrap();
+        let l_with_ui = PluginLockfile {
+            lockfile_version: 1,
+            plugins: vec![e_with_ui],
+        };
+        assert!(
+            WasmPluginInstance::load_verified(m_with_ui, &l_with_ui, &log_path, WasmLimits::default())
+                .is_ok()
+        );
+
+        // 6. #4 + #5: Malformed body local overrun & huge untrusted param count return Err (ZERO panic/OOM!)
+        let mut malformed_body = b"\0asm\x01\x00\x00\x00".to_vec();
+        wasm_builder::section(1, &[1, 0x60, 0, 0], &mut malformed_body);
+        wasm_builder::section(3, &[1, 0], &mut malformed_body);
+        // Body declares length=2, local_decl_cnt=5 (overruns body_end!)
+        wasm_builder::section(10, &[1, 2, 5, 1], &mut malformed_body);
+        assert!(decode_wasm_module(&malformed_body, 16).is_err());
+
+        let mut oom_params = b"\0asm\x01\x00\x00\x00".to_vec();
+        // Type section declaring 1 type with 1,000,000,000 params (LEB128)
+        wasm_builder::section(1, &[1, 0x60, 0x80, 0x94, 0xEB, 0xDC, 0x03, 0], &mut oom_params);
+        assert!(decode_wasm_module(&oom_params, 16).is_err());
+
+        // 7. #7: Invalid JSON output from `lyon_invoke` produces negative `PluginToolInvoke` receipt (NEVER Ok string!)
+        let bad_json_path = dir.join("bad_json.wasm");
+        std::fs::write(&bad_json_path, wasm_builder::build_bad_json_invoke_module()).unwrap();
+        let bj_manifest = test_manifest("echo_json", vec![]);
+        let bj_entry = pin_entry(
+            &bj_manifest.name,
+            &bj_manifest.version,
+            TEST_COMMIT,
+            PluginRuntime::Wasm,
+            &[],
+            &bad_json_path,
+        )
+        .unwrap();
+        let bj_lock = PluginLockfile {
+            lockfile_version: 1,
+            plugins: vec![bj_entry],
+        };
+        let mut bj_inst = WasmPluginInstance::load_verified(
+            bj_manifest,
+            &bj_lock,
+            &bad_json_path,
+            WasmLimits::default(),
+        )
+        .unwrap();
+        let bj_receipt = bj_inst.invoke_tool("echo_json", &json!({})).unwrap();
+        assert_eq!(bj_receipt.ok, Some(false));
+        assert!(bj_receipt.result.is_none());
+        assert!(bj_receipt.error.unwrap().contains("JSON"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

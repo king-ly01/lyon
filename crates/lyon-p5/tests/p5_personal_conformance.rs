@@ -285,11 +285,67 @@ async fn p5_local_routines_zero_idle_overhead_file_watch_policy_and_shutdown_bar
             self.0.store(true, Ordering::SeqCst);
         }
     }
+    // #12: Read-only engine MUST refuse write-requiring background routine!
+    let ro_engine = Arc::new(LocalRoutineEngine::new(ws.clone(), 2, false));
+    assert!(
+        ro_engine
+            .spawn_background(rt_spec.clone(), |_| async { Ok("no".into()) })
+            .await
+            .is_err(),
+        "read-only engine must refuse write-requiring spawn_background"
+    );
+
+    // #11: DesktopEvent live trigger fires via guarded run_once and cancels cleanly back to 0!
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_c = Arc::clone(&fired);
+    let de_spec = RoutineSpec {
+        id: "rt_desktop_ev".into(),
+        name: "Desktop Alert".into(),
+        trigger: RoutineTrigger::DesktopEvent {
+            surface: "WeCom".into(),
+            contains_text: "BUILD_OK".into(),
+        },
+        prompt: "notify".into(),
+        enabled: true,
+        requires_write: false,
+        timeout_ms: 500,
+        created_at_ms: 2,
+        last_run_ms: None,
+        run_count: 0,
+    };
     engine
-        .spawn_background(rt_spec, move |_s| async move {
+        .schedule_routine(
+            de_spec,
+            Arc::new(move |_| {
+                let fc = Arc::clone(&fired_c);
+                Box::pin(async move {
+                    fc.store(true, Ordering::SeqCst);
+                    Ok("fired".into())
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.active_task_count().await, 1);
+    let _ = engine.dispatch_desktop_event("WeCom", "CI BUILD_OK");
+    for _ in 0..40 {
+        if fired.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fired.load(Ordering::SeqCst), "DesktopEvent routine trigger must fire");
+    assert!(engine.cancel_routine("rt_desktop_ev").await);
+    assert_eq!(engine.active_task_count().await, 0);
+
+    let mut long_spec = rt_spec.clone();
+    long_spec.timeout_ms = 30_000;
+    engine
+        .spawn_background(long_spec, move |_s| async move {
             let _flag = DropFlag(exited_c);
             let _ = started_tx.send(());
             tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok("done".into())
         })
         .await
         .unwrap();
@@ -309,6 +365,45 @@ async fn p5_local_routines_zero_idle_overhead_file_watch_policy_and_shutdown_bar
             );
         }
     );
+    assert_eq!(engine.active_task_count().await, 0);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[tokio::test]
+async fn p5_r2_cancellation_safe_routine_shutdown_never_wedges_waiters() {
+    let base = test_dir("r2_cancel_shut");
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let engine = Arc::new(LocalRoutineEngine::new(ws, 2, true));
+
+    let spec = RoutineSpec {
+        id: "rt_cancel_safe".into(),
+        name: "cancel_safe".into(),
+        trigger: RoutineTrigger::Interval { interval_secs: 60 },
+        prompt: "noop".into(),
+        enabled: true,
+        requires_write: false,
+        timeout_ms: 5000,
+        created_at_ms: 1,
+        last_run_ms: None,
+        run_count: 0,
+    };
+    engine
+        .spawn_background(spec, |_| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok("done".into())
+        })
+        .await
+        .unwrap();
+
+    // Even if first shutdown call is immediately timed out / cancelled, a follow-up shutdown()
+    // MUST complete cleanly without ever hanging!
+    let _ = tokio::time::timeout(Duration::from_nanos(1), engine.shutdown()).await;
+    tokio::time::timeout(Duration::from_secs(2), engine.shutdown())
+        .await
+        .expect("follow-up shutdown() after cancelled first shutdown must never wedge");
     assert_eq!(engine.active_task_count().await, 0);
 
     let _ = std::fs::remove_dir_all(&base);

@@ -1,19 +1,33 @@
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use lyon_contracts::plugins::{PluginLockfile, PluginManifest};
 use lyon_core::{WasmLimits, WasmPluginInstance};
+use lyon_desktop_client::ManagedDesktopClient;
 use lyon_memory::{ensure_path_outside_workspace_before_create, workspace_id_for_root};
 use lyon_p5::{
-    DuplexProvider, LocalRoutineEngine, LocalRoutineStore, PersonalMeetingSession, RoutineSpec,
-    RoutineTrigger,
+    DuplexProvider, LocalRoutineEngine, LocalRoutineStore, PersonalMeetingSession, ReflexAction,
+    RoutineCallback, RoutineSpec, RoutineTrigger, MAX_BARGE_IN_CANCEL_MS,
 };
 use serde_json::Value;
 
-static MEETING_SESSION: OnceLock<Mutex<Option<(String, Arc<PersonalMeetingSession>)>>> =
+/// #14: Workspace-isolated M6 meeting sessions keyed by canonical `workspace_id`.
+static MEETING_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<PersonalMeetingSession>>>> =
     OnceLock::new();
-static ROUTINE_ENGINE: OnceLock<Mutex<Option<(String, Arc<LocalRoutineEngine>)>>> = OnceLock::new();
+/// Workspace-isolated Routine engines keyed by canonical `workspace_id`.
+static ROUTINE_ENGINES: OnceLock<Mutex<HashMap<String, Arc<LocalRoutineEngine>>>> =
+    OnceLock::new();
+
+fn meetings_map() -> &'static Mutex<HashMap<String, Arc<PersonalMeetingSession>>> {
+    MEETING_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn engines_map() -> &'static Mutex<HashMap<String, Arc<LocalRoutineEngine>>> {
+    ROUTINE_ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Computes the canonical per-workspace Phase 5 external state path strictly OUTSIDE `cwd`
 /// WITHOUT creating any directories on disk (validates boundary BEFORE any filesystem write!).
@@ -62,55 +76,64 @@ pub fn get_or_init_routine_engine(
 ) -> io::Result<Arc<LocalRoutineEngine>> {
     let canon_ws = std::fs::canonicalize(cwd)?;
     let ws_id = workspace_id_for_root(&canon_ws)?;
-    let slot = ROUTINE_ENGINE.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((ref existing_ws, ref eng)) = *guard {
-        if existing_ws == &ws_id {
+    let mut guard = engines_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(eng) = guard.get(&ws_id) {
+        if eng.allow_write() == allow_write {
             return Ok(Arc::clone(eng));
         }
-        let prev = Arc::clone(eng);
-        *guard = None;
-        drop(guard);
-        shutdown_engine_blocking(prev);
-        let eng = Arc::new(LocalRoutineEngine::new(canon_ws, 2, allow_write));
-        let mut guard2 = slot.lock().unwrap_or_else(|e| e.into_inner());
-        *guard2 = Some((ws_id, Arc::clone(&eng)));
-        return Ok(eng);
     }
     let eng = Arc::new(LocalRoutineEngine::new(canon_ws, 2, allow_write));
-    *guard = Some((ws_id, Arc::clone(&eng)));
+    guard.insert(ws_id, Arc::clone(&eng));
     Ok(eng)
 }
 
-/// Cleanly shuts down any active M6 Meeting session and Local Routine engine asynchronously
-/// on the owning Tokio runtime (zero deadlock on current-thread or multi-threaded runtimes!).
+/// Cleanly shuts down ALL workspace M6 Meeting sessions and Local Routine engines asynchronously
+/// on the owning Tokio runtime (cancellation-safe, zero deadlock!).
 pub async fn shutdown_p5_runtime_async() {
-    if let Some(mslot) = MEETING_SESSION.get() {
-        if let Some((_ws, mtg)) = mslot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(mslot) = MEETING_SESSIONS.get() {
+        let drained: Vec<Arc<PersonalMeetingSession>> = mslot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for mtg in drained {
             mtg.stop();
         }
     }
-    if let Some(rslot) = ROUTINE_ENGINE.get() {
-        let taken = rslot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((_ws, eng)) = taken {
+    if let Some(rslot) = ROUTINE_ENGINES.get() {
+        let drained: Vec<Arc<LocalRoutineEngine>> = rslot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for eng in drained {
             eng.shutdown().await;
         }
     }
 }
 
-fn shutdown_engine_blocking(eng: Arc<LocalRoutineEngine>) {
-    const SYNC_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+fn shutdown_engines_blocking(engines: Vec<Arc<LocalRoutineEngine>>) {
+    const SYNC_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+    if engines.is_empty() {
+        return;
+    }
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| {
                 h.block_on(async {
-                    let _ = tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, eng.shutdown()).await;
+                    for eng in engines {
+                        let _ = tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, eng.shutdown()).await;
+                    }
                 });
             });
         }
         Ok(h) => {
             h.spawn(async move {
-                eng.shutdown().await;
+                for eng in engines {
+                    eng.shutdown().await;
+                }
             });
         }
         Err(_) => {
@@ -119,7 +142,9 @@ fn shutdown_engine_blocking(eng: Arc<LocalRoutineEngine>) {
                 .build()
             {
                 rt.block_on(async {
-                    let _ = tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, eng.shutdown()).await;
+                    for eng in engines {
+                        let _ = tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, eng.shutdown()).await;
+                    }
                 });
             }
         }
@@ -128,28 +153,50 @@ fn shutdown_engine_blocking(eng: Arc<LocalRoutineEngine>) {
 
 /// Synchronous exit guard for `fn main` / `Drop` (zero work if P5 was never used).
 pub fn shutdown_p5_runtime() {
-    if let Some(mslot) = MEETING_SESSION.get() {
-        if let Some((_ws, mtg)) = mslot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(mslot) = MEETING_SESSIONS.get() {
+        let drained: Vec<Arc<PersonalMeetingSession>> = mslot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for mtg in drained {
             mtg.stop();
         }
     }
-    if let Some(rslot) = ROUTINE_ENGINE.get() {
-        let taken = rslot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((_ws, eng)) = taken {
-            shutdown_engine_blocking(eng);
-        }
+    if let Some(rslot) = ROUTINE_ENGINES.get() {
+        let drained: Vec<Arc<LocalRoutineEngine>> = rslot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        shutdown_engines_blocking(drained);
     }
 }
 
-/// Handles Phase 5 Personal slash commands (`/meeting`, `/routine`, `/wasm-plugin`) with:
-/// - Strict read-only enforcement (zero disk writes for status/list/verify!)
-/// - Workspace boundary validation BEFORE creating directories
-/// - Zero startup overhead when unused
-pub fn handle_slash_command(
+fn make_store_recorder_callback(store: LocalRoutineStore) -> RoutineCallback {
+    Arc::new(move |spec: RoutineSpec| {
+        let st = store.clone();
+        Box::pin(async move {
+            st.record_run(&spec.id)?;
+            Ok(format!("routine `{}` executed: {}", spec.id, spec.prompt))
+        })
+    })
+}
+
+/// Async Phase 5 Personal slash command handler wiring:
+/// - Real `ManagedDesktopClient` forwarding for `/meeting note` & `/meeting barge-in` (`<200ms` hard deadline)
+/// - Workspace-isolated meeting sessions (`HashMap<workspace_id, ...>`)
+/// - Real on-demand trigger scheduling & cancellation for `/routine add|enable|disable|remove|run`
+///   (dropping active background tasks back to 0 when the last enabled routine stops!)
+/// - Strictly read-only status/list/verify queries creating zero disk state
+pub async fn handle_slash_command_async(
     name: &str,
     arg: &str,
     cwd: &Path,
     allow_write: bool,
+    desktop_client: Option<Arc<ManagedDesktopClient>>,
 ) -> crate::Result<String> {
     let (ws_id, state_path) = resolve_p5_workspace_state_dir(cwd)?;
     let trimmed = arg.trim();
@@ -161,24 +208,25 @@ pub fn handle_slash_command(
             let rest = parts.next().unwrap_or("").trim();
 
             if sub.is_empty() || sub == "status" {
-                let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                let g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((ref cur_ws, ref mtg)) = *g {
-                    if cur_ws == &ws_id {
-                        let st = mtg.status();
-                        return Ok(format!(
-                            "M6 会议模式状态：session={}, provider={}, active={}, segments={}, action_items={}, barge_ins={}, fps_budget={}",
-                            st.session_id,
-                            st.provider.as_str(),
-                            st.active,
-                            st.segment_count,
-                            st.action_items_count,
-                            st.barge_in_count,
-                            st.fps_budget
-                        ));
-                    }
+                let mtg = meetings_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&ws_id)
+                    .cloned();
+                if let Some(mtg) = mtg {
+                    let st = mtg.status();
+                    return Ok(format!(
+                        "M6 会议模式状态：session={}, provider={}, active={}, segments={}, action_items={}, barge_ins={}, fps_budget={}",
+                        st.session_id,
+                        st.provider.as_str(),
+                        st.active,
+                        st.segment_count,
+                        st.action_items_count,
+                        st.barge_in_count,
+                        st.fps_budget
+                    ));
                 }
-                return Ok("当前无进行中的 M6 实时会议会话（使用 `/meeting start [openai_realtime|gemini_live|qwen_omni]` 启动）。".into());
+                return Ok("当前工作区无进行中的 M6 实时会议会话（使用 `/meeting start [openai_realtime|gemini_live|qwen_omni]` 启动）。".into());
             }
 
             if !allow_write {
@@ -194,10 +242,13 @@ pub fn handle_slash_command(
                     };
                     let sid = format!("mtg_{}_{}", &ws_id[..8], std::process::id());
                     let mtg = Arc::new(PersonalMeetingSession::start(&sid, provider, 2)?);
-                    let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((_old_ws, old_mtg)) = g.replace((ws_id, Arc::clone(&mtg))) {
-                        old_mtg.stop();
+                    // Only replaces THIS workspace's slot; other workspaces are completely isolated!
+                    let old = meetings_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(ws_id, Arc::clone(&mtg));
+                    if let Some(prev) = old {
+                        prev.stop();
                     }
                     Ok(format!(
                         "已启动 M6 实时会议模式：session={sid}, provider={}, fps_budget=2",
@@ -206,14 +257,12 @@ pub fn handle_slash_command(
                 }
                 "swap" => {
                     let provider = DuplexProvider::parse(rest)?;
-                    let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                    let g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((ref cur_ws, ref mtg)) = *g else {
-                        return Err("尚无活动会议会话".into());
-                    };
-                    if cur_ws != &ws_id {
-                        return Err("当前工作区无活动会议会话".into());
-                    }
+                    let mtg = meetings_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                        .ok_or("当前工作区无活动会议会话")?;
                     mtg.swap_provider(provider)?;
                     Ok(format!("已热切换 M6 双工模型适配器：{}", provider.as_str()))
                 }
@@ -221,31 +270,64 @@ pub fn handle_slash_command(
                     if rest.is_empty() {
                         return Err("用法：/meeting note <内容>".into());
                     }
-                    let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                    let g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((ref cur_ws, ref mtg)) = *g else {
-                        return Err("尚无活动会议会话".into());
+                    let mtg = meetings_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                        .ok_or("当前工作区无活动会议会话")?;
+                    let (action, frame, wire) = mtg.ingest_utterance("user", rest)?;
+                    let wire_provider = wire
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+
+                    // #9 + #10: Forward validated frame to live `lyon-desktopd` when connected!
+                    let remote_status = if let Some(ref client) = desktop_client {
+                        match &action {
+                            ReflexAction::BargeIn { matched } => {
+                                let (_bf, us, resp) =
+                                    mtg.trigger_barge_in(matched, Some(client.as_ref())).await?;
+                                format!("desktopd_barge_in=ok({us}µs, resp={})", resp.unwrap_or(Value::Null))
+                            }
+                            _ => {
+                                let resp = mtg
+                                    .forward_frame_to_desktopd(
+                                        &frame,
+                                        client.as_ref(),
+                                        Duration::from_millis(u64::from(MAX_BARGE_IN_CANCEL_MS)),
+                                    )
+                                    .await?;
+                                format!("desktopd_duplex=ok(decision={})", resp["decision"])
+                            }
+                        }
+                    } else {
+                        "desktopd=local_only".into()
                     };
-                    if cur_ws != &ws_id {
-                        return Err("当前工作区无活动会议会话".into());
-                    }
-                    let (action, frame, _wire) = mtg.ingest_utterance("user", rest)?;
                     Ok(format!(
-                        "已记录会议片段 seq={} (reflex={action:?}, channel={:?})",
+                        "已记录会议片段 seq={} (provider={wire_provider}, reflex={action:?}, channel={:?}, {remote_status})",
                         frame.seq, frame.channel
                     ))
                 }
                 "barge-in" => {
-                    let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                    let g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((ref cur_ws, ref mtg)) = *g else {
-                        return Err("尚无活动会议会话".into());
+                    let mtg = meetings_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                        .ok_or("当前工作区无活动会议会话")?;
+                    // #9 + #10: Invoke real `trigger_barge_in` with hard <200ms absolute deadline!
+                    let (frame, elapsed_us, remote) = mtg
+                        .trigger_barge_in("user_slash_barge_in", desktop_client.as_deref())
+                        .await?;
+                    let remote_note = match remote {
+                        Some(r) => format!(", desktopd_cancel={}", r["cancel_active"]),
+                        None => ", desktopd=local_only".into(),
                     };
-                    if cur_ws != &ws_id {
-                        return Err("当前工作区无活动会议会话".into());
-                    }
-                    let (epoch, us) = mtg.brake().trip();
-                    Ok(format!("已触发 M6 语音 Barge-In 紧急制动 (gen={epoch}, latency={us}µs < 200ms)"))
+                    Ok(format!(
+                        "已触发 M6 语音 Barge-In 紧急制动 (seq={}, latency={elapsed_us}µs < 200ms{remote_note})",
+                        frame.seq
+                    ))
                 }
                 "export" => {
                     let rel = if rest.is_empty() {
@@ -253,21 +335,22 @@ pub fn handle_slash_command(
                     } else {
                         rest
                     };
-                    let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                    let g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((ref cur_ws, ref mtg)) = *g else {
-                        return Err("尚无活动会议会话".into());
-                    };
-                    if cur_ws != &ws_id {
-                        return Err("当前工作区无活动会议会话".into());
-                    }
+                    let mtg = meetings_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                        .ok_or("当前工作区无活动会议会话")?;
                     let bytes = mtg.export_markdown(cwd, rel)?;
                     Ok(format!("已安全导出会议纪要：{rel} ({bytes} bytes)"))
                 }
                 "stop" => {
-                    let slot = MEETING_SESSION.get_or_init(|| Mutex::new(None));
-                    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((_ws, mtg)) = g.take() {
+                    // Only removes THIS workspace's meeting session!
+                    let taken = meetings_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&ws_id);
+                    if let Some(mtg) = taken {
                         let st = mtg.status();
                         mtg.stop();
                         return Ok(format!(
@@ -275,7 +358,7 @@ pub fn handle_slash_command(
                             st.session_id, st.segment_count, st.action_items_count
                         ));
                     }
-                    Ok("当前无活动会议会话。".into())
+                    Ok("当前工作区无活动会议会话。".into())
                 }
                 other => Err(format!(
                     "未知 /meeting 子命令 `{other}`（支持：start|status|swap|note|barge-in|export|stop）"
@@ -290,13 +373,22 @@ pub fn handle_slash_command(
 
             if sub.is_empty() || sub == "list" {
                 let list = LocalRoutineStore::list_read_only(&state_path.join("routines"), cwd)?;
+                let active_bg = if let Some(eng) = engines_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&ws_id)
+                    .cloned()
+                {
+                    eng.active_task_count().await
+                } else {
+                    0
+                };
                 if list.is_empty() {
-                    return Ok(
-                        "当前工作区无本地 Routine（零后台常驻开销；使用 `/routine add <id> <interval_secs> <prompt>` 添加）。"
-                            .into(),
-                    );
+                    return Ok(format!(
+                        "当前工作区无本地 Routine（active_bg={active_bg}，零后台常驻开销；使用 `/routine add <rt_id> <interval_secs> <prompt>` 添加）。"
+                    ));
                 }
-                let mut lines = vec![format!("本地 Routines ({})：", list.len())];
+                let mut lines = vec![format!("本地 Routines ({}, active_bg={active_bg})：", list.len())];
                 for r in list {
                     lines.push(format!(
                         "- {} ({}, enabled={}, runs={}, trigger={:?})",
@@ -307,7 +399,7 @@ pub fn handle_slash_command(
             }
 
             if !allow_write {
-                return Err(format!("当前权限或模式禁止修改本地 Routine (`/routine {sub}`)").into());
+                return Err(format!("当前权限或模式禁止修改或运行本地 Routine (`/routine {sub}`)").into());
             }
 
             let (_ws, state) = ensure_p5_workspace_state_dir(cwd)?;
@@ -344,9 +436,13 @@ pub fn handle_slash_command(
                         run_count: 0,
                     };
                     let saved = store.upsert(spec)?;
-                    let _eng = get_or_init_routine_engine(cwd, allow_write)?;
+                    // #11: Schedule real on-demand trigger task!
+                    let eng = get_or_init_routine_engine(cwd, allow_write)?;
+                    eng.schedule_routine(saved.clone(), make_store_recorder_callback(store))
+                        .await?;
+                    let active = eng.active_task_count().await;
                     Ok(format!(
-                        "已保存本地 Routine：{} (every {}s, enabled={})",
+                        "已保存并启动本地 Routine：{} (every {}s, enabled={}, active_bg={active})",
                         saved.id, secs, saved.enabled
                     ))
                 }
@@ -356,9 +452,39 @@ pub fn handle_slash_command(
                     }
                     let enabled = sub == "enable";
                     let updated = store.set_enabled(rest, enabled)?;
+                    let eng = get_or_init_routine_engine(cwd, allow_write)?;
+                    if enabled {
+                        eng.schedule_routine(updated.clone(), make_store_recorder_callback(store))
+                            .await?;
+                    } else {
+                        let _ = eng.cancel_routine(&updated.id).await;
+                    }
+                    let active = eng.active_task_count().await;
                     Ok(format!(
-                        "Routine {} 已设置为 enabled={}",
+                        "Routine {} 已设置为 enabled={} (active_bg={active})",
                         updated.id, updated.enabled
+                    ))
+                }
+                "run" => {
+                    if rest.is_empty() {
+                        return Err("用法：/routine run <rt_id>".into());
+                    }
+                    let spec = store
+                        .list()?
+                        .into_iter()
+                        .find(|r| r.id == rest)
+                        .ok_or_else(|| format!("未找到 Routine：{rest}"))?;
+                    let eng = get_or_init_routine_engine(cwd, allow_write)?;
+                    let cb = make_store_recorder_callback(store);
+                    let receipt = eng
+                        .run_once(&spec, cwd, allow_write, move |s| cb(s))
+                        .await?;
+                    if !receipt.ok {
+                        return Err(receipt.error.unwrap_or_else(|| "routine run failed".into()).into());
+                    }
+                    Ok(format!(
+                        "已立即执行 Routine {} ({}ms): {}",
+                        receipt.routine_id, receipt.elapsed_ms, receipt.output
                     ))
                 }
                 "remove" => {
@@ -366,14 +492,22 @@ pub fn handle_slash_command(
                         return Err("用法：/routine remove <rt_id>".into());
                     }
                     let removed = store.remove(rest)?;
+                    if let Some(eng) = engines_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                    {
+                        let _ = eng.cancel_routine(rest).await;
+                    }
                     Ok(if removed {
-                        format!("已删除 Routine：{rest}")
+                        format!("已停止并删除 Routine：{rest}")
                     } else {
                         format!("未找到 Routine：{rest}")
                     })
                 }
                 other => Err(format!(
-                    "未知 /routine 子命令 `{other}`（支持：list|add|enable|disable|remove）"
+                    "未知 /routine 子命令 `{other}`（支持：list|add|enable|disable|run|remove|shutdown）"
                 )
                 .into()),
             }
@@ -475,94 +609,186 @@ mod tests {
     use super::*;
 
     #[test]
-    fn p5_runtime_strict_ro_gating_meeting_routine_wasm_and_safe_shutdown() {
+    fn p5_runtime_r2_workspace_isolation_real_scheduling_desktopd_barge_in_and_shutdown() {
         let base = std::env::temp_dir().join(format!("lyon_p5_rt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let ws = base.join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
+        let ws_a = base.join("ws_a");
+        let ws_b = base.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
 
-        let (_, expected_state) = resolve_p5_workspace_state_dir(&ws).unwrap();
-
-        // 1. Read-only queries create ZERO state dirs on disk!
-        let m_st = handle_slash_command("/meeting", "status", &ws, false).unwrap();
-        assert!(m_st.contains("无进行中"));
-        let r_ls = handle_slash_command("/routine", "list", &ws, false).unwrap();
-        assert!(r_ls.contains("零后台常驻开销"));
-        let w_ls = handle_slash_command("/wasm-plugin", "list", &ws, false).unwrap();
-        assert!(w_ls.contains("WASM"));
-        assert!(
-            !expected_state.exists(),
-            "read-only P5 commands must NEVER create state dirs"
-        );
-
-        // 2. Read-only mode MUST refuse all mutating P5 commands!
-        assert!(handle_slash_command("/meeting", "start qwen_omni", &ws, false).is_err());
-        assert!(handle_slash_command("/routine", "add rt_daily 60 check git", &ws, false).is_err());
-        assert!(handle_slash_command("/wasm-plugin", "run m l w t", &ws, false).is_err());
-
-        // 3. Writable `/meeting` lifecycle + barge-in + export
-        assert!(handle_slash_command("/meeting", "start gemini_live", &ws, true)
-            .unwrap()
-            .contains("gemini_live"));
-        assert!(handle_slash_command("/meeting", "note TODO: ship v2", &ws, true)
-            .unwrap()
-            .contains("seq=1"));
-        assert!(handle_slash_command("/meeting", "barge-in", &ws, true)
-            .unwrap()
-            .contains("Barge-In"));
-        assert!(handle_slash_command("/meeting", "export docs/mtg.md", &ws, true)
-            .unwrap()
-            .contains("docs/mtg.md"));
-        assert!(ws.join("docs/mtg.md").exists());
-        assert!(handle_slash_command("/meeting", "stop", &ws, true)
-            .unwrap()
-            .contains("已结束"));
-
-        // 4. Writable `/routine` lifecycle
-        assert!(handle_slash_command("/routine", "add rt_check 60 git status", &ws, true)
-            .unwrap()
-            .contains("rt_check"));
-        assert!(handle_slash_command("/routine", "list", &ws, false)
-            .unwrap()
-            .contains("rt_check"));
-        assert!(handle_slash_command("/routine", "remove rt_check", &ws, true)
-            .unwrap()
-            .contains("已删除"));
-
-        // 5. Async shutdown on `Builder::new_current_thread()` with LIVE routine task (zero deadlock!)
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+
         rt.block_on(async {
-            let eng = get_or_init_routine_engine(&ws, true).unwrap();
-            let spec = RoutineSpec {
-                id: "rt_live_ct".into(),
-                name: "live".into(),
-                trigger: RoutineTrigger::Interval { interval_secs: 60 },
-                prompt: "noop".into(),
-                enabled: true,
-                requires_write: false,
-                timeout_ms: 1000,
-                created_at_ms: 1,
-                last_run_ms: None,
-                run_count: 0,
+            let (_, expected_state_a) = resolve_p5_workspace_state_dir(&ws_a).unwrap();
+
+            // 1. Read-only queries create ZERO state dirs on disk!
+            assert!(
+                handle_slash_command_async("/meeting", "status", &ws_a, false, None)
+                    .await
+                    .unwrap()
+                    .contains("无进行中")
+            );
+            assert!(
+                handle_slash_command_async("/routine", "list", &ws_a, false, None)
+                    .await
+                    .unwrap()
+                    .contains("active_bg=0")
+            );
+            assert!(
+                !expected_state_a.exists(),
+                "read-only P5 commands must NEVER create state dirs"
+            );
+
+            // 2. Read-only mode MUST refuse all mutating P5 commands!
+            assert!(handle_slash_command_async("/meeting", "start qwen_omni", &ws_a, false, None).await.is_err());
+            assert!(handle_slash_command_async("/routine", "add rt_daily 60 check git", &ws_a, false, None).await.is_err());
+            assert!(handle_slash_command_async("/wasm-plugin", "run m l w t", &ws_a, false, None).await.is_err());
+
+            // 3. #14: Workspace-isolated meeting sessions (ws_b start/stop NEVER touches ws_a!)
+            assert!(
+                handle_slash_command_async("/meeting", "start gemini_live", &ws_a, true, None)
+                    .await
+                    .unwrap()
+                    .contains("gemini_live")
+            );
+            assert!(
+                handle_slash_command_async("/meeting", "start qwen_omni", &ws_b, true, None)
+                    .await
+                    .unwrap()
+                    .contains("qwen_omni")
+            );
+            assert!(
+                handle_slash_command_async("/meeting", "stop", &ws_b, true, None)
+                    .await
+                    .unwrap()
+                    .contains("已结束")
+            );
+            assert!(
+                handle_slash_command_async("/meeting", "status", &ws_a, false, None)
+                    .await
+                    .unwrap()
+                    .contains("gemini_live"),
+                "stopping ws_b must NEVER stop ws_a's active meeting session"
+            );
+
+            // 4. #9 + #10: Live ManagedDesktopClient wired into `/meeting note` & `/meeting barge-in`!
+            let desktopd_bin = Path::new("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd");
+            let live_client = if desktopd_bin.exists() {
+                let sock_dir = base.join("sock");
+                std::fs::create_dir_all(&sock_dir).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let mut cfg = lyon_desktop_client::DesktopClientConfig::default();
+                cfg.binary_path = Some(desktopd_bin.to_path_buf());
+                cfg.socket_path = sock_dir.join("rt_m6.sock");
+                cfg.simulated = true;
+                Some(Arc::new(ManagedDesktopClient::new(cfg)))
+            } else {
+                None
             };
-            eng.spawn_background(spec, |_| async {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            })
-            .await
-            .unwrap();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                shutdown_p5_runtime_async(),
+
+            let note_out = handle_slash_command_async(
+                "/meeting",
+                "note TODO: verify desktopd forwarding",
+                &ws_a,
+                true,
+                live_client.clone(),
             )
             .await
-            .expect("shutdown_p5_runtime_async must not deadlock on current-thread runtime");
+            .unwrap();
+            assert!(note_out.contains("seq=1"));
+            if live_client.is_some() {
+                assert!(note_out.contains("desktopd_duplex=ok"));
+            }
+
+            let barge_out = handle_slash_command_async(
+                "/meeting",
+                "barge-in",
+                &ws_a,
+                true,
+                live_client.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(barge_out.contains("Barge-In"));
+            if live_client.is_some() {
+                assert!(barge_out.contains("desktopd_cancel=true"));
+            }
+
+            if let Some(c) = live_client {
+                let _ = c.shutdown().await;
+            }
+
+            assert!(
+                handle_slash_command_async("/meeting", "export docs/mtg.md", &ws_a, true, None)
+                    .await
+                    .unwrap()
+                    .contains("docs/mtg.md")
+            );
+            assert!(ws_a.join("docs/mtg.md").exists());
+
+            // 5. #11: Real on-demand trigger scheduling & cancellation releasing active_bg back to 0!
+            let add_out = handle_slash_command_async(
+                "/routine",
+                "add rt_sched 60 git status",
+                &ws_a,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(add_out.contains("active_bg=1"));
+            let run_out = handle_slash_command_async("/routine", "run rt_sched", &ws_a, true, None)
+                .await
+                .unwrap();
+            assert!(run_out.contains("rt_sched"));
+            let dis_out =
+                handle_slash_command_async("/routine", "disable rt_sched", &ws_a, true, None)
+                    .await
+                    .unwrap();
+            assert!(dis_out.contains("active_bg=0"));
+            let en_out =
+                handle_slash_command_async("/routine", "enable rt_sched", &ws_a, true, None)
+                    .await
+                    .unwrap();
+            assert!(en_out.contains("active_bg=1"));
+            assert!(
+                handle_slash_command_async("/routine", "remove rt_sched", &ws_a, true, None)
+                    .await
+                    .unwrap()
+                    .contains("已停止并删除")
+            );
+            assert!(
+                handle_slash_command_async("/routine", "list", &ws_a, false, None)
+                    .await
+                    .unwrap()
+                    .contains("active_bg=0")
+            );
+
+            // 6. Async shutdown on current-thread runtime with LIVE scheduled routine (zero deadlock!)
+            let _ = handle_slash_command_async(
+                "/routine",
+                "add rt_live_ct 60 noop",
+                &ws_a,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), shutdown_p5_runtime_async())
+                .await
+                .expect("shutdown_p5_runtime_async must not deadlock on current-thread runtime");
         });
 
-        // 6. Sync `shutdown_p5_runtime()` from plain non-Tokio OS thread must NEVER panic!
-        let _eng_sync = get_or_init_routine_engine(&ws, true).unwrap();
+        // 7. Sync `shutdown_p5_runtime()` from plain non-Tokio OS thread must NEVER panic!
+        let _eng_sync = get_or_init_routine_engine(&ws_a, true).unwrap();
         std::thread::spawn(|| {
             shutdown_p5_runtime();
         })

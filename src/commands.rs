@@ -1366,7 +1366,13 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 rt.block_on(crate::p5_runtime::shutdown_p5_runtime_async());
                 return Ok("本地 Routine 引擎与 M6 会议会话已优雅关闭。".into());
             }
-            crate::p5_runtime::handle_slash_command(name, arg, &settings.root, allow_write)
+            rt.block_on(crate::p5_runtime::handle_slash_command_async(
+                name,
+                arg,
+                &settings.root,
+                allow_write,
+                crate::desktop::shared_desktopd_client(),
+            ))
         }
         "/undo" | "/redo" => {
             if crate::execution_policy(settings.permissions, settings.execution).write == crate::permissions::Level::Deny {

@@ -111,34 +111,99 @@ fn json_of<T: Serialize>(v: &T) -> Value {
 
 /// Opens a regular non-symlink file via `O_NOFOLLOW` (Unix) and reads all bytes + computes SHA-256
 /// directly from the opened file descriptor (zero pathname TOCTOU).
+const DEFAULT_MAX_PLUGIN_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(windows)]
+fn verify_windows_handle_regular_non_reparse(file: &std::fs::File, path: &Path) -> Result<(), PluginError> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    let mut info: ByHandleFileInformation = unsafe { core::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(PluginError::Io(format!(
+            "GetFileInformationByHandle failed on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
+        return Err(PluginError::Io(format!(
+            "refusing Windows reparse/directory plugin entrypoint: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn read_regular_nofollow_and_hash(path: &Path) -> Result<(Vec<u8>, String), PluginError> {
+    read_regular_nofollow_and_hash_bounded(path, DEFAULT_MAX_PLUGIN_FILE_BYTES)
+}
+
+fn read_regular_nofollow_and_hash_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String), PluginError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW across Linux (0x20000) / macOS (0x0100) via libc.
+        // O_NOFOLLOW | O_NONBLOCK so symlinks fail atomically and FIFOs cannot block before fstat!
         #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0o400_000;
+        const NOFOLLOW_NONBLOCK: i32 = 0o400_000 | 0o4_000;
         #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        const O_NOFOLLOW: i32 = 0;
-        opts.custom_flags(O_NOFOLLOW);
+        return Err(PluginError::Io(
+            "unsupported Unix OS without verified O_NOFOLLOW|O_NONBLOCK".into(),
+        ));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        opts.custom_flags(NOFOLLOW_NONBLOCK);
     }
     #[cfg(windows)]
     {
-        let meta = std::fs::symlink_metadata(path).map_err(io_err)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(PluginError::Io(format!(
-                "refusing non-regular or symlink plugin entrypoint: {}",
-                path.display()
-            )));
-        }
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x00200000): zero pre-open symlink_metadata TOCTOU!
+        opts.custom_flags(0x0020_0000);
     }
-    let mut file = opts
+    #[cfg(all(not(unix), not(windows)))]
+    return Err(PluginError::Io(
+        "unsupported platform for no-follow plugin entrypoint verification".into(),
+    ));
+
+    let file = opts
         .open(path)
         .map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
+    #[cfg(windows)]
+    verify_windows_handle_regular_non_reparse(&file, path)?;
+
     let meta = file
         .metadata()
         .map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
@@ -148,9 +213,28 @@ fn read_regular_nofollow_and_hash(path: &Path) -> Result<(Vec<u8>, String), Plug
             path.display()
         )));
     }
-    let mut bytes = Vec::with_capacity(meta.len().min(32 * 1024 * 1024) as usize);
-    file.read_to_end(&mut bytes)
+    if meta.len() > max_bytes as u64 {
+        return Err(PluginError::Protocol(format!(
+            "plugin entrypoint exceeds max_bytes ({} > {max_bytes}): {}",
+            meta.len(),
+            path.display()
+        )));
+    }
+    let cap = (meta.len() as usize).min(max_bytes);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(cap)
+        .map_err(|e| PluginError::Io(format!("allocation failed: {e}")))?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(PluginError::Protocol(format!(
+            "plugin entrypoint grew past max_bytes ({} > {max_bytes}): {}",
+            bytes.len(),
+            path.display()
+        )));
+    }
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -167,8 +251,16 @@ pub fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
 /// Verifies `entry` against the contract and compares its pinned SHA-256 to bytes read directly
 /// from an `O_NOFOLLOW`-opened regular file descriptor.
 pub fn verify_plugin_lock_bytes(entry: &PluginLockEntry, entrypoint: &Path) -> Result<Vec<u8>, PluginError> {
+    verify_plugin_lock_bytes_bounded(entry, entrypoint, DEFAULT_MAX_PLUGIN_FILE_BYTES)
+}
+
+pub fn verify_plugin_lock_bytes_bounded(
+    entry: &PluginLockEntry,
+    entrypoint: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
     validate("plugins", "PluginLockEntry", &json_of(entry)).map_err(PluginError::Lock)?;
-    let (bytes, actual) = read_regular_nofollow_and_hash(entrypoint)?;
+    let (bytes, actual) = read_regular_nofollow_and_hash_bounded(entrypoint, max_bytes)?;
     if actual != entry.sha256 {
         return Err(PluginError::ShaMismatch {
             expected: entry.sha256.clone(),

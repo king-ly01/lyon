@@ -540,13 +540,16 @@ impl PersonalMeetingSession {
     }
 
     /// Triggers `<200ms` voice Barge-In locally AND forwards the validated `BargeIn` frame to
-    /// `lyon-desktopd` over local UDS / Windows Named Pipe if `desktop_client` is provided.
+    /// `lyon-desktopd` over local UDS / Windows Named Pipe under ONE hard absolute `<200ms`
+    /// `tokio::time::timeout_at(deadline, ...)` covering connect + RPC!
     pub async fn trigger_barge_in(
         &self,
         reason: &str,
         desktop_client: Option<&ManagedDesktopClient>,
     ) -> io::Result<(DuplexFrame, u64, Option<Value>)> {
         let started = Instant::now();
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(MAX_BARGE_IN_CANCEL_MS));
         let (_epoch, _) = self.brake.trip();
         let (seq, provider) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -562,10 +565,26 @@ impl PersonalMeetingSession {
         };
 
         let remote_resp = if let Some(client) = desktop_client {
-            let resp = client
-                .duplex_barge_in(&self.session_id, seq, 50, reason)
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            let resp = tokio::time::timeout_at(
+                deadline,
+                client.duplex_barge_in(&self.session_id, seq, MAX_BARGE_IN_CANCEL_MS, reason),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("barge-in IPC exceeded hard {MAX_BARGE_IN_CANCEL_MS}ms deadline"),
+                )
+            })?
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            if resp.get("barge_in").and_then(Value::as_bool) != Some(true)
+                || resp.get("cancel_active").and_then(Value::as_bool) != Some(true)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("lyon-desktopd did not confirm barge-in cancel brake: {resp}"),
+                ));
+            }
             Some(resp)
         } else {
             None
@@ -590,6 +609,26 @@ impl PersonalMeetingSession {
         };
         validate_duplex_frame(&frame)?;
         Ok((frame, elapsed_us, remote_resp))
+    }
+
+    /// Forwards a contract-validated `DuplexFrame` to `lyon-desktopd` under a hard absolute deadline.
+    pub async fn forward_frame_to_desktopd(
+        &self,
+        frame: &DuplexFrame,
+        desktop_client: &ManagedDesktopClient,
+        timeout: std::time::Duration,
+    ) -> io::Result<Value> {
+        validate_duplex_frame(frame)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, desktop_client.duplex_event(frame))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("duplex_event IPC exceeded {}ms deadline", timeout.as_millis()),
+                )
+            })?
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
     }
 
     /// Emits an adaptive visual delta frame (`0..=4` FPS; `None` when idle or rate-limited).
