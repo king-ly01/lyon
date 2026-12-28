@@ -3804,7 +3804,7 @@ pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, P
     })?;
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT)
-        .user_agent("Lyon-Voice/0.38.1")
+        .user_agent("Lyon-Voice/0.38.2")
         .build()?;
     let network = Network {
         client: &client,
