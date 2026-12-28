@@ -1112,20 +1112,47 @@ impl OutOfProcPluginHost {
     /// 1.5s, kills entire process group / Windows Job Object if still alive, confirms reap, and
     /// removes staging directory — propagating any reap or cleanup error.
     pub async fn shutdown(&self) -> Result<(), PluginError> {
-        if self.is_closed() {
+        self.shutdown_with_budgets(
+            Duration::from_millis(500),
+            Duration::from_millis(1_500),
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
+    async fn shutdown_with_budgets(
+        &self,
+        notify_budget: Duration,
+        wait_budget: Duration,
+        reap_budget: Duration,
+    ) -> Result<(), PluginError> {
+        let already_closed = self.is_closed();
+        let has_child = self.child.lock().await.is_some();
+        #[cfg(unix)]
+        let has_pgid = self.armed_pgid().is_some();
+        #[cfg(not(unix))]
+        let has_pgid = false;
+        // Only short-circuit when BOTH closed AND no child/pgid remains armed; otherwise retry
+        // termination and reap to guarantee zero leaked descendants/zombies.
+        if already_closed && !has_child && !has_pgid {
             return self.cleanup_stage_dir();
         }
-        let notified = timeout(Duration::from_millis(500), async {
-            let mut guard = self.io.lock().await;
-            if let Some(io) = guard.as_mut() {
-                let n = json!({"jsonrpc": "2.0", "method": "shutdown"});
-                Self::write_frame(&mut io.stdin, &n).await.is_ok()
-            } else {
-                false
-            }
-        })
-        .await
-        .unwrap_or(false);
+
+        let notified = if already_closed {
+            true
+        } else {
+            timeout(notify_budget, async {
+                let mut guard = self.io.lock().await;
+                if let Some(io) = guard.as_mut() {
+                    let n = json!({"jsonrpc": "2.0", "method": "shutdown"});
+                    Self::write_frame(&mut io.stdin, &n).await.is_ok()
+                } else {
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false)
+        };
 
         let mut errors = Vec::new();
         let mut child_guard = self.child.lock().await;
@@ -1135,7 +1162,11 @@ impl OutOfProcPluginHost {
         let pgid_opt: Option<u32> = None;
 
         if let Some(child) = child_guard.as_mut() {
-            let waited = timeout(Duration::from_millis(1_500), child.wait()).await;
+            let waited = if already_closed {
+                Err(())
+            } else {
+                timeout(wait_budget, child.wait()).await.map_err(|_| ())
+            };
             match waited {
                 Ok(Ok(_)) => {
                     // Leader is confirmed reaped; clear `child` handle, then sweep process group
@@ -1151,7 +1182,7 @@ impl OutOfProcPluginHost {
                 }
                 Ok(Err(e)) => {
                     errors.push(format!("wait failed: {e}"));
-                    match kill_and_reap(child, pgid_opt).await {
+                    match kill_and_reap_with_timeout(child, pgid_opt, reap_budget).await {
                         Ok(()) => {
                             *child_guard = None;
                             #[cfg(unix)]
@@ -1160,8 +1191,8 @@ impl OutOfProcPluginHost {
                         Err(ke) => errors.push(ke.to_string()),
                     }
                 }
-                Err(_) => {
-                    match kill_and_reap(child, pgid_opt).await {
+                Err(()) => {
+                    match kill_and_reap_with_timeout(child, pgid_opt, reap_budget).await {
                         Ok(()) => {
                             *child_guard = None;
                             #[cfg(unix)]
@@ -1291,10 +1322,14 @@ async fn kill_and_reap_with_timeout(
     #[cfg(not(unix))]
     let _ = pgid;
     let _ = child.start_kill();
-    match timeout(reap_timeout, child.wait()).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => errs.push(format!("reap failed: {e}")),
-        Err(_) => errs.push("reap timed out after SIGKILL".into()),
+    if reap_timeout.is_zero() {
+        errs.push("reap timed out after SIGKILL".into());
+    } else {
+        match timeout(reap_timeout, child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => errs.push(format!("reap failed: {e}")),
+            Err(_) => errs.push("reap timed out after SIGKILL".into()),
+        }
     }
     if errs.is_empty() {
         Ok(())
@@ -1703,36 +1738,53 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn unconfirmed_reap_keeps_child_and_pgid_armed_until_confirmed() {
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("10").process_group(0).kill_on_drop(true);
-        let child = cmd.spawn().unwrap();
-        let pid = child.id().expect("spawned sleep pid");
-        let child_slot = Mutex::new(Some(child));
-        let pgid = AtomicU32::new(pid);
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-pr-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ignore_shutdown.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocol_version":1,"manifest":{"name":"retry-plug","version":"1.0.0","runtime":"jsonrpc_stdio","capabilities":[{"kind":"register_tool","tool_name":"noop"}]}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "shutdown":
+        time.sleep(30)
+"#,
+        )
+        .unwrap();
+        let entry = pin_entry("retry-plug", "1.0.0", &"e".repeat(40), PluginRuntime::JsonrpcStdio, &[], &script).unwrap();
+        let cmd = vec!["python3".into(), script.to_string_lossy().into_owned()];
+        let host = OutOfProcPluginHost::spawn_verified(&entry, &script, &cmd, 5_000).await.unwrap();
+        let orig_pgid = host.armed_pgid().expect("pgid must be armed after spawn");
 
-        // First attempt with 0ns reap timeout simulates an unconfirmed reap:
-        // child MUST NOT be taken and pgid MUST remain armed!
-        {
-            let mut guard = child_slot.lock().await;
-            let c = guard.as_mut().unwrap();
-            let res = kill_and_reap_with_timeout(c, Some(pid), Duration::from_nanos(0)).await;
-            if res.is_err() {
-                assert!(guard.is_some(), "child handle must remain stored when reap is unconfirmed");
-                assert_ne!(pgid.load(Ordering::Acquire), 0, "pgid must remain armed when reap is unconfirmed");
-            }
-        }
+        // 1st shutdown attempt uses a zero reap budget so reap deterministically times out:
+        // MUST return Err, keep BOTH `child` and `pgid` armed even though `closed` is now true.
+        let first = host
+            .shutdown_with_budgets(Duration::from_millis(500), Duration::from_millis(10), Duration::ZERO)
+            .await;
+        assert!(first.is_err(), "1st shutdown with Duration::ZERO reap budget must fail deterministically");
+        assert!(host.is_closed());
+        assert!(host.child.lock().await.is_some(), "child handle must remain stored when reap is unconfirmed");
+        assert_eq!(host.armed_pgid(), Some(orig_pgid), "pgid must remain armed when reap is unconfirmed");
 
-        // Subsequent confirmed reap succeeds and clears BOTH child handle and pgid.
-        {
-            let mut guard = child_slot.lock().await;
-            if let Some(c) = guard.as_mut() {
-                kill_and_reap(c, Some(pid)).await.unwrap();
-                *guard = None;
-                pgid.store(0, Ordering::Release);
-            }
-        }
-        assert!(child_slot.lock().await.is_none());
-        assert_eq!(pgid.load(Ordering::Acquire), 0);
+        // 2nd production `shutdown()` call MUST NOT short-circuit on `closed`; it must retry
+        // termination + reap, return Ok(()), and disarm BOTH `child` and `pgid`.
+        host.shutdown().await.expect("2nd production shutdown() must retry and succeed");
+        assert!(host.child.lock().await.is_none(), "child handle must be cleared after confirmed reap");
+        assert!(host.armed_pgid().is_none(), "pgid must be disarmed after confirmed reap");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
