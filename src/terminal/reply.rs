@@ -923,6 +923,7 @@ pub(super) fn start_job(chat: &crate::Chat, job: Job) -> Running {
         result.map_err(|error| error.to_string())
     });
     Running {
+        turn_id: super::next_turn_id(),
         task,
         events,
         job: control,

@@ -85,23 +85,92 @@ pub enum WireEvent {
     HostClosing,
 }
 
-/// One-shot acknowledgment channel returned to `POST /steer` once the host admits or rejects
-/// the steering instruction against the active turn's `SteeringChannel`.
+#[derive(Debug)]
+enum SteerGate {
+    Pending(tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>),
+    TimedOut,
+    Responded,
+}
+
+/// Atomic admission + acknowledgment gate shared between `POST /steer` and the host loop.
+/// Holding the internal mutex across timeout cancellation and host admission guarantees
+/// that a timed-out HTTP request can NEVER enqueue a late duplicate steer.
 #[derive(Clone, Debug)]
-pub struct SteerResponder(
-    Arc<Mutex<Option<tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>>>>,
-);
+pub struct SteerResponder(Arc<Mutex<SteerGate>>);
 
 impl SteerResponder {
-    fn new(tx: tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>) -> Self {
-        Self(Arc::new(Mutex::new(Some(tx))))
+    fn new_pair() -> (
+        Self,
+        tokio::sync::oneshot::Receiver<lyon_contracts::steering::SteerHttpResponse>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(Arc::new(Mutex::new(SteerGate::Pending(tx)))), rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> (
+        Self,
+        tokio::sync::oneshot::Receiver<lyon_contracts::steering::SteerHttpResponse>,
+    ) {
+        Self::new_pair()
+    }
+
+    /// Returns `true` if the HTTP caller already timed out, dropped, or received a response.
+    pub fn is_closed(&self) -> bool {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            SteerGate::Pending(tx) => tx.is_closed(),
+            SteerGate::TimedOut | SteerGate::Responded => true,
+        }
+    }
+
+    /// Atomically runs `admit` and delivers its response ONLY if the HTTP caller has not
+    /// timed out or disconnected. Returns `None` without calling `admit` if abandoned.
+    pub fn admit_and_respond(
+        &self,
+        admit: impl FnOnce() -> lyon_contracts::steering::SteerHttpResponse,
+    ) -> Option<lyon_contracts::steering::SteerHttpResponse> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let closed = match &*guard {
+            SteerGate::Pending(tx) => tx.is_closed(),
+            SteerGate::TimedOut | SteerGate::Responded => true,
+        };
+        if closed {
+            if matches!(*guard, SteerGate::Pending(_)) {
+                *guard = SteerGate::TimedOut;
+            }
+            return None;
+        }
+        let resp = admit();
+        let prev = std::mem::replace(&mut *guard, SteerGate::Responded);
+        if let SteerGate::Pending(tx) = prev {
+            let _ = tx.send(resp.clone());
+        }
+        Some(resp)
     }
 
     pub fn respond(&self, response: lyon_contracts::steering::SteerHttpResponse) {
-        if let Ok(mut slot) = self.0.lock()
-            && let Some(tx) = slot.take()
-        {
-            let _ = tx.send(response);
+        let _ = self.admit_and_respond(|| response);
+    }
+
+    fn cancel_on_timeout(&self) -> bool {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            SteerGate::Pending(_) => {
+                *guard = SteerGate::TimedOut;
+                true
+            }
+            SteerGate::TimedOut => true,
+            SteerGate::Responded => false,
         }
     }
 }
@@ -136,6 +205,12 @@ pub enum SteerPostResult {
     Unsupported,
     Rejected,
     Disconnected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SteerClientError {
+    Malformed(String),
+    Transport,
 }
 
 impl WireEvent {
@@ -797,13 +872,15 @@ impl SessionClient {
         })
     }
 
-    /// Sends a canonical `lyon-contracts` `SteerHttpRequest` to `POST /steer` and returns the
-    /// parsed `SteerHttpResponse` (synthesizing the canonical HTTP 404 legacy fallback when the
-    /// remote host predates `/steer`).
+    /// Sends a canonical `lyon-contracts` `SteerHttpRequest` to `POST /steer` and returns a
+    /// contract-valid, HTTP-status-consistent `SteerHttpResponse`.
+    /// Legacy 404/405 responses degrade cleanly without closing the client; malformed or
+    /// status-inconsistent payloads are rejected as `Err(SteerClientError::Malformed(_))`
+    /// and NEVER synthesized into `accepted: true`.
     pub fn steer_contract(
         &self,
         req: &lyon_contracts::steering::SteerHttpRequest,
-    ) -> std::result::Result<lyon_contracts::steering::SteerHttpResponse, ()> {
+    ) -> std::result::Result<lyon_contracts::steering::SteerHttpResponse, SteerClientError> {
         let client = self.client.clone();
         let url = format!("{}/steer", self.base_url);
         let token = self.token.clone();
@@ -830,31 +907,41 @@ impl SessionClient {
                             error: Some("legacy host does not support POST /steer".to_owned()),
                         });
                     }
-                    if let Ok(parsed) = resp
-                        .json::<lyon_contracts::steering::SteerHttpResponse>()
-                        .await
-                    {
-                        return Ok(parsed);
+                    let bytes = resp.bytes().await.map_err(|e| {
+                        SteerClientError::Malformed(format!("failed reading HTTP {code} body: {e}"))
+                    })?;
+                    let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        SteerClientError::Malformed(format!("invalid JSON on HTTP {code}: {e}"))
+                    })?;
+                    lyon_contracts::validate("steering", "SteerHttpResponse", &value).map_err(
+                        |e| {
+                            SteerClientError::Malformed(format!(
+                                "contract violation on HTTP {code}: {e}"
+                            ))
+                        },
+                    )?;
+                    let parsed: lyon_contracts::steering::SteerHttpResponse =
+                        serde_json::from_value(value).map_err(|e| {
+                            SteerClientError::Malformed(format!(
+                                "decode failed on HTTP {code}: {e}"
+                            ))
+                        })?;
+                    if parsed.status as u16 != code {
+                        return Err(SteerClientError::Malformed(format!(
+                            "HTTP status {code} disagrees with body status {}",
+                            parsed.status
+                        )));
                     }
-                    let mapped_status = match code {
-                        200..=299 => 200,
-                        409 => 409,
-                        410 => 410,
-                        _ => 422,
-                    };
-                    Ok(lyon_contracts::steering::SteerHttpResponse {
-                        status: mapped_status,
-                        accepted: mapped_status == 200,
-                        item_id: None,
-                        queue_depth: None,
-                        fallback: None,
-                        error: (mapped_status != 200)
-                            .then(|| format!("host returned HTTP {code}")),
-                    })
+                    if code == 200 && !parsed.accepted {
+                        return Err(SteerClientError::Malformed(
+                            "HTTP 200 response must have accepted=true".to_owned(),
+                        ));
+                    }
+                    Ok(parsed)
                 }
                 Err(_) => {
                     closed.store(true, Ordering::Release);
-                    Err(())
+                    Err(SteerClientError::Transport)
                 }
             }
         })
@@ -862,7 +949,7 @@ impl SessionClient {
 
     pub fn steer(&self, prompt: String) -> SteerPostResult {
         let req = lyon_contracts::steering::SteerHttpRequest {
-            turn_id: self.session_id.clone(),
+            turn_id: "active".to_owned(),
             text: prompt,
             source: Some(lyon_contracts::steering::SteeringSource::Broker),
             priority: Some(lyon_contracts::steering::SteeringPriority::UserSteer),
@@ -872,8 +959,8 @@ impl SessionClient {
             Ok(resp) if resp.accepted && resp.status == 200 => SteerPostResult::Accepted,
             Ok(resp) if resp.status == 404 => SteerPostResult::Unsupported,
             Ok(resp) if resp.status == 410 => SteerPostResult::Closed,
-            Ok(_) => SteerPostResult::Rejected,
-            Err(()) => SteerPostResult::Disconnected,
+            Ok(_) | Err(SteerClientError::Malformed(_)) => SteerPostResult::Rejected,
+            Err(SteerClientError::Transport) => SteerPostResult::Disconnected,
         }
     }
 
@@ -1157,6 +1244,14 @@ async fn steer_handler(
     State(state): State<Arc<BrokerState>>,
     request: Request,
 ) -> axum::response::Response {
+    steer_handler_with_timeout(state, request, CMD_TIMEOUT).await
+}
+
+async fn steer_handler_with_timeout(
+    state: Arc<BrokerState>,
+    request: Request,
+    timeout: Duration,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
     let mut body = match json_body(&state, request).await {
         Ok(body) => body,
@@ -1173,12 +1268,11 @@ async fn steer_handler(
             });
         }
     };
-    // Backwards-compatible default: if a legacy client omits `turn_id`, fill the host session id;
-    // if `turn_id` is explicitly provided as empty, contract validation rejects it with 422.
+    // Legacy callers omitting `turn_id` target `"active"`; explicit blank `turn_id` fails with 422.
     if let Some(obj) = body.as_object_mut()
         && !obj.contains_key("turn_id")
     {
-        obj.insert("turn_id".to_owned(), json!(state.session_id));
+        obj.insert("turn_id".to_owned(), json!("active"));
     }
     if let Err(err) = lyon_contracts::validate("steering", "SteerHttpRequest", &body) {
         return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
@@ -1213,16 +1307,17 @@ async fn steer_handler(
             error: Some("steering text and turn_id must not be blank".to_owned()),
         });
     }
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let (responder, mut reply_rx) = SteerResponder::new_pair();
     let cmd = RemoteCommand::Steer {
         turn_id: parsed.turn_id,
         prompt: parsed.text,
         source: parsed.source,
         priority: parsed.priority,
         mode: parsed.mode,
-        reply: SteerResponder::new(reply_tx),
+        reply: responder.clone(),
     };
     if state.cmd_tx.send(cmd).is_err() {
+        let _ = responder.cancel_on_timeout();
         return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
             status: 410,
             accepted: false,
@@ -1232,9 +1327,9 @@ async fn steer_handler(
             error: Some("session host command channel closed".to_owned()),
         });
     }
-    match tokio::time::timeout(CMD_TIMEOUT, reply_rx).await {
+    match tokio::time::timeout(timeout, &mut reply_rx).await {
         Ok(Ok(resp)) => steer_json_response(resp),
-        Ok(Err(_)) | Err(_) => steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+        Ok(Err(_)) => steer_json_response(lyon_contracts::steering::SteerHttpResponse {
             status: 410,
             accepted: false,
             item_id: None,
@@ -1242,6 +1337,24 @@ async fn steer_handler(
             fallback: Some("queue_next_turn".to_owned()),
             error: Some("session host did not acknowledge steering request".to_owned()),
         }),
+        Err(_) => {
+            // Atomically cancel admission so the host can NEVER enqueue late after we return 410.
+            // If the host had already transitioned to Responded right at the deadline, return its
+            // exact response instead of causing split-brain.
+            if !responder.cancel_on_timeout()
+                && let Ok(resp) = reply_rx.try_recv()
+            {
+                return steer_json_response(resp);
+            }
+            steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+                status: 410,
+                accepted: false,
+                item_id: None,
+                queue_depth: None,
+                fallback: Some("queue_next_turn".to_owned()),
+                error: Some("session host steering acknowledgment timed out".to_owned()),
+            })
+        }
     }
 }
 
@@ -2561,4 +2674,180 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     assert_eq!(dead_val["accepted"], false);
     validate("steering", "SteerHttpResponse", &dead_val)
         .expect("closed-channel 410 SteerHttpResponse must validate against lyon-contracts");
+}
+
+
+#[test]
+fn steer_client_rejects_malformed_and_inconsistent_2xx_responses() {
+    use lyon_contracts::generated::steering as cs;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Cases: (status, body) that MUST NEVER be accepted as SteerPostResult::Accepted.
+    let bad_cases: [(&str, StatusCode, &str); 4] = [
+        ("malformed-200", StatusCode::OK, "not valid json"),
+        ("empty-202", StatusCode::ACCEPTED, ""),
+        (
+            "mismatched-200-409",
+            StatusCode::OK,
+            r#"{"status":409,"accepted":false,"error":"queue full"}"#,
+        ),
+        (
+            "inconsistent-200-false",
+            StatusCode::OK,
+            r#"{"status":200,"accepted":false,"error":"nope"}"#,
+        ),
+    ];
+
+    for (label, status, body) in bad_cases {
+        let body_owned = body.to_owned();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    axum::Json(json!({"session_id": "bad2xx", "pid": std::process::id(), "version": "0.38.4"}))
+                }),
+            )
+            .route(
+                "/events",
+                get(|| async {
+                    Sse::new(futures_util::stream::pending::<
+                        std::result::Result<SseEvent, std::convert::Infallible>,
+                    >())
+                }),
+            )
+            .route(
+                "/steer",
+                post(move || {
+                    let b = body_owned.clone();
+                    async move { (status, b) }
+                }),
+            );
+        let srv = rt.spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let dir = std::env::temp_dir().join(format!("lyon-bad2xx-{label}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let desc = dir.join("bad2xx.json");
+        write_descriptor(
+            &desc,
+            &json!({
+                "pid": std::process::id(),
+                "version": "0.38.4",
+                "addr": addr.to_string(),
+                "token": "tok",
+                "session_id": "bad2xx",
+                "started_at": now_secs(),
+            }),
+        )
+        .unwrap();
+        let client = SessionClient::try_attach_at("bad2xx", &desc, rt.handle()).unwrap();
+        let req = cs::SteerHttpRequest {
+            turn_id: "active".into(),
+            text: "pivot".into(),
+            source: Some(cs::SteeringSource::Broker),
+            priority: Some(cs::SteeringPriority::UserSteer),
+            mode: Some(cs::DeliveryMode::OneAtATime),
+        };
+        let err = client
+            .steer_contract(&req)
+            .expect_err(&format!("{label}: must reject invalid/inconsistent 2xx payload"));
+        assert!(
+            matches!(err, SteerClientError::Malformed(_)),
+            "{label}: expected Malformed, got {err:?}"
+        );
+        assert_eq!(
+            client.steer("pivot".into()),
+            SteerPostResult::Rejected,
+            "{label}: high-level steer() must return Rejected, never Accepted"
+        );
+        assert!(
+            !client.is_closed(),
+            "{label}: malformed payload must not disconnect the session"
+        );
+        drop(client);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn steer_handler_timeout_prevents_post_timeout_late_enqueue() {
+    use lyon_contracts::generated::steering as cs;
+    use lyon_contracts::validate;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (tx_ev, _) = broadcast::channel(4);
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let state = Arc::new(BrokerState {
+        session_id: "timeout-sess".into(),
+        token: "tok".into(),
+        tx: tx_ev,
+        cmd_tx,
+        snapshot: Mutex::new(HostSnapshot::default()),
+        next_seq: AtomicU64::new(1),
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/steer")
+        .header("authorization", "Bearer tok")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"turn_id": "turn_1", "text": "do not duplicate"}).to_string(),
+        ))
+        .unwrap();
+
+    // Host does NOT pump cmd_rx before the 25ms timeout -> handler returns 410 and cancels admission.
+    let resp = rt.block_on(steer_handler_with_timeout(
+        state,
+        req,
+        Duration::from_millis(25),
+    ));
+    assert_eq!(resp.status(), StatusCode::GONE);
+    let bytes = rt
+        .block_on(axum::body::to_bytes(resp.into_body(), 16 * 1024))
+        .unwrap();
+    let val: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(val["status"], 410);
+    assert_eq!(val["accepted"], false);
+    assert_eq!(val["fallback"], "queue_next_turn");
+    validate("steering", "SteerHttpResponse", &val)
+        .expect("timeout 410 response must satisfy lyon-contracts");
+
+    // Host now wakes up and pops the stale command -> responder MUST refuse admission (0 items pushed).
+    let cmd = cmd_rx.try_recv().expect("queued command");
+    let ch = crate::engine::SteeringChannel::new(crate::engine::DeliveryMode::OneAtATime);
+    let mut admit_ran = false;
+    match cmd {
+        RemoteCommand::Steer { prompt, reply, .. } => {
+            assert!(reply.is_closed(), "timed-out responder must report is_closed()==true");
+            let out = reply.admit_and_respond(|| {
+                admit_ran = true;
+                let item = ch.push_steer(prompt, crate::engine::SteeringSource::Broker).unwrap();
+                cs::SteerHttpResponse {
+                    status: 200,
+                    accepted: true,
+                    item_id: Some(item.id),
+                    queue_depth: Some(ch.counts().0 as u32),
+                    fallback: None,
+                    error: None,
+                }
+            });
+            assert!(out.is_none(), "timed-out steer must not admit late");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(!admit_ran, "admit closure must never execute after timeout");
+    assert_eq!(ch.counts().0, 0, "no late duplicate steer may enter SteeringChannel");
 }

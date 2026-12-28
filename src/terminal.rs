@@ -2302,7 +2302,13 @@ fn classify(notice: &str) -> Notice {
     } else { Notice::Status(notice) }
 }
 
+fn next_turn_id() -> String {
+    static NEXT_TURN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("turn_{}", NEXT_TURN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 struct Running {
+    turn_id: String,
     job: crate::engine::Engine,
     task: tokio::task::JoinHandle<std::result::Result<(), String>>,
     events: tokio::sync::mpsc::Receiver<Update>,
@@ -3057,6 +3063,129 @@ enum SteerOutcome {
     Accepted,
     Closed,
     Failed,
+}
+
+fn admit_remote_steer(
+    running: Option<&Running>,
+    turn_id: &str,
+    prompt: String,
+    source: Option<lyon_contracts::steering::SteeringSource>,
+    priority: Option<lyon_contracts::steering::SteeringPriority>,
+    mode: Option<lyon_contracts::steering::DeliveryMode>,
+    responder: &crate::broker::SteerResponder,
+) -> Option<lyon_contracts::steering::SteerHttpResponse> {
+    responder.admit_and_respond(|| {
+        let explicit_turn = turn_id != "active";
+        let Some(active) = running else {
+            if explicit_turn {
+                return lyon_contracts::steering::SteerHttpResponse {
+                    status: 409,
+                    accepted: false,
+                    item_id: None,
+                    queue_depth: None,
+                    fallback: None,
+                    error: Some(format!("turn {turn_id} is not active or has already finished")),
+                };
+            }
+            return lyon_contracts::steering::SteerHttpResponse {
+                status: 410,
+                accepted: false,
+                item_id: None,
+                queue_depth: None,
+                fallback: Some("queue_next_turn".to_owned()),
+                error: Some("no active turn".to_owned()),
+            };
+        };
+        if explicit_turn && active.turn_id != turn_id {
+            return lyon_contracts::steering::SteerHttpResponse {
+                status: 409,
+                accepted: false,
+                item_id: None,
+                queue_depth: Some(active.job.steering().counts().0 as u32),
+                fallback: None,
+                error: Some(format!(
+                    "turn_id mismatch: active={} requested={turn_id}",
+                    active.turn_id
+                )),
+            };
+        }
+        if active.task.is_finished() || active.job.steering().is_closed() {
+            if explicit_turn {
+                return lyon_contracts::steering::SteerHttpResponse {
+                    status: 409,
+                    accepted: false,
+                    item_id: None,
+                    queue_depth: None,
+                    fallback: None,
+                    error: Some(format!("turn {turn_id} has already finished")),
+                };
+            }
+            return lyon_contracts::steering::SteerHttpResponse {
+                status: 410,
+                accepted: false,
+                item_id: None,
+                queue_depth: None,
+                fallback: Some("queue_next_turn".to_owned()),
+                error: Some(crate::engine::steering::STEER_CLOSED_ERR.to_owned()),
+            };
+        }
+        if let Some(m) = mode {
+            active
+                .job
+                .set_steer_mode(crate::engine::DeliveryMode::from_contract(m));
+        }
+        let src = source
+            .map(crate::engine::SteeringSource::from_contract)
+            .unwrap_or(crate::engine::SteeringSource::Broker);
+        let prio = priority
+            .map(crate::engine::SteeringPriority::from_contract)
+            .unwrap_or(crate::engine::SteeringPriority::UserSteer);
+        match active.job.steering().push_with_priority(prompt, prio, src) {
+            Ok(item) => {
+                let pending = active.job.steering().counts().0;
+                lyon_contracts::steering::SteerHttpResponse {
+                    status: 200,
+                    accepted: true,
+                    item_id: Some(item.id),
+                    queue_depth: Some(pending as u32),
+                    fallback: None,
+                    error: None,
+                }
+            }
+            Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
+                if explicit_turn {
+                    lyon_contracts::steering::SteerHttpResponse {
+                        status: 409,
+                        accepted: false,
+                        item_id: None,
+                        queue_depth: None,
+                        fallback: None,
+                        error: Some(format!("turn {turn_id} has already finished")),
+                    }
+                } else {
+                    lyon_contracts::steering::SteerHttpResponse {
+                        status: 410,
+                        accepted: false,
+                        item_id: None,
+                        queue_depth: None,
+                        fallback: Some("queue_next_turn".to_owned()),
+                        error: Some(err.to_owned()),
+                    }
+                }
+            }
+            Err(err) => {
+                let pending = active.job.steering().counts().0;
+                lyon_contracts::steering::SteerHttpResponse {
+                    status: 409,
+                    accepted: false,
+                    item_id: None,
+                    queue_depth: Some(pending as u32),
+                    fallback: None,
+                    error: Some(err.to_owned()),
+                }
+            }
+        }
+    })
 }
 
 fn submit_steer(
@@ -4243,43 +4372,24 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         mode,
                         reply: steer_reply,
                     } => {
+                        if steer_reply.is_closed() {
+                            continue;
+                        }
                         close_menu(&mut out, &mut state)?;
                         out.restore()?;
                         reply.finish(&mut out)?;
-                        if let Some(active) = &running {
-                            if turn_id != "active"
-                                && chat.id.as_deref().is_some_and(|cid| cid != turn_id)
-                            {
-                                steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
-                                    status: 409,
-                                    accepted: false,
-                                    item_id: None,
-                                    queue_depth: Some(active.job.steering().counts().0 as u32),
-                                    fallback: None,
-                                    error: Some(format!("turn_id mismatch: {turn_id}")),
-                                });
-                                continue;
-                            }
-                            if let Some(m) = mode {
-                                active.job.set_steer_mode(crate::engine::DeliveryMode::from_contract(m));
-                            }
-                            let src = source
-                                .map(crate::engine::SteeringSource::from_contract)
-                                .unwrap_or(crate::engine::SteeringSource::Broker);
-                            let prio = priority
-                                .map(crate::engine::SteeringPriority::from_contract)
-                                .unwrap_or(crate::engine::SteeringPriority::UserSteer);
-                            match active.job.steering().push_with_priority(prompt.clone(), prio, src) {
-                                Ok(item) => {
+                        if let Some(resp) = admit_remote_steer(
+                            running.as_ref(),
+                            &turn_id,
+                            prompt.clone(),
+                            source,
+                            priority,
+                            mode,
+                            &steer_reply,
+                        ) {
+                            if resp.accepted {
+                                if let Some(active) = &running {
                                     let pending = active.job.steering().counts().0;
-                                    steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
-                                        status: 200,
-                                        accepted: true,
-                                        item_id: Some(item.id),
-                                        queue_depth: Some(pending as u32),
-                                        fallback: None,
-                                        error: None,
-                                    });
                                     let msg = format!("↪ 远端转向已加入（待生效 {pending}）：{}", headline(&prompt));
                                     line(&mut out, &msg)?;
                                     state.status = active.status_label(queue.len());
@@ -4290,40 +4400,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                     });
                                     redraw = true;
                                 }
-                                Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
-                                    steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
-                                        status: 410,
-                                        accepted: false,
-                                        item_id: None,
-                                        queue_depth: None,
-                                        fallback: Some("queue_next_turn".to_owned()),
-                                        error: Some(err.to_owned()),
-                                    });
-                                }
-                                Err(err) => {
-                                    let pending = active.job.steering().counts().0;
-                                    steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
-                                        status: 409,
-                                        accepted: false,
-                                        item_id: None,
-                                        queue_depth: Some(pending as u32),
-                                        fallback: None,
-                                        error: Some(err.to_owned()),
-                                    });
-                                    let msg = format!("转向队列已满或无效：{err}");
-                                    failure(&mut out, &msg)?;
-                                    broker.publish(crate::broker::WireEvent::Error { text: msg });
-                                }
+                            } else if resp.status == 409 && let Some(err) = resp.error {
+                                let msg = format!("转向请求被拒绝：{err}");
+                                failure(&mut out, &msg)?;
+                                broker.publish(crate::broker::WireEvent::Error { text: msg });
                             }
-                        } else {
-                            steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
-                                status: 410,
-                                accepted: false,
-                                item_id: None,
-                                queue_depth: None,
-                                fallback: Some("queue_next_turn".to_owned()),
-                                error: Some("no active turn".to_owned()),
-                            });
                         }
                     }
                     crate::broker::RemoteCommand::Approve { id, decision } => {
@@ -18936,6 +19017,7 @@ mod tests {
         assert!(!task.is_finished(), "old turn must still be running before /resume");
 
         let mut running = Some(Running {
+            turn_id: next_turn_id(),
             task,
             events,
             job: control,
@@ -19140,6 +19222,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(3))
                 .expect("the turn should connect and stay in flight");
             let running = Some(Running {
+                turn_id: next_turn_id(),
                 task,
                 events,
                 job: control,
@@ -24616,5 +24699,91 @@ mod w4_04_ui_ux_plan {
         assert_eq!(err, "MCP configuration path must be absolute");
         let err = crate::mcp::read(Path::new("../mcp.json")).err().expect("parent-relative path must be rejected").to_string();
         assert_eq!(err, "MCP configuration path must be absolute");
+    }
+
+    #[test]
+    fn steering_remote_admission_enforces_turn_id_post_done_and_abandoned_responder() {
+        use lyon_contracts::validate;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("lyon-admit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("s.sqlite")).unwrap();
+        let model = crate::model::Model::new("http://127.0.0.1:9/v1", None, "m").unwrap();
+
+        let mk_running = |turn_id: &str| {
+            let engine = crate::engine::Engine::new(model.clone(), store.clone(), None, 1)
+                .unwrap()
+                .cancellable_job();
+            let (_ev_tx, events) = tokio::sync::mpsc::channel(4);
+            let (_n_tx, notices) = tokio::sync::mpsc::channel(4);
+            let (_a_tx, approvals) = tokio::sync::mpsc::channel(4);
+            let (_q_tx, questions) = tokio::sync::mpsc::channel(4);
+            let task = rt.spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(())
+            });
+            Running {
+                turn_id: turn_id.to_owned(),
+                job: engine,
+                task,
+                events,
+                notices,
+                approvals,
+                questions,
+                started: std::time::Instant::now(),
+                status: "thinking".to_owned(),
+            }
+        };
+
+        // 1. Stale explicit turn_id while idle -> 409 Conflict (no fallback enqueue).
+        let (r1, rx1) = crate::broker::SteerResponder::new_for_test();
+        let resp1 = admit_remote_steer(None, "turn_1", "stale".into(), None, None, None, &r1).unwrap();
+        assert_eq!(resp1.status, 409);
+        assert!(!resp1.accepted);
+        assert_eq!(rx1.blocking_recv().unwrap(), resp1);
+        validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp1).unwrap()).unwrap();
+
+        // 2. Rollover to successor turn_2: steer targeting turn_1 -> 409 and 0 items leaked into turn_2.
+        let turn2 = mk_running("turn_2");
+        let (r2, rx2) = crate::broker::SteerResponder::new_for_test();
+        let resp2 = admit_remote_steer(Some(&turn2), "turn_1", "old steer".into(), None, None, None, &r2).unwrap();
+        assert_eq!(resp2.status, 409);
+        assert!(!resp2.accepted);
+        assert_eq!(rx2.blocking_recv().unwrap(), resp2);
+        assert_eq!(turn2.job.steering().counts().0, 0, "stale turn_1 steer must not leak into turn_2");
+        validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp2).unwrap()).unwrap();
+
+        // 3. Abandoned/timed-out responder (receiver dropped) -> None and 0 items admitted.
+        let (r3, rx3) = crate::broker::SteerResponder::new_for_test();
+        drop(rx3);
+        let resp3 = admit_remote_steer(Some(&turn2), "turn_2", "timed out".into(), None, None, None, &r3);
+        assert!(resp3.is_none());
+        assert_eq!(turn2.job.steering().counts().0, 0, "dropped responder must never admit late steer");
+
+        // 4. Matching explicit turn_2 while live -> 200 OK and 1 item admitted.
+        let (r4, rx4) = crate::broker::SteerResponder::new_for_test();
+        let resp4 = admit_remote_steer(Some(&turn2), "turn_2", "valid steer".into(), None, None, None, &r4).unwrap();
+        assert_eq!(resp4.status, 200);
+        assert!(resp4.accepted);
+        assert_eq!(resp4.queue_depth, Some(1));
+        assert_eq!(rx4.blocking_recv().unwrap(), resp4);
+        validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp4).unwrap()).unwrap();
+
+        // 5. Post-done interval (steering channel closed before cleanup) with explicit turn_2 -> 409.
+        turn2.job.steering().close();
+        let (r5, rx5) = crate::broker::SteerResponder::new_for_test();
+        let resp5 = admit_remote_steer(Some(&turn2), "turn_2", "post done".into(), None, None, None, &r5).unwrap();
+        assert_eq!(resp5.status, 409);
+        assert!(!resp5.accepted);
+        assert_eq!(rx5.blocking_recv().unwrap(), resp5);
+        validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp5).unwrap()).unwrap();
+
+        drop(turn2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
