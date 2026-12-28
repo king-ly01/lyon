@@ -673,3 +673,23 @@ fn root_fails_closed_without_absolute_profile() {
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{case}: {result:?}");
     }
 }
+
+
+/// Validates an out-of-proc JSON-RPC 2.0 plugin lockfile against `lyon-contracts`.
+#[allow(dead_code)]
+pub fn verify_rpc_lockfile(
+    lockfile: &lyon_contracts::plugins::PluginLockfile,
+) -> std::result::Result<(), lyon_core::plugin_runtime::PluginError> {
+    lyon_core::plugin_runtime::verify_lockfile(lockfile)
+}
+
+/// Verifies SHA-256 lock integrity (TOCTOU-hardened) and spawns an out-of-proc JSON-RPC plugin.
+#[allow(dead_code)]
+pub async fn spawn_verified_rpc_plugin(
+    entry: &lyon_contracts::plugins::PluginLockEntry,
+    entrypoint: &Path,
+    cmd_args: &[String],
+    timeout_ms: u32,
+) -> std::result::Result<lyon_core::plugin_runtime::OutOfProcPluginHost, lyon_core::plugin_runtime::PluginError> {
+    lyon_core::plugin_runtime::OutOfProcPluginHost::spawn_verified(entry, entrypoint, cmd_args, timeout_ms).await
+}

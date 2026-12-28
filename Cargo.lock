@@ -874,12 +874,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lyon-ai"
+version = "0.1.0"
+dependencies = [
+ "lyon-contracts",
+ "lyon-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "lyon-contracts"
 version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "lyon-core"
+version = "0.1.0"
+dependencies = [
+ "lyon-ai",
+ "lyon-contracts",
+ "lyon-protocol",
+ "lyon-sandbox",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "lyon-protocol"
+version = "0.1.0"
+dependencies = [
+ "lyon-contracts",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -893,7 +927,13 @@ dependencies = [
  "futures-util",
  "httpdate",
  "libc",
+ "lyon-ai",
  "lyon-contracts",
+ "lyon-core",
+ "lyon-protocol",
+ "lyon-sandbox",
+ "lyon-server",
+ "lyon-tui",
  "regex",
  "reqwest",
  "rusqlite",
@@ -907,6 +947,37 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "zip",
+]
+
+[[package]]
+name = "lyon-sandbox"
+version = "0.1.0"
+dependencies = [
+ "lyon-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lyon-server"
+version = "0.1.0"
+dependencies = [
+ "lyon-contracts",
+ "lyon-core",
+ "lyon-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "lyon-tui"
+version = "0.1.0"
+dependencies = [
+ "lyon-core",
+ "lyon-protocol",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

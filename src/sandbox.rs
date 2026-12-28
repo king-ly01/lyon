@@ -853,3 +853,17 @@ mod windows_tests {
         let _ = std::fs::remove_dir_all(&path);
     }
 }
+
+
+/// Returns the canonical 4-OS native sandbox profile from `lyon-sandbox`.
+#[allow(dead_code)]
+pub fn native_os_profile() -> Option<lyon_sandbox::SandboxProfile> {
+    lyon_sandbox::LocalSandboxSpec::for_current_os()
+}
+
+/// Classifies a shell command into the canonical `lyon-sandbox` risk tier.
+#[allow(dead_code)]
+pub fn classify_command_risk(command: &str) -> lyon_sandbox::RiskTier {
+    let argv: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+    lyon_sandbox::RiskPolicyEngine::classify(&lyon_sandbox::Operation::Shell { argv })
+}

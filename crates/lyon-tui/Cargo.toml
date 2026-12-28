@@ -1,0 +1,11 @@
+[package]
+name = "lyon-tui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lyon-protocol = { path = "../lyon-protocol" }
+lyon-core = { path = "../lyon-core" }
+unicode-width = "0.2"
+unicode-segmentation = "1"

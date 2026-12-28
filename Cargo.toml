@@ -24,6 +24,12 @@ tar = "0.4"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 regex = "1"
 lyon-contracts = { path = "../apex-shared/lyon-contracts/rust" }
+lyon-protocol = { path = "crates/lyon-protocol" }
+lyon-ai = { path = "crates/lyon-ai" }
+lyon-sandbox = { path = "crates/lyon-sandbox" }
+lyon-core = { path = "crates/lyon-core" }
+lyon-tui = { path = "crates/lyon-tui" }
+lyon-server = { path = "crates/lyon-server" }
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.
@@ -34,6 +40,20 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "0.29", features = ["osc52"] }
+
+# Phase 1 workspace: the root binary crate stays untouched; the Personal core is
+# split into acyclic layered crates under `crates/` (protocol -> ai/sandbox -> core -> tui/server).
+[workspace]
+members = [
+    ".",
+    "crates/lyon-protocol",
+    "crates/lyon-ai",
+    "crates/lyon-sandbox",
+    "crates/lyon-core",
+    "crates/lyon-tui",
+    "crates/lyon-server",
+]
+resolver = "2"
 
 [profile.release]
 strip = true
