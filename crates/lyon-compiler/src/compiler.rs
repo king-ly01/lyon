@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lyon_contracts::msghub_reme::{CompiledSkill, MicroVerify, SkillStep};
 use lyon_contracts::validate::msghub_rules as validate_mh;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+static SKILL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordedToolCall {
@@ -39,8 +43,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes a canonical structural fingerprint of a trajectory's tool sequence so repeated
-/// successful workflows can be grouped and compiled into deterministic 0-token skills.
+/// Canonicalizes arbitrary JSON values with deterministically sorted object keys.
+fn canonicalize_json(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, Value> = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.as_str(), canonicalize_json(val));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k.to_owned(), val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Computes a structural fingerprint of a trajectory's tool names + input key schema
+/// (for analytics/grouping candidates). NOT used as executable identity!
 pub fn trajectory_fingerprint(calls: &[RecordedToolCall]) -> String {
     let mut sig = String::new();
     for c in calls {
@@ -59,9 +82,28 @@ pub fn trajectory_fingerprint(calls: &[RecordedToolCall]) -> String {
     sha256_hex(sig.as_bytes())
 }
 
-/// Compiles repeated successful trajectories (`min_occurrences >= 2`) into a contract-validated
-/// 0-Token deterministic `CompiledSkill` (`token_cost == 0`, `deterministic == Some(true)`,
-/// non-empty `steps` & `micro_verify` referencing valid `step_id`s, and explicit `fallback_node`).
+/// Computes the exact executable identity covering every step's tool name AND full canonical
+/// argument values (plus explicit verify rule if provided). Distinct arguments ALWAYS produce
+/// distinct executable identities so unrelated operations NEVER collide on the same `skill_id`.
+pub fn executable_identity(calls: &[RecordedToolCall]) -> io::Result<String> {
+    let canonical_steps: Vec<Value> = calls
+        .iter()
+        .map(|c| {
+            json!({
+                "tool": c.tool,
+                "input": canonicalize_json(&c.input),
+                "verify_rule": c.verify_rule.as_ref().map(canonicalize_json),
+            })
+        })
+        .collect();
+    let encoded = serde_json::to_vec(&canonical_steps)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(sha256_hex(&encoded))
+}
+
+/// Compiles repeated successful trajectories (`min_occurrences >= 2`) with IDENTICAL
+/// `executable_identity` (exact tool sequence + canonical input values) into a contract-validated
+/// 0-Token deterministic `CompiledSkill` (`token_cost == 0`, `deterministic == Some(true)`).
 pub fn compile_skill(
     skill_name: &str,
     traces: &[TrajectoryTrace],
@@ -74,19 +116,19 @@ pub fn compile_skill(
         if !t.success || t.calls.is_empty() {
             continue;
         }
-        let fp = trajectory_fingerprint(&t.calls);
-        groups.entry(fp).or_default().push(t);
+        let exec_id = executable_identity(&t.calls)?;
+        groups.entry(exec_id).or_default().push(t);
     }
 
-    let (best_fp, best_group) = groups
+    let (best_exec_id, best_group) = groups
         .into_iter()
         .filter(|(_, g)| g.len() >= required)
-        .max_by(|(fp_a, ga), (fp_b, gb)| ga.len().cmp(&gb.len()).then_with(|| fp_b.cmp(fp_a)))
+        .max_by(|(id_a, ga), (id_b, gb)| ga.len().cmp(&gb.len()).then_with(|| id_b.cmp(id_a)))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "no repeated successful trajectory met min_occurrences={required} for skill {skill_name:?}"
+                    "no repeated identical-args successful trajectory met min_occurrences={required} for skill {skill_name:?}"
                 ),
             )
         })?;
@@ -120,7 +162,7 @@ pub fn compile_skill(
         });
     }
 
-    let skill_id = format!("sk_{}", &best_fp[..12]);
+    let skill_id = format!("sk_{}", &best_exec_id[..12]);
     let skill = CompiledSkill {
         skill_id,
         name: skill_name.to_owned(),
@@ -137,82 +179,142 @@ pub fn compile_skill(
     Ok(skill)
 }
 
-/// Local atomic JSON store for compiled 0-Token skills supporting hot-updates & version bumps.
+/// Local atomic JSON store for compiled 0-Token skills supporting per-skill exclusive locking,
+/// optimistic version CAS (`save_cas`), unique temp files, and parent-dir `fsync`.
 #[derive(Debug, Clone)]
 pub struct LocalSkillStore {
-    dir: PathBuf,
+    root: PathBuf,
 }
 
 impl LocalSkillStore {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
-        let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
+        let root = dir.into();
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(root.join("locks"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { dir })
+        Ok(Self { root })
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     fn skill_path(&self, skill_id: &str) -> io::Result<PathBuf> {
-        if skill_id.is_empty()
+        if !skill_id.starts_with("sk_")
+            || skill_id.len() > 64
             || !skill_id
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid skill_id: {skill_id:?}"),
             ));
         }
-        Ok(self.dir.join(format!("{skill_id}.json")))
+        Ok(self.root.join(format!("{skill_id}.json")))
     }
 
-    /// Saves a contract-validated `CompiledSkill` atomically (`O_CREAT|O_EXCL` temp + rename).
-    pub fn save(&self, skill: &CompiledSkill) -> io::Result<PathBuf> {
-        validate_mh::skill(skill)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let dest = self.skill_path(&skill.skill_id)?;
-        let bytes = serde_json::to_vec_pretty(skill)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = self.dir.join(format!(
-            ".{}_{}.tmp",
-            skill.skill_id,
-            std::process::id()
-        ));
-        use std::io::Write;
-        let _ = std::fs::remove_file(&tmp);
+    fn lock_skill(&self, skill_id: &str) -> io::Result<File> {
+        let _ = self.skill_path(skill_id)?;
+        let lock_path = self.root.join("locks").join(format!("{skill_id}.lock"));
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        let f = opts.open(&lock_path)?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    /// Saves a `CompiledSkill` atomically with optimistic version CAS under a per-skill exclusive lock.
+    /// - If `expected_prev_version` is `Some(v)`, requires the on-disk skill to exist with `version == v`
+    ///   and `skill.version > v` (failing closed with `AlreadyExists` on version conflict!).
+    /// - If `expected_prev_version` is `None`, saves unconditionally under the exclusive lock.
+    pub fn save_cas(
+        &self,
+        skill: &CompiledSkill,
+        expected_prev_version: Option<u32>,
+    ) -> io::Result<()> {
+        validate_mh::skill(skill)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let dest = self.skill_path(&skill.skill_id)?;
+        let _lock = self.lock_skill(&skill.skill_id)?;
+
+        if let Some(expected_prev) = expected_prev_version {
+            let current_ver = if dest.exists() {
+                let raw = std::fs::read(&dest)?;
+                let existing: CompiledSkill = serde_json::from_slice(&raw)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                existing.version.unwrap_or(1)
+            } else {
+                0
+            };
+            if current_ver != expected_prev {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "skill {} CAS version conflict: expected prev v{}, found v{}",
+                        skill.skill_id, expected_prev, current_ver
+                    ),
+                ));
+            }
+            let next_ver = skill.version.unwrap_or(1);
+            if next_ver <= expected_prev {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "skill {} version must advance beyond v{} (got v{})",
+                        skill.skill_id, expected_prev, next_ver
+                    ),
+                ));
+            }
         }
-        drop(f);
+
+        let bytes = serde_json::to_vec_pretty(skill)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let seq = SKILL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join(format!(".{}.{}.{}.tmp", skill.skill_id, std::process::id(), seq));
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
         if let Err(e) = std::fs::rename(&tmp, &dest) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        Ok(dest)
+        sync_dir(&self.root);
+        Ok(())
     }
 
-    /// Loads and re-validates a stored `CompiledSkill`.
+    pub fn save(&self, skill: &CompiledSkill) -> io::Result<()> {
+        self.save_cas(skill, None)
+    }
+
     pub fn load(&self, skill_id: &str) -> io::Result<CompiledSkill> {
         let path = self.skill_path(skill_id)?;
-        let bytes = std::fs::read(&path)?;
-        let skill: CompiledSkill = serde_json::from_slice(&bytes)
+        let raw = std::fs::read(&path)?;
+        let skill: CompiledSkill = serde_json::from_slice(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         validate_mh::skill(&skill)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -221,21 +323,29 @@ impl LocalSkillStore {
 
     pub fn list(&self) -> io::Result<Vec<CompiledSkill>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
+        for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(sk) = serde_json::from_slice::<CompiledSkill>(&bytes) {
-                    if validate_mh::skill(&sk).is_ok() {
-                        out.push(sk);
-                    }
+            let raw = std::fs::read(&path)?;
+            if let Ok(skill) = serde_json::from_slice::<CompiledSkill>(&raw) {
+                if validate_mh::skill(&skill).is_ok() {
+                    out.push(skill);
                 }
             }
         }
         out.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
         Ok(out)
     }
+}
+
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }

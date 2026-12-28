@@ -1,16 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex};
 
 use lyon_contracts::msghub_reme::{InterruptRequest, InterruptResume};
-use lyon_contracts::steering::{SteeringItem, SteeringPriority, SteeringSource};
-use lyon_contracts::validate::{msghub_rules as validate_mh, steering_rules as validate_st};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use lyon_contracts::steering::{SteeringItem, SteeringPriority};
+use lyon_contracts::validate::msghub_rules as validate_mh;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::cas::now_ms;
@@ -18,6 +17,7 @@ use crate::cas::now_ms;
 const ACTOR_WAL_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS actor_wal (
     actor_id TEXT PRIMARY KEY,
+    interrupt_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
     workspace_dir TEXT NOT NULL,
@@ -29,9 +29,75 @@ CREATE TABLE IF NOT EXISTS actor_wal (
 );
 "#;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Lightweight local priority steering queue + CP1 soft-cancel flag for each Actor.
+#[derive(Debug, Default)]
+pub struct ActorSteering {
+    cancelled: AtomicBool,
+    seq: AtomicU64,
+    queue: Mutex<VecDeque<SteeringItem>>,
+}
+
+impl ActorSteering {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, mut item: SteeringItem) {
+        if item.seq.unwrap_or(0) == 0 {
+            item.seq = Some(self.seq.fetch_add(1, Ordering::Relaxed) + 1);
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(item);
+        let mut vec: Vec<SteeringItem> = q.drain(..).collect();
+        vec.sort_by(|a, b| {
+            priority_rank(b.priority)
+                .cmp(&priority_rank(a.priority))
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
+        *q = vec.into();
+    }
+
+    pub fn pop(&self) -> Option<SteeringItem> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    }
+
+    pub fn drain_all(&self) -> Vec<SteeringItem> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+fn priority_rank(p: SteeringPriority) -> u8 {
+    match p {
+        SteeringPriority::UserSteer => 4,
+        SteeringPriority::ApprovalOrQuestion => 3,
+        SteeringPriority::LoopSteer => 2,
+        SteeringPriority::FollowUp => 1,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActorHandle {
+    pub actor_id: String,
+    pub workspace_dir: PathBuf,
+    pub steering: Arc<ActorSteering>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ActorCheckpoint {
     pub actor_id: String,
+    pub interrupt_id: String,
     pub session_id: String,
     pub turn_id: String,
     pub workspace_dir: PathBuf,
@@ -42,85 +108,27 @@ pub struct ActorCheckpoint {
     pub suspended_at_ms: u64,
 }
 
-/// Per-actor isolated priority steering & soft-cancel channel (contract-validated).
-pub struct SteeringChannel {
-    next_id: AtomicU64,
-    cancelled: AtomicBool,
-    queue: StdMutex<Vec<SteeringItem>>,
-}
-
-impl Default for SteeringChannel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SteeringChannel {
-    pub fn new() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            cancelled: AtomicBool::new(false),
-            queue: StdMutex::new(Vec::new()),
-        }
-    }
-
-    pub fn push(
-        &self,
-        text: String,
-        priority: SteeringPriority,
-        source: SteeringSource,
-    ) -> io::Result<SteeringItem> {
-        let item = SteeringItem {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            text,
-            priority,
-            source,
-            created_at_ms: Some(now_ms()),
-            seq: None,
-            checkpoint: None,
-        };
-        validate_st::item(&item)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(item.clone());
-        Ok(item)
-    }
-
-    /// Drains all queued steering items sorted by descending priority, then ascending id.
-    pub fn drain_all(&self) -> Vec<SteeringItem> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = std::mem::take(&mut *q);
-        out.sort_by(|a, b| (b.priority as u8).cmp(&(a.priority as u8)).then_with(|| a.id.cmp(&b.id)));
-        out
-    }
-
-    pub fn request_cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-}
-
-pub struct ActorContext {
-    pub actor_id: String,
-    pub session_id: String,
-    pub workspace_dir: PathBuf,
-    pub steering: Arc<SteeringChannel>,
-}
-
 struct RunningActor {
-    steering: Arc<SteeringChannel>,
-    handle: JoinHandle<io::Result<String>>,
+    steering: Arc<ActorSteering>,
+    handle: Option<JoinHandle<()>>,
+    result_rx: Option<oneshot::Receiver<io::Result<String>>>,
 }
 
-/// Ultra-light in-process local Actor swarm (zero enterprise SSO/RBAC/multi-tenant bloat).
-/// Each actor gets an isolated `SteeringChannel`, bounded concurrency, isolated worktree/workspace
-/// path, and SQLite WAL checkpoint suspend/resume.
+#[derive(Default)]
+struct ActorRegistry {
+    closed: bool,
+    actors: HashMap<String, RunningActor>,
+}
+
+/// Ultra-lightweight local Tokio Actor pool (zero Kafka/NATS/K8s/multi-tenant overhead).
+/// Enforces bounded concurrency, atomic ID reservation + closed-state lifecycle safety,
+/// isolated workspace directory per actor, per-actor `ActorSteering`, and SQLite WAL
+/// suspend/resume with strict `interrupt_id` + single-use transactional binding.
 pub struct LocalActorPool {
-    wal: StdMutex<Connection>,
-    sem: Arc<Semaphore>,
-    actors: Mutex<HashMap<String, RunningActor>>,
+    max_concurrency: usize,
+    slots: Arc<Semaphore>,
+    registry: Arc<AsyncMutex<ActorRegistry>>,
+    wal: Mutex<Connection>,
 }
 
 impl LocalActorPool {
@@ -132,108 +140,178 @@ impl LocalActorPool {
         }
         let conn = Connection::open(wal_db_path).map_err(sql_err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql_err)?;
+        conn.pragma_update(None, "synchronous", "FULL").map_err(sql_err)?;
         conn.execute_batch(ACTOR_WAL_SCHEMA).map_err(sql_err)?;
+        ensure_actor_wal_migrations(&conn);
+        let cap = max_concurrency.max(1);
         Ok(Self {
-            wal: StdMutex::new(conn),
-            sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
-            actors: Mutex::new(HashMap::new()),
+            max_concurrency: cap,
+            slots: Arc::new(Semaphore::new(cap)),
+            registry: Arc::new(AsyncMutex::new(ActorRegistry::default())),
+            wal: Mutex::new(conn),
         })
     }
 
     pub fn open_in_memory(max_concurrency: usize) -> io::Result<Self> {
         let conn = Connection::open_in_memory().map_err(sql_err)?;
         conn.execute_batch(ACTOR_WAL_SCHEMA).map_err(sql_err)?;
+        ensure_actor_wal_migrations(&conn);
+        let cap = max_concurrency.max(1);
         Ok(Self {
-            wal: StdMutex::new(conn),
-            sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
-            actors: Mutex::new(HashMap::new()),
+            max_concurrency: cap,
+            slots: Arc::new(Semaphore::new(cap)),
+            registry: Arc::new(AsyncMutex::new(ActorRegistry::default())),
+            wal: Mutex::new(conn),
         })
     }
 
-    /// Spawns a local actor with its own isolated `SteeringChannel` and bounded concurrency permit.
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    /// Spawns a bounded local actor with its own isolated `workspace_dir` and `ActorSteering`.
+    /// Atomically reserves `actor_id` BEFORE spawning and rejects new spawns after `shutdown()`.
     pub async fn spawn_actor<F, Fut>(
         &self,
         actor_id: impl Into<String>,
-        session_id: impl Into<String>,
-        workspace_dir: PathBuf,
+        workspace_dir: impl Into<PathBuf>,
         task_fn: F,
-    ) -> io::Result<()>
+    ) -> io::Result<ActorHandle>
     where
-        F: FnOnce(ActorContext) -> Fut + Send + 'static,
+        F: FnOnce(ActorHandle) -> Fut + Send + 'static,
         Fut: Future<Output = io::Result<String>> + Send + 'static,
     {
         let actor_id = actor_id.into();
-        let session_id = session_id.into();
-        let steering = Arc::new(SteeringChannel::new());
-        let sem = Arc::clone(&self.sem);
-        let ctx = ActorContext {
+        let workspace_dir = workspace_dir.into();
+        let steering = Arc::new(ActorSteering::new());
+        let (tx, rx) = oneshot::channel();
+
+        // Atomically reserve actor_id and verify pool is NOT closed BEFORE spawning!
+        {
+            let mut reg = self.registry.lock().await;
+            if reg.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "actor pool is shut down; refusing new spawn",
+                ));
+            }
+            if reg.actors.contains_key(&actor_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("actor {actor_id} already exists"),
+                ));
+            }
+            reg.actors.insert(
+                actor_id.clone(),
+                RunningActor {
+                    steering: Arc::clone(&steering),
+                    handle: None,
+                    result_rx: Some(rx),
+                },
+            );
+        }
+
+        let handle_arg = ActorHandle {
             actor_id: actor_id.clone(),
-            session_id,
-            workspace_dir,
+            workspace_dir: workspace_dir.clone(),
             steering: Arc::clone(&steering),
         };
-        let handle = tokio::spawn(async move {
-            let _permit = sem
-                .acquire_owned()
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "actor pool closed"))?;
-            task_fn(ctx).await
+        let slots = Arc::clone(&self.slots);
+        let task_handle_arg = handle_arg.clone();
+
+        let join = tokio::spawn(async move {
+            let permit = match slots.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "actor pool semaphore closed",
+                    )));
+                    return;
+                }
+            };
+            let res = task_fn(task_handle_arg).await;
+            drop(permit);
+            let _ = tx.send(res);
         });
-        let mut map = self.actors.lock().await;
-        if map.contains_key(&actor_id) {
-            handle.abort();
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("actor already running: {actor_id}"),
-            ));
+
+        // Install JoinHandle while still holding/checking closed state.
+        {
+            let mut reg = self.registry.lock().await;
+            if reg.closed {
+                steering.request_cancel();
+                join.abort();
+                reg.actors.remove(&actor_id);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "actor pool shut down during spawn",
+                ));
+            }
+            if let Some(entry) = reg.actors.get_mut(&actor_id) {
+                entry.handle = Some(join);
+            }
         }
-        map.insert(actor_id, RunningActor { steering, handle });
+
+        Ok(handle_arg)
+    }
+
+    /// Sends a steering item (e.g., UserSteer / FollowUp) to an active actor.
+    pub async fn steer_actor(&self, actor_id: &str, item: SteeringItem) -> io::Result<()> {
+        let reg = self.registry.lock().await;
+        let actor = reg.actors.get(actor_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("actor {actor_id} not found"))
+        })?;
+        actor.steering.push(item);
         Ok(())
     }
 
-    /// Delivers a real-time steering directive to an active local actor (`steer_agent`).
-    pub async fn steer_actor(
-        &self,
-        actor_id: &str,
-        text: impl Into<String>,
-        priority: SteeringPriority,
-    ) -> io::Result<u64> {
-        let steering = {
-            let map = self.actors.lock().await;
-            map.get(actor_id)
-                .map(|a| Arc::clone(&a.steering))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, format!("actor not found: {actor_id}"))
-                })?
-        };
-        let item = steering
-            .push(text.into(), priority, SteeringSource::Subagent)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        Ok(item.id)
-    }
-
-    /// Cancels a running local actor via its `SteeringChannel` soft-cancel signal.
+    /// Triggers CP1 soft-cancel on an active actor.
     pub async fn cancel_actor(&self, actor_id: &str) -> io::Result<()> {
-        let map = self.actors.lock().await;
-        let actor = map.get(actor_id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("actor not found: {actor_id}"))
+        let reg = self.registry.lock().await;
+        let actor = reg.actors.get(actor_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("actor {actor_id} not found"))
         })?;
         actor.steering.request_cancel();
         Ok(())
     }
 
-    /// Awaits completion of a spawned actor and removes it from the active map.
+    /// Awaits a spawned actor's completion while keeping it tracked in the registry so
+    /// `shutdown()` can always cancel and await it if shutdown occurs concurrently.
     pub async fn join_actor(&self, actor_id: &str) -> io::Result<String> {
-        let running = self.actors.lock().await.remove(actor_id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("actor not found: {actor_id}"))
-        })?;
-        running
-            .handle
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("actor join error: {e}")))?
+        let rx = {
+            let mut reg = self.registry.lock().await;
+            let entry = reg.actors.get_mut(actor_id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("actor {actor_id} not found"))
+            })?;
+            entry.result_rx.take().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("actor {actor_id} is already being joined"),
+                )
+            })?
+        };
+
+        let result = match rx.await {
+            Ok(inner) => inner,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("actor {actor_id} was cancelled/aborted before completing"),
+            )),
+        };
+
+        // Remove entry and join task handle cleanly ONLY AFTER task has finished.
+        let handle = {
+            let mut reg = self.registry.lock().await;
+            reg.actors.remove(actor_id).and_then(|e| e.handle)
+        };
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        result
     }
 
-    /// Persists a durable WAL checkpoint for an actor interrupt (validated `InterruptRequest`).
+    /// Persists an actor's suspended state to the SQLite WAL bound to `req.interrupt_id`,
+    /// validated against `msghub_reme::InterruptRequest`.
     pub fn suspend_to_wal(
         &self,
         actor_id: &str,
@@ -252,9 +330,10 @@ impl LocalActorPool {
         let ts = now_ms();
         let conn = self.wal.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT OR REPLACE INTO actor_wal (actor_id, session_id, turn_id, workspace_dir, checkpoint, snapshot_ref, state_json, status, suspended_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'suspended', ?8)",
+            "INSERT OR REPLACE INTO actor_wal (actor_id, interrupt_id, session_id, turn_id, workspace_dir, checkpoint, snapshot_ref, state_json, status, suspended_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'suspended', ?9)",
             params![
                 actor_id,
+                req.interrupt_id,
                 req.session_id,
                 req.turn_id,
                 workspace_dir.to_string_lossy().as_ref(),
@@ -267,6 +346,7 @@ impl LocalActorPool {
         .map_err(sql_err)?;
         Ok(ActorCheckpoint {
             actor_id: actor_id.to_owned(),
+            interrupt_id: req.interrupt_id.clone(),
             session_id: req.session_id.clone(),
             turn_id: req.turn_id.clone(),
             workspace_dir: workspace_dir.to_path_buf(),
@@ -278,7 +358,8 @@ impl LocalActorPool {
         })
     }
 
-    /// Loads and marks a WAL checkpoint as resumed, emitting a contract-validated `InterruptResume`.
+    /// Atomically resumes a suspended WAL checkpoint bound to `interrupt_id`, failing closed on
+    /// wrong `interrupt_id` OR replay (`status != 'suspended'`), emitting a validated `InterruptResume`.
     pub fn resume_from_wal(
         &self,
         actor_id: &str,
@@ -286,10 +367,13 @@ impl LocalActorPool {
         resumed_by: &str,
         inject_text: Option<String>,
     ) -> io::Result<(ActorCheckpoint, InterruptResume)> {
-        let conn = self.wal.lock().unwrap_or_else(|e| e.into_inner());
-        let row: Option<(String, String, String, String, String, String, String, i64)> = conn
+        let mut conn = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let row: Option<(String, String, String, String, String, String, String, String, i64)> = tx
             .query_row(
-                "SELECT session_id, turn_id, workspace_dir, checkpoint, snapshot_ref, state_json, status, suspended_at_ms FROM actor_wal WHERE actor_id = ?1",
+                "SELECT interrupt_id, session_id, turn_id, workspace_dir, checkpoint, snapshot_ref, state_json, status, suspended_at_ms FROM actor_wal WHERE actor_id = ?1",
                 [actor_id],
                 |r| {
                     Ok((
@@ -301,19 +385,46 @@ impl LocalActorPool {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
             .optional()
             .map_err(sql_err)?;
-        let Some((session_id, turn_id, ws_str, checkpoint, snapshot_ref, state_json, _status, suspended_ms)) =
-            row
+        let Some((
+            stored_interrupt_id,
+            session_id,
+            turn_id,
+            ws_str,
+            checkpoint,
+            snapshot_ref,
+            state_json,
+            status,
+            suspended_ms,
+        )) = row
         else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no WAL checkpoint for actor {actor_id}"),
             ));
         };
+        if stored_interrupt_id != interrupt_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "interrupt_id mismatch for actor {actor_id}: expected {stored_interrupt_id}, got {interrupt_id}"
+                ),
+            ));
+        }
+        if status != "suspended" {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "WAL checkpoint for actor {actor_id} ({interrupt_id}) already transitioned (status={status}); replay refused"
+                ),
+            ));
+        }
+
         let resumed_ms = now_ms().max(suspended_ms as u64);
         let resume = InterruptResume {
             interrupt_id: interrupt_id.to_owned(),
@@ -330,14 +441,24 @@ impl LocalActorPool {
         validate_mh::resume(&resume)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-        conn.execute(
-            "UPDATE actor_wal SET status = 'resumed' WHERE actor_id = ?1",
-            [actor_id],
-        )
-        .map_err(sql_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE actor_wal SET status = 'resumed' WHERE actor_id = ?1 AND interrupt_id = ?2 AND status = 'suspended'",
+                params![actor_id, interrupt_id],
+            )
+            .map_err(sql_err)?;
+        if updated != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("concurrent WAL resume conflict for actor {actor_id}"),
+            ));
+        }
+        tx.commit().map_err(sql_err)?;
+
         Ok((
             ActorCheckpoint {
                 actor_id: actor_id.to_owned(),
+                interrupt_id: stored_interrupt_id,
                 session_id,
                 turn_id,
                 workspace_dir: PathBuf::from(ws_str),
@@ -351,15 +472,30 @@ impl LocalActorPool {
         ))
     }
 
-    /// Cancels and aborts all active actors cleanly (zero leftover tasks).
+    /// Closes the pool (rejecting any new spawns), closes the semaphore, and cancels/aborts/awaits
+    /// all live actors cleanly (zero leftover tasks).
     pub async fn shutdown(&self) {
-        let drained: Vec<RunningActor> = self.actors.lock().await.drain().map(|(_, v)| v).collect();
+        self.slots.close();
+        let drained: Vec<RunningActor> = {
+            let mut reg = self.registry.lock().await;
+            reg.closed = true;
+            reg.actors.drain().map(|(_, v)| v).collect()
+        };
         for actor in drained {
             actor.steering.request_cancel();
-            actor.handle.abort();
-            let _ = actor.handle.await;
+            if let Some(h) = actor.handle {
+                h.abort();
+                let _ = h.await;
+            }
         }
     }
+}
+
+fn ensure_actor_wal_migrations(conn: &Connection) {
+    let _ = conn.execute(
+        "ALTER TABLE actor_wal ADD COLUMN interrupt_id TEXT NOT NULL DEFAULT ''",
+        [],
+    );
 }
 
 fn sql_err(e: rusqlite::Error) -> io::Error {

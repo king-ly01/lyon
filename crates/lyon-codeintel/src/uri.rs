@@ -452,9 +452,16 @@ mod win_nt {
             )
         };
         if status < 0 || handle.is_null() {
+            let code = status as u32;
+            let kind = if code == 0xC000_0034 || code == 0xC000_003A {
+                // STATUS_OBJECT_NAME_NOT_FOUND / STATUS_OBJECT_PATH_NOT_FOUND
+                io::ErrorKind::NotFound
+            } else {
+                io::ErrorKind::PermissionDenied
+            };
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("NtCreateFile failed (NTSTATUS=0x{:08x}) on {rel_name}", status as u32),
+                kind,
+                format!("NtCreateFile failed (NTSTATUS=0x{code:08x}) on {rel_name}"),
             ));
         }
         Ok(handle)
@@ -468,18 +475,25 @@ mod win_nt {
         Ok(info)
     }
 
-    pub fn nt_mark_delete(handle: *mut core::ffi::c_void) {
+    pub fn nt_mark_delete(handle: *mut core::ffi::c_void) -> io::Result<()> {
         let disp: u8 = 1;
         let mut iosb = IoStatusBlock { status: 0, information: 0 };
-        unsafe {
-            let _ = NtSetInformationFile(
+        let status = unsafe {
+            NtSetInformationFile(
                 handle,
                 &mut iosb,
                 (&disp as *const u8).cast(),
                 1,
                 FILE_DISPOSITION_INFORMATION,
-            );
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("NtSetInformationFile(DELETE) failed (NTSTATUS=0x{:08x})", status as u32),
+            ));
         }
+        Ok(())
     }
 
     pub fn nt_rename_relative(
@@ -1068,7 +1082,7 @@ impl ConfinedDir {
                 Ok(())
             })();
             if let Err(e) = res {
-                win_nt::nt_mark_delete(tmp_file.as_raw_handle());
+                let _ = win_nt::nt_mark_delete(tmp_file.as_raw_handle());
                 drop(tmp_file);
                 return Err(e);
             }
@@ -1160,7 +1174,7 @@ impl ConfinedDir {
                 Ok(())
             })();
             if let Err(e) = res {
-                win_nt::nt_mark_delete(file.as_raw_handle());
+                let _ = win_nt::nt_mark_delete(file.as_raw_handle());
                 drop(file);
                 return Err(e);
             }
@@ -1234,7 +1248,8 @@ impl ConfinedDir {
                     | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
             ) {
                 Ok(h) => h,
-                Err(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
             };
             let file = unsafe { std::fs::File::from_raw_handle(raw) };
             let info = win_nt::query_handle_info(file.as_raw_handle())?;
@@ -1246,7 +1261,7 @@ impl ConfinedDir {
                     format!("refusing confined unlink on Windows reparse/dir: {name}"),
                 ));
             }
-            win_nt::nt_mark_delete(file.as_raw_handle());
+            win_nt::nt_mark_delete(file.as_raw_handle())?;
             drop(file);
             Ok(())
         }

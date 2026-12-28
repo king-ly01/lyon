@@ -3,48 +3,44 @@ use std::time::Instant;
 
 use lyon_contracts::msghub_reme::{CompiledSkill, MicroVerify, SkillStep};
 use lyon_contracts::validate::msghub_rules as validate_mh;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::compiler::LocalSkillStore;
 
-/// Executes a single deterministic local tool step (0 LLM calls).
+/// Deterministic step executor used by 0-Token skill replay (e.g., local tool/desktopd dispatch).
 pub trait StepExecutor {
     fn execute(&mut self, tool: &str, input: &Value) -> io::Result<Value>;
 }
 
-/// Optional localized self-heal callback invoked ONLY for a drifted step whose `MicroVerify` failed.
-/// Returns a repaired `(patched_step, repaired_verify_rule, repaired_output)` so the skill can be
-/// hot-updated in place without re-running the entire workflow through an LLM!
+/// Localized self-heal handler invoked ONLY when a single step's `MicroVerify` fails
+/// (never re-runs earlier verified steps). Returns `(patched_step, optional_new_verify_rule, healed_output)`.
 pub trait SelfHealHandler {
     fn heal_step(
         &mut self,
         skill: &CompiledSkill,
         failed_step: &SkillStep,
-        failed_reason: &str,
+        reason: &str,
     ) -> io::Result<(SkillStep, Option<Value>, Value)>;
 }
 
-/// Default fail-closed self-heal handler when no localized healer is attached.
+/// No-op self-healer for pure 0-Token deterministic runs (fails if any micro_verify drifts).
 pub struct NoopSelfHeal;
+
 impl SelfHealHandler for NoopSelfHeal {
     fn heal_step(
         &mut self,
         _skill: &CompiledSkill,
         failed_step: &SkillStep,
-        failed_reason: &str,
+        reason: &str,
     ) -> io::Result<(SkillStep, Option<Value>, Value)> {
         Err(io::Error::new(
             io::ErrorKind::Other,
-            format!(
-                "step `{}` failed micro_verify ({failed_reason}) and no self-heal handler is attached",
-                failed_step.step_id
-            ),
+            format!("no self-healer configured for step {}: {reason}", failed_step.step_id),
         ))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SkillRunReport {
     pub skill_id: String,
     pub version: u32,
@@ -57,73 +53,110 @@ pub struct SkillRunReport {
     pub outputs: Vec<Value>,
 }
 
-/// Evaluates a `MicroVerify.rule` JSON predicate against `output`.
+/// Evaluates a `MicroVerify.rule` fail-closed against a step's output JSON.
+/// Requires an explicit non-empty `op` string (NEVER defaults missing `op` to `non_empty`).
 pub fn evaluate_micro_verify(rule: &Value, output: &Value) -> Result<(), String> {
-    let op = rule.get("op").and_then(Value::as_str).unwrap_or("non_empty");
+    let op = rule
+        .get("op")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "micro_verify rule missing required non-empty `op` field".to_owned())?;
     match op {
         "non_empty" => {
             let empty = match output {
                 Value::Null => true,
                 Value::String(s) => s.trim().is_empty(),
                 Value::Array(a) => a.is_empty(),
-                Value::Object(m) => m.is_empty(),
+                Value::Object(o) => o.is_empty(),
                 _ => false,
             };
             if empty {
-                Err("output was empty".into())
+                Err("micro_verify(non_empty) failed: output was empty".into())
             } else {
                 Ok(())
-            }
-        }
-        "contains" => {
-            let needle = rule
-                .get("value")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "contains rule missing string `value`".to_owned())?;
-            let hay = output
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| output.to_string());
-            if hay.contains(needle) {
-                Ok(())
-            } else {
-                Err(format!("output did not contain {needle:?}"))
             }
         }
         "equals" => {
             let expected = rule
                 .get("value")
-                .ok_or_else(|| "equals rule missing `value`".to_owned())?;
-            if output == expected {
+                .ok_or_else(|| "micro_verify(equals) missing `value`".to_owned())?;
+            if let Some(path) = rule.get("path").and_then(|v| v.as_str()) {
+                let actual = output.pointer(path);
+                if actual == Some(expected) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "micro_verify(equals) at {path} mismatch: got {actual:?}, expected {expected:?}"
+                    ))
+                }
+            } else if output == expected {
                 Ok(())
             } else {
-                Err(format!("output {output} != expected {expected}"))
+                Err(format!(
+                    "micro_verify(equals) mismatch: got {output:?}, expected {expected:?}"
+                ))
+            }
+        }
+        "contains" => {
+            let needle = rule
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "micro_verify(contains) missing string `value`".to_owned())?;
+            let hay = if let Some(s) = output.as_str() {
+                s.to_owned()
+            } else {
+                output.to_string()
+            };
+            if hay.contains(needle) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "micro_verify(contains) failed: {needle:?} not found in output"
+                ))
             }
         }
         "json_field" => {
             let field = rule
                 .get("field")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "json_field rule missing `field`".to_owned())?;
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "micro_verify(json_field) missing `field`".to_owned())?;
             let actual = output
                 .get(field)
-                .ok_or_else(|| format!("output missing json field {field:?}"))?;
+                .ok_or_else(|| format!("micro_verify(json_field) missing field `{field}`"))?;
             if let Some(exp) = rule.get("value") {
                 if actual != exp {
-                    return Err(format!("field {field:?} = {actual}, expected {exp}"));
+                    return Err(format!(
+                        "micro_verify(json_field) `{field}`={actual}, expected {exp}"
+                    ));
                 }
             }
             Ok(())
         }
-        "node_exists" => {
-            let role = rule.get("role").and_then(Value::as_str);
-            let exists = output.get("exists").and_then(Value::as_bool).unwrap_or(false)
-                || role.is_some_and(|r| output.get("role").and_then(Value::as_str) == Some(r));
-            if exists {
+        "field_true" => {
+            let field = rule
+                .get("field")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "micro_verify(field_true) missing `field`".to_owned())?;
+            if output.get(field).and_then(|v| v.as_bool()) == Some(true) {
                 Ok(())
             } else {
-                Err("node_exists assertion failed".into())
+                Err(format!("micro_verify(field_true) failed for field `{field}`"))
             }
+        }
+        "node_exists" => {
+            // Fail-closed: `exists` MUST be explicitly `true`, regardless of `role`!
+            if output.get("exists").and_then(|v| v.as_bool()) != Some(true) {
+                return Err("micro_verify(node_exists) failed: output.exists is not true".into());
+            }
+            if let Some(expected_role) = rule.get("role").and_then(|v| v.as_str()) {
+                let actual_role = output.get("role").and_then(|v| v.as_str());
+                if actual_role != Some(expected_role) {
+                    return Err(format!(
+                        "micro_verify(node_exists) role mismatch: expected {expected_role:?}, got {actual_role:?}"
+                    ));
+                }
+            }
+            Ok(())
         }
         other => Err(format!("unsupported micro_verify op: {other}")),
     }
@@ -131,8 +164,8 @@ pub fn evaluate_micro_verify(rule: &Value, output: &Value) -> Result<(), String>
 
 /// Runs a `CompiledSkill` deterministically with **0 LLM tokens** (`token_cost == 0`).
 /// If a `MicroVerify` fails and `step.on_fail == Some("fallback")`, invokes `healer` ONLY
-/// for that drifted step, patches & hot-updates the `CompiledSkill` (bumping `version += 1`),
-/// persists it to `store` if provided, and continues execution.
+/// for that drifted step, builds + validates + CAS-persists the patched `CompiledSkill` on a
+/// CLONED candidate BEFORE publishing `*skill = candidate` (100% atomic self-heal!).
 pub fn run_compiled_skill<E: StepExecutor, H: SelfHealHandler>(
     skill: &mut CompiledSkill,
     executor: &mut E,
@@ -187,20 +220,21 @@ pub fn run_compiled_skill<E: StepExecutor, H: SelfHealHandler>(
         if let Some(reason) = failure_reason {
             let policy = step.on_fail.as_deref().unwrap_or("abort");
             if policy == "fallback" {
-                // Localized self-heal ONLY on this drifted step + hot-update skill version!
+                // Build & validate on a CLONED candidate so live `skill` is NEVER mutated on failure!
                 let (mut patched_step, patched_rule, healed_out) =
                     healer.heal_step(skill, &step, &reason)?;
                 patched_step.step_id = step.step_id.clone();
+
+                let mut candidate = skill.clone();
                 if let Some(new_rule) = patched_rule {
                     patched_step.verify = Some(new_rule.clone());
-                    for mv in &mut skill.micro_verify {
+                    for mv in &mut candidate.micro_verify {
                         if mv.after_step == step.step_id {
                             mv.rule = new_rule.clone();
                         }
                     }
                 }
-                // Re-verify healed output against the updated micro_verify rules!
-                for mv in skill
+                for mv in candidate
                     .micro_verify
                     .iter()
                     .filter(|mv| mv.after_step == step.step_id)
@@ -208,24 +242,34 @@ pub fn run_compiled_skill<E: StepExecutor, H: SelfHealHandler>(
                     evaluate_micro_verify(&mv.rule, &healed_out).map_err(|e| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("self-healed step `{}` still failed micro_verify: {e}", step.step_id),
+                            format!(
+                                "self-healed step `{}` still failed micro_verify: {e}",
+                                step.step_id
+                            ),
                         )
                     })?;
                 }
-                skill.steps[idx] = patched_step;
-                skill.version = Some(skill.version.unwrap_or(1).saturating_add(1));
-                validate_mh::skill(skill)
+                let prev_ver = candidate.version.unwrap_or(1);
+                candidate.steps[idx] = patched_step;
+                candidate.version = Some(prev_ver.saturating_add(1));
+                validate_mh::skill(&candidate)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+                // Persist with optimistic version CAS BEFORE publishing `*skill = candidate`!
                 if let Some(st) = store {
-                    st.save(skill)?;
+                    st.save_cas(&candidate, Some(prev_ver))?;
                 }
+                *skill = candidate;
                 self_healed_steps.push(step.step_id.clone());
                 hot_updated = true;
                 final_out = healed_out;
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
-                    format!("compiled skill step `{}` failed ({policy}): {reason}", step.step_id),
+                    format!(
+                        "compiled skill step `{}` failed ({policy}): {reason}",
+                        step.step_id
+                    ),
                 ));
             }
         }

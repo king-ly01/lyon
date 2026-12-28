@@ -1334,14 +1334,20 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             chat.switch_session(Some(new.clone()));
             Ok(crate::t!("已分叉：{new}", new = new))
         }
-        "/tree" | "/branch" | "/merge-branch" | "/rewind" | "/compile-skill" => {
-            if matches!(name, "/rewind")
-                && crate::execution_policy(settings.permissions, settings.execution).write
-                    == crate::permissions::Level::Deny
-            {
+        "/tree" | "/branch" | "/merge-branch" | "/rewind" | "/compile-skill" | "/actors" => {
+            let allow_write = crate::execution_policy(settings.permissions, settings.execution).write
+                != crate::permissions::Level::Deny;
+            if matches!(name, "/rewind") && !allow_write {
                 return Err("当前权限或模式禁止原子回溯文件".into());
             }
-            crate::p4_runtime::handle_slash_command(name, arg, &settings.root, chat.id.as_deref())
+            crate::p4_runtime::handle_slash_command_with_store(
+                name,
+                arg,
+                &settings.root,
+                chat.id.as_deref(),
+                allow_write,
+                Some(store),
+            )
         }
         "/undo" | "/redo" => {
             if crate::execution_policy(settings.permissions, settings.execution).write == crate::permissions::Level::Deny {

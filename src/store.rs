@@ -813,6 +813,48 @@ impl Store {
         self.write(id, revision, messages).await.map(drop)
     }
 
+    /// Synchronously snapshots all raw JSON message rows for `id` (preserving all fields).
+    pub(crate) fn snapshot_session_messages(&self, id: &str) -> Result<Vec<Value>> {
+        let db = self.db.lock().map_err(|_| "store mutex poisoned")?;
+        require_session(&db, id, &self.cwd)?;
+        let mut stmt =
+            db.prepare_cached("SELECT data FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
+        let rows = stmt
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically replaces all raw JSON message rows for `id` inside an IMMEDIATE SQLite tx
+    /// (used by Phase 4 unified atomic `/rewind` to keep legacy session messages & tasks synced).
+    pub(crate) fn replace_session_messages(&self, id: &str, messages: &[Value]) -> Result<()> {
+        let mut db = self.db.lock().map_err(|_| "store mutex poisoned")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_session(&tx, id, &self.cwd)?;
+        if pending(&tx, id)? {
+            return Err("session has pending tool writes; cannot rewind".into());
+        }
+        tx.execute("DELETE FROM messages WHERE session_id = ?1", [id])?;
+        for (seq, msg) in messages.iter().enumerate() {
+            let raw = serde_json::to_string(msg)?;
+            tx.execute(
+                "INSERT INTO messages (session_id, seq, data) VALUES (?1, ?2, ?3)",
+                params![id, seq as i64, raw],
+            )?;
+        }
+        tx.execute("DELETE FROM redo WHERE id = ?1", [id])?;
+        tx.execute(
+            "UPDATE sessions SET updated = ?2 WHERE id = ?1",
+            params![id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically rewinds a session's persisted SQLite message log to exactly `keep_count` messages
     /// (deleting `seq >= keep_count` and clearing stale redo history).
     pub async fn truncate_to(&self, id: &str, keep_count: usize) -> Result<usize> {

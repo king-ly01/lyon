@@ -207,10 +207,12 @@ fn p4_lossless_legacy_sqlite_migration_branch_merge_and_atomic_zero_tear_rewind(
     let n_v2 = dag
         .append_node(
             "s_legacy",
+            None,
             "assistant",
             "upgraded to v2 with extra.rs",
             &snap_v2.snapshot_ref,
-            r#"["task_v2"]"#,
+            None,
+            Some(r#"["task_v2"]"#),
         )
         .unwrap();
 
@@ -221,15 +223,17 @@ fn p4_lossless_legacy_sqlite_migration_branch_merge_and_atomic_zero_tear_rewind(
     let n_branch = dag
         .append_node(
             "s_legacy",
+            None,
             "assistant",
             "alternative branch exploration",
             &snap_v1.snapshot_ref,
-            r#"[]"#,
+            None,
+            Some(r#"[]"#),
         )
         .unwrap();
 
     let merged = dag
-        .merge_branch(
+        .merge_branch_with_cas(
             "s_legacy",
             &MergeBranchRequest {
                 source_branch_id: br.branch_id.clone(),
@@ -238,6 +242,8 @@ fn p4_lossless_legacy_sqlite_migration_branch_merge_and_atomic_zero_tear_rewind(
                 strategy: "union".into(),
                 expected_snapshot_ref: Some(snap_v2.snapshot_ref.clone()),
             },
+            &cas,
+            &ws,
         )
         .unwrap();
     let (nodes, branches, current_id, rendered) = dag.tree("s_legacy").unwrap();
@@ -402,7 +408,7 @@ async fn p4_local_actor_swarm_live_steering_and_wal_crash_resume() {
     let pool = LocalActorPool::open(&base.join("actor_wal.db"), 2).unwrap();
 
     // 1. Spawn local actor and deliver live SteeringChannel directive (`steer_agent`)
-    pool.spawn_actor("worker_a", "sess_1", base.clone(), |ctx| async move {
+    pool.spawn_actor("worker_a", base.clone(), |ctx| async move {
         for _ in 0..40 {
             let drained = ctx.steering.drain_all();
             if let Some(first) = drained.first() {
@@ -415,9 +421,20 @@ async fn p4_local_actor_swarm_live_steering_and_wal_crash_resume() {
     .await
     .unwrap();
 
-    pool.steer_actor("worker_a", "switch to fast path", SteeringPriority::UserSteer)
-        .await
-        .unwrap();
+    pool.steer_actor(
+        "worker_a",
+        lyon_contracts::steering::SteeringItem {
+            id: 1,
+            text: "switch to fast path".into(),
+            priority: SteeringPriority::UserSteer,
+            source: lyon_contracts::steering::SteeringSource::Subagent,
+            created_at_ms: Some(1),
+            seq: Some(0),
+            checkpoint: None,
+        },
+    )
+    .await
+    .unwrap();
     let out = pool.join_actor("worker_a").await.unwrap();
     assert_eq!(out, "steered:switch to fast path");
 
@@ -490,22 +507,523 @@ fn p4_cas_rejects_traversal_symlink_and_recovers_interrupted_journal() {
     // 3. Simulate a hard crash mid-rewind leaving `rewind_journal.json` + torn workspace file
     let snap_rb = cas.capture_snapshot(&ws, None).unwrap();
     std::fs::write(ws.join("a.rs"), "TORN_HALF_WRITTEN_STATE\n").unwrap();
+    let jpath = cas.journal_path_for_workspace(&ws).unwrap();
+    let ws_id = lyon_memory::workspace_id_for_root(&ws).unwrap();
     std::fs::write(
-        state.join("cas/rewind_journal.json"),
+        &jpath,
         serde_json::to_vec(&json!({
-            "workspace_root": ws.to_string_lossy(),
+            "tx_id": "rw_crash_test_1",
+            "workspace_id": ws_id,
+            "workspace_root": std::fs::canonicalize(&ws).unwrap().to_string_lossy(),
             "target_snapshot_ref": snap_rb.snapshot_ref,
             "rollback_snapshot_ref": snap_rb.snapshot_ref,
+            "phase": "files_applied",
             "created_at_ms": 1
         }))
         .unwrap(),
     )
     .unwrap();
 
-    let recovered = cas.recover_interrupted_rewind(&ws).unwrap();
+    let recovered = cas.recover_interrupted_rewind(&ws, |_| Ok(false)).unwrap();
     assert!(recovered);
     assert_eq!(std::fs::read_to_string(ws.join("a.rs")).unwrap(), "v1\n");
-    assert!(!state.join("cas/rewind_journal.json").exists());
+    assert!(!jpath.exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn p4_r2_cas_cross_workspace_tamper_inside_ws_and_mode_preservation() {
+    let base = test_dir("r2_cas_sec");
+    let ws_a = base.join("ws_a");
+    let ws_b = base.join("ws_b");
+    let state = base.join("state");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::write(ws_a.join("run.sh"), "#!/bin/sh\necho v1\n").unwrap();
+    std::fs::write(ws_b.join("other.txt"), "keep_b\n").unwrap();
+
+    // P1 #8: Set executable 0o755 on Unix and verify preservation across rewind & rollback
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(ws_a.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    // P1 #6: Refuse CAS store located inside workspace
+    let bad_cas = CasStore::open(ws_a.join(".lyon-state/cas")).unwrap();
+    assert!(
+        bad_cas.capture_snapshot(&ws_a, None).is_err(),
+        "CAS inside workspace must fail closed"
+    );
+
+    let cas = CasStore::open(state.join("cas")).unwrap();
+    let snap_a1 = cas.capture_snapshot(&ws_a, None).unwrap();
+
+    // Mutate file & mode to 0o600
+    std::fs::write(ws_a.join("run.sh"), "#!/bin/sh\necho v2\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(ws_a.join("run.sh"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let _ = cas.restore_snapshot_atomic(&ws_a, &snap_a1.snapshot_ref, None).unwrap();
+    assert_eq!(std::fs::read_to_string(ws_a.join("run.sh")).unwrap(), "#!/bin/sh\necho v1\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(ws_a.join("run.sh")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m, 0o755, "original 0o755 mode must be preserved on rewind");
+    }
+
+    // P0 #1: Cross-workspace snapshot replay into ws_b MUST fail closed without touching ws_b
+    let err = cas.restore_snapshot_atomic(&ws_b, &snap_a1.snapshot_ref, None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(ws_b.join("other.txt")).unwrap(), "keep_b\n");
+    assert!(!ws_b.join("run.sh").exists());
+
+    // P0 #1: Cross-workspace journal mismatch MUST fail closed
+    let jpath_b = cas.journal_path_for_workspace(&ws_b).unwrap();
+    std::fs::write(
+        &jpath_b,
+        serde_json::to_vec(&json!({
+            "tx_id": "rw_wrong_ws",
+            "workspace_id": lyon_memory::workspace_id_for_root(&ws_a).unwrap(),
+            "workspace_root": std::fs::canonicalize(&ws_a).unwrap().to_string_lossy(),
+            "target_snapshot_ref": snap_a1.snapshot_ref,
+            "rollback_snapshot_ref": snap_a1.snapshot_ref,
+            "phase": "files_applied",
+            "created_at_ms": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cas.recover_interrupted_rewind(&ws_b, |_| Ok(false)).is_err());
+    let _ = std::fs::remove_file(&jpath_b);
+
+    // P0 #5: Tampering with manifest JSON MUST fail canonical digest check on load!
+    let mpath = state
+        .join("cas/manifests")
+        .join(format!("{}.json", snap_a1.snapshot_ref));
+    let mut mjson: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+    mjson["file_modes"]["run.sh"] = json!(0o600);
+    std::fs::write(&mpath, serde_json::to_vec_pretty(&mjson).unwrap()).unwrap();
+    let tamper_err = cas
+        .load_verified_manifest(&snap_a1.snapshot_ref, &ws_a)
+        .unwrap_err();
+    assert_eq!(tamper_err.kind(), std::io::ErrorKind::InvalidData);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p4_r2_unified_two_phase_db_fault_rollback_crash_recovery_and_3way_merge() {
+    let base = test_dir("r2_dag_2pc_3way");
+    let ws = base.join("ws");
+    let state = base.join("state");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.txt"), "base_a\n").unwrap();
+    std::fs::write(ws.join("b.txt"), "base_b\n").unwrap();
+
+    let cas = CasStore::open(state.join("cas")).unwrap();
+    let ws_id = lyon_memory::workspace_id_for_root(&ws).unwrap();
+    let db_path = state.join("dag.db");
+
+    // Seed co-located legacy `messages` with rich tool_calls JSON (P1 #9)
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL);
+             CREATE TABLE messages (session_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, seq));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions VALUES ('s_r2', ?1, 'r2', 1)",
+            [ws.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let rich_msg = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "update_tasks", "arguments": "{\"tasks\":[{\"id\":\"t1\",\"status\":\"in_progress\"}]}"}
+            }]
+        });
+        conn.execute(
+            "INSERT INTO messages VALUES ('s_r2', 0, ?1)",
+            [rich_msg.to_string()],
+        )
+        .unwrap();
+    }
+
+    let snap_base = cas.capture_snapshot(&ws, None).unwrap();
+    let dag = DagSessionStore::open(&db_path).unwrap();
+    assert_eq!(dag.migrate_legacy_linear_session("s_r2", &snap_base.snapshot_ref).unwrap(), 1);
+    let _ = dag.ensure_session_for_workspace("s_r2", &ws_id, &snap_base.snapshot_ref).unwrap();
+
+    // Verify lossless raw JSON preservation (tool_calls intact!)
+    let raw_msgs = dag.active_lineage_raw_messages("s_r2").unwrap();
+    assert_eq!(raw_msgs.len(), 1);
+    assert_eq!(raw_msgs[0]["tool_calls"][0]["id"], "call_1");
+    let base_node = dag.branch_head("s_r2", "b_main").unwrap();
+
+    // Branch main modifies a.txt; branch feature modifies b.txt (clean 3-way merge!)
+    std::fs::write(ws.join("a.txt"), "main_a\n").unwrap();
+    let snap_main = cas.capture_snapshot(&ws, None).unwrap();
+    let n_main = dag
+        .append_node("s_r2", None, "assistant", "edit a", &snap_main.snapshot_ref, None, Some(r#"["t_main"]"#))
+        .unwrap();
+
+    let br_clean = dag.create_branch("s_r2", Some(&base_node), "clean").unwrap();
+    std::fs::write(ws.join("a.txt"), "base_a\n").unwrap();
+    std::fs::write(ws.join("b.txt"), "feat_b\n").unwrap();
+    let snap_feat = cas.capture_snapshot(&ws, None).unwrap();
+    let n_feat = dag
+        .append_node("s_r2", None, "assistant", "edit b", &snap_feat.snapshot_ref, None, Some(r#"["t_feat"]"#))
+        .unwrap();
+
+    // P1 #10: Stale source_head MUST fail closed
+    assert!(dag
+        .merge_branch_with_cas(
+            "s_r2",
+            &MergeBranchRequest {
+                source_branch_id: br_clean.branch_id.clone(),
+                source_head: base_node.clone(), // stale!
+                target_node: n_main.node_id.clone(),
+                strategy: "union".into(),
+                expected_snapshot_ref: Some(snap_main.snapshot_ref.clone()),
+            },
+            &cas,
+            &ws,
+        )
+        .is_err());
+
+    // P1 #10: Real 3-way clean merge produces snapshot containing BOTH main_a AND feat_b!
+    let merged = dag
+        .merge_branch_with_cas(
+            "s_r2",
+            &MergeBranchRequest {
+                source_branch_id: br_clean.branch_id.clone(),
+                source_head: n_feat.node_id.clone(),
+                target_node: n_main.node_id.clone(),
+                strategy: "union".into(),
+                expected_snapshot_ref: Some(snap_main.snapshot_ref.clone()),
+            },
+            &cas,
+            &ws,
+        )
+        .unwrap();
+    let _ = cas.restore_snapshot_atomic(&ws, &merged.snapshot_ref, None).unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "main_a\n");
+    assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "feat_b\n");
+
+    // P1 #10: True 3-way conflict (both branches modify a.txt differently) MUST fail closed!
+    let br_conflict = dag.create_branch("s_r2", Some(&base_node), "conflict").unwrap();
+    std::fs::write(ws.join("a.txt"), "conflict_a\n").unwrap();
+    let snap_conflict = cas.capture_snapshot(&ws, None).unwrap();
+    let n_conflict = dag
+        .append_node("s_r2", None, "assistant", "conflict a", &snap_conflict.snapshot_ref, None, None)
+        .unwrap();
+    let conflict_err = dag
+        .merge_branch_with_cas(
+            "s_r2",
+            &MergeBranchRequest {
+                source_branch_id: br_conflict.branch_id.clone(),
+                source_head: n_conflict.node_id.clone(),
+                target_node: merged.node_id.clone(),
+                strategy: "union".into(),
+                expected_snapshot_ref: Some(merged.snapshot_ref.clone()),
+            },
+            &cas,
+            &ws,
+        )
+        .unwrap_err();
+    assert_eq!(conflict_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+    // Switch back to merged node and restore merged files
+    let _ = dag.switch_branch("s_r2", "b_main").unwrap();
+    let _ = cas.restore_snapshot_atomic(&ws, &merged.snapshot_ref, None).unwrap();
+
+    // P0 #2: Inject SQLite commit failure -> workspace files MUST roll back cleanly to merged state!
+    let fault_receipt = dag
+        .atomic_rewind_full(
+            &RewindRequest {
+                session_id: "s_r2".into(),
+                target_node: base_node.clone(),
+                restore_files: true,
+                restore_messages: Some(true),
+                restore_tasks: Some(true),
+                expected_current_node: Some(merged.node_id.clone()),
+            },
+            &cas,
+            &ws,
+            None,
+            true, // inject DB failure!
+            None::<fn(&[serde_json::Value], &str) -> std::io::Result<()>>,
+        )
+        .unwrap();
+    assert!(!fault_receipt.ok);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "main_a\n");
+    assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "feat_b\n");
+    assert!(!cas.journal_path_for_workspace(&ws).unwrap().exists());
+
+    // Now real rewind succeeds AND restores legacy `messages` + `active_tasks_json` (P1 #9)!
+    let ok_receipt = dag
+        .atomic_rewind(
+            &RewindRequest {
+                session_id: "s_r2".into(),
+                target_node: base_node.clone(),
+                restore_files: true,
+                restore_messages: Some(true),
+                restore_tasks: Some(true),
+                expected_current_node: Some(merged.node_id.clone()),
+            },
+            &cas,
+            &ws,
+        )
+        .unwrap();
+    assert!(ok_receipt.ok);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "base_a\n");
+    assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "base_b\n");
+    assert!(dag.active_tasks_json("s_r2").unwrap().contains("in_progress"));
+
+    // Verify co-located legacy `messages` table was atomically rewound to 1 row with tool_calls intact
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_r2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
+    }
+
+    // P0 #2: Simulate crash AFTER SQLite committed `tx_id` (journal still present) -> recovery rolls FORWARD!
+    let jpath = cas.journal_path_for_workspace(&ws).unwrap();
+    // Simulate a committed tx_id in dag_rewind_commits
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO dag_rewind_commits VALUES ('rw_committed_crash', 's_r2', ?1, 1)",
+            [&merged.node_id],
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        &jpath,
+        serde_json::to_vec(&json!({
+            "tx_id": "rw_committed_crash",
+            "workspace_id": ws_id,
+            "workspace_root": std::fs::canonicalize(&ws).unwrap().to_string_lossy(),
+            "target_snapshot_ref": merged.snapshot_ref,
+            "rollback_snapshot_ref": snap_base.snapshot_ref,
+            "phase": "files_applied",
+            "created_at_ms": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let recovered_fwd = cas
+        .recover_interrupted_rewind(&ws, |tx| dag.is_rewind_tx_committed(tx))
+        .unwrap();
+    assert!(recovered_fwd);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "main_a\n");
+    assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "feat_b\n");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn p4_r2_actor_wal_replay_and_shutdown_lifecycle_plus_memory_scoping() {
+    let base = test_dir("r2_actor_mem");
+    let ws1 = base.join("ws1");
+    let ws2 = base.join("ws2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+    std::fs::write(ws1.join("dep.rs"), "pub const X: i32 = 1;").unwrap();
+
+    // P1 #11: WAL interrupt_id binding + double-resume replay prevention
+    let pool = LocalActorPool::open(&base.join("wal.db"), 2).unwrap();
+    let snap_hex = "b".repeat(64);
+    let ireq = InterruptRequest {
+        interrupt_id: "int_exact_1".into(),
+        session_id: "s1".into(),
+        turn_id: "t1".into(),
+        checkpoint: "cp2_tool_wave_skip".into(),
+        reason: "pause".into(),
+        requested_by: "user".into(),
+        durable: true,
+        deadline_ms: Some(30_000),
+        snapshot_ref: Some(snap_hex),
+    };
+    pool.suspend_to_wal("act_1", &ws1, r#"{"k":1}"#, &ireq).unwrap();
+
+    // Wrong interrupt_id MUST fail closed
+    assert_eq!(
+        pool.resume_from_wal("act_1", "int_wrong", "user", None)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    // Exact interrupt_id succeeds ONCE
+    let _ = pool.resume_from_wal("act_1", "int_exact_1", "user", None).unwrap();
+    // Second resume (replay) MUST fail closed
+    assert_eq!(
+        pool.resume_from_wal("act_1", "int_exact_1", "user", None)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+
+    // P1 #12: Duplicate actor_id rejected; post-shutdown spawns rejected!
+    pool.spawn_actor("dup_a", ws1.clone(), |_| async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok("done".into())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pool.spawn_actor("dup_a", ws1.clone(), |_| async move { Ok("dup".into()) })
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    pool.shutdown().await;
+    assert_eq!(
+        pool.spawn_actor("after_shut", ws1.clone(), |_| async move { Ok("no".into()) })
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+
+    // P1 #13: Memory tier session/workspace scoping + unreadable source_files fail-closed
+    let mem = LocalMemoryStore::open(&base.join("mem.db")).unwrap();
+    let ws1_id = lyon_memory::workspace_id_for_root(&ws1).unwrap();
+    let ws2_id = lyon_memory::workspace_id_for_root(&ws2).unwrap();
+
+    // Unreadable dependency MUST fail closed (never silently store empty hashes!)
+    let bad_entry = MemoryEntry {
+        entry_id: "mem_missing_dep".into(),
+        tier: MemoryTier::L2Project,
+        key: "dep".into(),
+        content: "depends on missing".into(),
+        node_id: None,
+        project_id: Some("p1".into()),
+        embedding: None,
+        updated_at_ms: Some(1),
+    };
+    assert!(mem
+        .put_scoped(
+            &bad_entry,
+            &lyon_memory::MemoryScope {
+                session_id: None,
+                workspace_id: Some(ws1_id.clone()),
+                project_id: Some("p1".into()),
+            },
+            Some(&ws1),
+            &["does_not_exist.rs".into()],
+        )
+        .is_err());
+
+    // Scoped L1 entry in session s1 MUST NOT leak into session s2
+    let l1_entry = MemoryEntry {
+        entry_id: "mem_s1_only".into(),
+        tier: MemoryTier::L1Session,
+        key: "secret".into(),
+        content: "session 1 secret".into(),
+        node_id: None,
+        project_id: None,
+        embedding: None,
+        updated_at_ms: Some(2),
+    };
+    mem.put_scoped(
+        &l1_entry,
+        &lyon_memory::MemoryScope {
+            session_id: Some("s1".into()),
+            workspace_id: Some(ws1_id.clone()),
+            project_id: None,
+        },
+        Some(&ws1),
+        &["dep.rs".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        mem.recall_scoped(
+            Some(MemoryTier::L1Session),
+            &lyon_memory::MemoryScope {
+                session_id: Some("s2".into()),
+                workspace_id: Some(ws1_id.clone()),
+                project_id: None,
+            },
+            None,
+            false,
+            10,
+        )
+        .unwrap()
+        .len(),
+        0
+    );
+    assert_eq!(
+        mem.recall_scoped(
+            Some(MemoryTier::L1Session),
+            &lyon_memory::MemoryScope {
+                session_id: Some("s1".into()),
+                workspace_id: Some(ws1_id.clone()),
+                project_id: None,
+            },
+            None,
+            false,
+            10,
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+
+    // L2 entry in ws1 MUST NOT leak into ws2
+    let l2_entry = MemoryEntry {
+        entry_id: "mem_ws1_only".into(),
+        tier: MemoryTier::L2Project,
+        key: "arch".into(),
+        content: "ws1 only".into(),
+        node_id: None,
+        project_id: Some("p1".into()),
+        embedding: None,
+        updated_at_ms: Some(3),
+    };
+    mem.put_scoped(
+        &l2_entry,
+        &lyon_memory::MemoryScope {
+            session_id: None,
+            workspace_id: Some(ws1_id.clone()),
+            project_id: Some("p1".into()),
+        },
+        Some(&ws1),
+        &["dep.rs".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        mem.recall_scoped(
+            Some(MemoryTier::L2Project),
+            &lyon_memory::MemoryScope {
+                session_id: None,
+                workspace_id: Some(ws2_id),
+                project_id: Some("p1".into()),
+            },
+            None,
+            false,
+            10,
+        )
+        .unwrap()
+        .len(),
+        0
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

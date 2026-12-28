@@ -11,7 +11,7 @@ use lyon_contracts::validate::{memory_dag_rules as validate_md, msghub_rules as 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::cas::{now_ms, sha256_hex};
+use crate::cas::{now_ms, sha256_hex, workspace_id_for_root};
 
 const MEMORY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS memory_entries (
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     content TEXT NOT NULL,
     node_id TEXT,
     project_id TEXT,
+    session_id TEXT NOT NULL DEFAULT '',
+    workspace_id TEXT NOT NULL DEFAULT '',
     updated_at_ms INTEGER NOT NULL,
     source_files_json TEXT NOT NULL DEFAULT '[]',
     source_hashes_json TEXT NOT NULL DEFAULT '{}',
@@ -28,8 +30,17 @@ CREATE TABLE IF NOT EXISTS memory_entries (
 );
 "#;
 
+/// Isolation scope for L0–L3 personal memory reads and writes.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryScope {
+    pub session_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
 /// Local L0–L3 personal memory store (100% local SQLite, zero enterprise multi-tenant bloat).
-/// Supports file-change staleness invalidation and KV-Cache-preserving tail injection.
+/// Enforces session/workspace/project scoping, fail-closed dependency fingerprinting,
+/// file-change staleness invalidation, and KV-Cache-preserving tail injection.
 pub struct LocalMemoryStore {
     conn: Mutex<Connection>,
 }
@@ -44,6 +55,7 @@ impl LocalMemoryStore {
         let conn = Connection::open(db_path).map_err(sql_err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql_err)?;
         conn.execute_batch(MEMORY_SCHEMA).map_err(sql_err)?;
+        ensure_tiers_migrations(&conn);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -52,16 +64,19 @@ impl LocalMemoryStore {
     pub fn open_in_memory() -> io::Result<Self> {
         let conn = Connection::open_in_memory().map_err(sql_err)?;
         conn.execute_batch(MEMORY_SCHEMA).map_err(sql_err)?;
+        ensure_tiers_migrations(&conn);
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    /// Upserts a contract-validated `MemoryEntry` across L0–L3, optionally fingerprinting
-    /// `source_files` inside `workspace_root` for automatic staleness invalidation.
-    pub fn put(
+    /// Upserts a contract-validated `MemoryEntry` with explicit session/workspace/project scoping.
+    /// Fails closed if `source_files` is non-empty and `workspace_root` is missing or ANY
+    /// referenced file cannot be read/fingerprinted.
+    pub fn put_scoped(
         &self,
         entry: &MemoryEntry,
+        scope: &MemoryScope,
         workspace_root: Option<&Path>,
         source_files: &[String],
     ) -> io::Result<()> {
@@ -69,13 +84,36 @@ impl LocalMemoryStore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
         let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+        let mut derived_ws_id = scope.workspace_id.clone().unwrap_or_default();
         if let Some(ws) = workspace_root {
-            for rel in source_files {
-                if let Ok((bytes, _)) = read_confined_file_bytes(ws, rel, 2 * 1024 * 1024) {
-                    hashes.insert(rel.clone(), sha256_hex(&bytes));
-                }
+            if derived_ws_id.is_empty() {
+                derived_ws_id = workspace_id_for_root(ws)?;
             }
         }
+
+        if !source_files.is_empty() {
+            let ws = workspace_root.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "source_files provided without workspace_root; refusing unverified memory entry",
+                )
+            })?;
+            for rel in source_files {
+                let (bytes, _) = read_confined_file_bytes(ws, rel, 2 * 1024 * 1024).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("cannot fingerprint memory dependency `{rel}`: {e}"),
+                    )
+                })?;
+                hashes.insert(rel.clone(), sha256_hex(&bytes));
+            }
+        }
+
+        let session_id = scope.session_id.as_deref().unwrap_or("");
+        let project_id = entry
+            .project_id
+            .as_deref()
+            .or(scope.project_id.as_deref());
 
         let files_json = serde_json::to_string(source_files)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -84,14 +122,16 @@ impl LocalMemoryStore {
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT OR REPLACE INTO memory_entries (entry_id, tier, mem_key, content, node_id, project_id, updated_at_ms, source_files_json, source_hashes_json, dirty) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+            "INSERT OR REPLACE INTO memory_entries (entry_id, tier, mem_key, content, node_id, project_id, session_id, workspace_id, updated_at_ms, source_files_json, source_hashes_json, dirty) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
             params![
                 entry.entry_id,
                 entry.tier.as_str(),
                 entry.key,
                 entry.content,
                 entry.node_id,
-                entry.project_id,
+                project_id,
+                session_id,
+                derived_ws_id,
                 entry.updated_at_ms.unwrap_or_else(now_ms) as i64,
                 files_json,
                 hashes_json,
@@ -101,17 +141,26 @@ impl LocalMemoryStore {
         Ok(())
     }
 
-    /// Scans stored entries with `source_files` against `workspace_root` and marks any entry
-    /// whose referenced file changed or disappeared as `dirty = 1` (stale).
-    /// Returns the IDs of newly invalidated entries.
+    pub fn put(
+        &self,
+        entry: &MemoryEntry,
+        workspace_root: Option<&Path>,
+        source_files: &[String],
+    ) -> io::Result<()> {
+        self.put_scoped(entry, &MemoryScope::default(), workspace_root, source_files)
+    }
+
+    /// Scans stored entries for `workspace_root` (matching `workspace_id` or unscoped) with
+    /// `source_files` and marks any entry whose referenced file changed or disappeared as `dirty = 1`.
     pub fn invalidate_stale_for_workspace(&self, workspace_root: &Path) -> io::Result<Vec<String>> {
-        let rows: Vec<(String, String)> = {
+        let ws_id = workspace_id_for_root(workspace_root)?;
+        let rows: Vec<(String, String, String)> = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = conn
-                .prepare("SELECT entry_id, source_hashes_json FROM memory_entries WHERE dirty = 0 AND source_hashes_json != '{}'")
+                .prepare("SELECT entry_id, source_files_json, source_hashes_json FROM memory_entries WHERE dirty = 0 AND (workspace_id = ?1 OR workspace_id = '') AND (source_files_json != '[]' OR source_hashes_json != '{}')")
                 .map_err(sql_err)?;
             let mapped = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map([ws_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(sql_err)?;
             let mut out = Vec::new();
             for r in mapped {
@@ -121,16 +170,28 @@ impl LocalMemoryStore {
         };
 
         let mut invalidated = Vec::new();
-        for (entry_id, hashes_json) in rows {
+        for (entry_id, files_json, hashes_json) in rows {
+            let expected_files: Vec<String> =
+                serde_json::from_str(&files_json).unwrap_or_default();
             let stored: BTreeMap<String, String> =
                 serde_json::from_str(&hashes_json).unwrap_or_default();
             let mut stale = false;
-            for (rel, expected_sha) in &stored {
-                match read_confined_file_bytes(workspace_root, rel, 2 * 1024 * 1024) {
-                    Ok((bytes, _)) if sha256_hex(&bytes) == *expected_sha => {}
-                    _ => {
-                        stale = true;
-                        break;
+            if !expected_files.is_empty() && stored.len() < expected_files.len() {
+                stale = true;
+            }
+            if !stale {
+                for (rel, old_sha) in &stored {
+                    match read_confined_file_bytes(workspace_root, rel, 2 * 1024 * 1024) {
+                        Ok((bytes, _)) => {
+                            if sha256_hex(&bytes) != *old_sha {
+                                stale = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            stale = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -147,40 +208,42 @@ impl LocalMemoryStore {
         Ok(invalidated)
     }
 
-    /// Recalls non-dirty entries matching `tier` (or all tiers when `None`) and optional substring `query`.
-    pub fn recall(
+    /// Recalls entries filtered by `tier`, strict `scope` (`session_id` for L0/L1,
+    /// `workspace_id`/`project_id` for L2, global for L3), optional substring `query`,
+    /// `include_dirty`, and `limit`.
+    pub fn recall_scoped(
         &self,
         tier: Option<MemoryTier>,
-        project_id: Option<&str>,
+        scope: &MemoryScope,
         query: Option<&str>,
         include_dirty: bool,
         limit: usize,
     ) -> io::Result<Vec<(MemoryEntry, bool)>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare("SELECT entry_id, tier, mem_key, content, node_id, project_id, updated_at_ms, dirty FROM memory_entries ORDER BY updated_at_ms DESC, entry_id ASC")
+            .prepare("SELECT entry_id, tier, mem_key, content, node_id, project_id, session_id, workspace_id, updated_at_ms, dirty FROM memory_entries ORDER BY updated_at_ms DESC, entry_id ASC")
             .map_err(sql_err)?;
         let q_lower = query.map(|q| q.trim().to_ascii_lowercase());
         let mut out = Vec::new();
         let rows = stmt
             .query_map([], |r| {
-                let tier_s: String = r.get(1)?;
-                let dirty: i64 = r.get(7)?;
                 Ok((
                     r.get::<_, String>(0)?,
-                    tier_s,
+                    r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
-                    r.get::<_, i64>(6)? as u64,
-                    dirty != 0,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)? != 0,
                 ))
             })
             .map_err(sql_err)?;
 
         for row in rows {
-            let (entry_id, tier_s, key, content, node_id, proj, updated_at_ms, dirty) =
+            let (entry_id, tier_s, key, content, node_id, project_id, row_sid, row_ws, updated_ms, dirty) =
                 row.map_err(sql_err)?;
             if !include_dirty && dirty {
                 continue;
@@ -192,24 +255,56 @@ impl LocalMemoryStore {
                 "L3_user" => MemoryTier::L3User,
                 _ => continue,
             };
-            if let Some(t) = tier {
-                if parsed_tier != t {
+            if let Some(req_tier) = tier {
+                if parsed_tier != req_tier {
                     continue;
                 }
             }
-            if let Some(pid) = project_id {
-                if parsed_tier == MemoryTier::L2Project && proj.as_deref() != Some(pid) {
-                    continue;
+
+            // Enforce strict isolation per tier:
+            match parsed_tier {
+                MemoryTier::L0Working | MemoryTier::L1Session => {
+                    if let Some(req_sid) = scope.session_id.as_deref() {
+                        if !row_sid.is_empty() && row_sid != req_sid {
+                            continue;
+                        }
+                    } else if !row_sid.is_empty() {
+                        continue;
+                    }
+                    if let Some(req_ws) = scope.workspace_id.as_deref() {
+                        if !row_ws.is_empty() && row_ws != req_ws {
+                            continue;
+                        }
+                    } else if !row_ws.is_empty() {
+                        continue;
+                    }
                 }
+                MemoryTier::L2Project => {
+                    if let Some(req_ws) = scope.workspace_id.as_deref() {
+                        if !row_ws.is_empty() && row_ws != req_ws {
+                            continue;
+                        }
+                    } else if scope.project_id.is_none() && !row_ws.is_empty() {
+                        continue;
+                    }
+                    if let Some(req_proj) = scope.project_id.as_deref() {
+                        if project_id.as_deref() != Some(req_proj) {
+                            continue;
+                        }
+                    }
+                }
+                MemoryTier::L3User => {}
             }
-            if let Some(q) = &q_lower {
-                if !q.is_empty()
-                    && !key.to_ascii_lowercase().contains(q)
-                    && !content.to_ascii_lowercase().contains(q)
+
+            if let Some(ref ql) = q_lower {
+                if !ql.is_empty()
+                    && !key.to_ascii_lowercase().contains(ql)
+                    && !content.to_ascii_lowercase().contains(ql)
                 {
                     continue;
                 }
             }
+
             out.push((
                 MemoryEntry {
                     entry_id,
@@ -217,9 +312,9 @@ impl LocalMemoryStore {
                     key,
                     content,
                     node_id,
-                    project_id: proj,
-                    updated_at_ms: Some(updated_at_ms),
+                    project_id,
                     embedding: None,
+                    updated_at_ms: Some(updated_ms as u64),
                 },
                 dirty,
             ));
@@ -228,6 +323,35 @@ impl LocalMemoryStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn recall(
+        &self,
+        tier: Option<MemoryTier>,
+        project_id: Option<&str>,
+        query: Option<&str>,
+        include_dirty: bool,
+        limit: usize,
+    ) -> io::Result<Vec<(MemoryEntry, bool)>> {
+        let scope = MemoryScope {
+            session_id: None,
+            workspace_id: None,
+            project_id: project_id.map(str::to_owned),
+        };
+        self.recall_scoped(tier, &scope, query, include_dirty, limit)
+    }
+
+    pub fn is_dirty(&self, entry_id: &str) -> io::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let d: Option<i64> = conn
+            .query_row(
+                "SELECT dirty FROM memory_entries WHERE entry_id = ?1",
+                [entry_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(d == Some(1))
     }
 
     /// Exports a personal-scope `RemeRecord` for an entry (validated via `msghub_rules::reme`).
@@ -300,6 +424,17 @@ pub fn inject_memory_tail_preserving_prefix(
         ));
     }
     Ok((assembled, prefix_after))
+}
+
+fn ensure_tiers_migrations(conn: &Connection) {
+    let _ = conn.execute(
+        "ALTER TABLE memory_entries ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE memory_entries ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''",
+        [],
+    );
 }
 
 fn sql_err(e: rusqlite::Error) -> io::Error {

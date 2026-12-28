@@ -280,3 +280,131 @@ fn p4_compile_skill_zero_token_speedup_over_100x_and_localized_self_heal_hot_upd
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn p4_r2_micro_verify_fail_closed_atomic_self_heal_and_identity_cas() {
+    use lyon_compiler::{evaluate_micro_verify, executable_identity};
+
+    // P1 #14: Missing `op` MUST fail closed (never default to `non_empty`)
+    assert!(evaluate_micro_verify(&json!({}), &json!("anything")).is_err());
+    assert!(evaluate_micro_verify(&json!({"op": ""}), &json!("anything")).is_err());
+
+    // P1 #14: `node_exists` with `exists: false` MUST fail even when `role` matches!
+    assert!(evaluate_micro_verify(
+        &json!({"op": "node_exists", "role": "button"}),
+        &json!({"exists": false, "role": "button"})
+    )
+    .is_err());
+    assert!(evaluate_micro_verify(
+        &json!({"op": "node_exists", "role": "button"}),
+        &json!({"exists": true, "role": "button"})
+    )
+    .is_ok());
+
+    // P1 #15: Distinct arguments with same tool + keys MUST have distinct executable_identity
+    // and MUST NOT collapse into the same compiled skill!
+    let c_a = vec![RecordedToolCall {
+        tool: "run_cmd".into(),
+        input: json!({"cmd": "rm a.tmp"}),
+        output: json!("ok"),
+        verify_rule: Some(json!({"op": "contains", "value": "ok"})),
+        budget_ms: Some(50),
+    }];
+    let c_b = vec![RecordedToolCall {
+        tool: "run_cmd".into(),
+        input: json!({"cmd": "rm b.tmp"}),
+        output: json!("ok"),
+        verify_rule: Some(json!({"op": "contains", "value": "ok"})),
+        budget_ms: Some(50),
+    }];
+    assert_ne!(
+        executable_identity(&c_a).unwrap(),
+        executable_identity(&c_b).unwrap()
+    );
+    let traces_distinct = vec![
+        TrajectoryTrace {
+            trace_id: "t1".into(),
+            name: "a".into(),
+            success: true,
+            calls: c_a.clone(),
+            source_record_id: None,
+        },
+        TrajectoryTrace {
+            trace_id: "t2".into(),
+            name: "b".into(),
+            success: true,
+            calls: c_b.clone(),
+            source_record_id: None,
+        },
+    ];
+    assert!(
+        compile_skill("distinct_ops", &traces_distinct, 2, "n_fb").is_err(),
+        "distinct args must never merge into a single compiled skill"
+    );
+
+    // P1 #14 + #15: Optimistic version CAS rejects stale write AND atomic self-heal
+    // leaves live `skill` untouched if CAS persistence fails!
+    let base = std::env::temp_dir().join(format!("lyon_comp_r2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let store = LocalSkillStore::open(&base).unwrap();
+
+    let traces_same = vec![
+        TrajectoryTrace {
+            trace_id: "s1".into(),
+            name: "op_a".into(),
+            success: true,
+            calls: c_a.clone(),
+            source_record_id: None,
+        },
+        TrajectoryTrace {
+            trace_id: "s2".into(),
+            name: "op_a".into(),
+            success: true,
+            calls: c_a,
+            source_record_id: None,
+        },
+    ];
+    let mut skill = compile_skill("op_a", &traces_same, 2, "n_fb").unwrap();
+    store.save_cas(&skill, None).unwrap();
+
+    // Concurrent writer bumps on-disk skill to v2
+    let mut concurrent = skill.clone();
+    concurrent.version = Some(2);
+    store.save_cas(&concurrent, Some(1)).unwrap();
+
+    // Stale CAS save with expected_prev=1 MUST fail with AlreadyExists
+    assert_eq!(
+        store.save_cas(&concurrent, Some(1)).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+
+    // Self-heal on stale v1 skill MUST fail CAS persist AND leave live `skill` at v1 unmutated!
+    struct FailExec;
+    impl StepExecutor for FailExec {
+        fn execute(&mut self, _tool: &str, _input: &serde_json::Value) -> std::io::Result<serde_json::Value> {
+            Ok(json!("DRIFTED"))
+        }
+    }
+    struct PatchHealer;
+    impl SelfHealHandler for PatchHealer {
+        fn heal_step(
+            &mut self,
+            _skill: &lyon_contracts::msghub_reme::CompiledSkill,
+            failed_step: &lyon_contracts::msghub_reme::SkillStep,
+            _reason: &str,
+        ) -> std::io::Result<(lyon_contracts::msghub_reme::SkillStep, Option<serde_json::Value>, serde_json::Value)> {
+            let mut s = failed_step.clone();
+            s.input = json!({"cmd": "rm a.tmp --healed"});
+            Ok((s, None, json!("ok")))
+        }
+    }
+
+    let orig_input = skill.steps[0].input.clone();
+    let res = run_compiled_skill(&mut skill, &mut FailExec, &mut PatchHealer, Some(&store));
+    assert!(res.is_err(), "stale CAS persist must fail self-heal");
+    assert_eq!(skill.version, Some(1), "live skill version must NOT mutate on failed self-heal");
+    assert_eq!(skill.steps[0].input, orig_input, "live skill step must NOT mutate on failed self-heal");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

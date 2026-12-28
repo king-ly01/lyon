@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_CAS_FILE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_FILE_MODE: u32 = 0o644;
 static CAS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -28,6 +30,13 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Computes a stable 16-hex workspace identity from a workspace's canonical path.
+pub fn workspace_id_for_root(workspace_root: &Path) -> io::Result<String> {
+    let canon = std::fs::canonicalize(workspace_root)?;
+    let full = sha256_hex(canon.to_string_lossy().as_bytes());
+    Ok(full[..16].to_owned())
 }
 
 fn validate_rel_path(rel: &str) -> io::Result<Vec<String>> {
@@ -77,17 +86,177 @@ fn validate_rel_path(rel: &str) -> io::Result<Vec<String>> {
     Ok(parts)
 }
 
+fn validate_mode(mode: u32) -> io::Result<u32> {
+    if mode == 0 || mode > 0o777 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid CAS file permission mode: 0o{mode:o}"),
+        ));
+    }
+    Ok(mode)
+}
+
+/// Computes the canonical SHA-256 manifest digest covering workspace identity (`root_uri`)
+/// and every entry's `(path, deleted, mode, size_bytes, sha256)` in canonical sorted order.
+pub fn compute_canonical_snapshot_ref(
+    root_uri: &str,
+    files: &[CasFile],
+    file_modes: &BTreeMap<String, u32>,
+) -> io::Result<String> {
+    let mut entries: BTreeMap<&str, &CasFile> = BTreeMap::new();
+    for f in files {
+        if entries.insert(f.path.as_str(), f).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate CAS entry path in manifest: {}", f.path),
+            ));
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"lyon-cas-v2\0");
+    hasher.update(root_uri.as_bytes());
+    hasher.update(b"\n");
+    for (path, f) in entries {
+        let deleted = f.deleted.unwrap_or(false);
+        let mode = if deleted {
+            0u32
+        } else {
+            validate_mode(file_modes.get(path).copied().unwrap_or(DEFAULT_FILE_MODE))?
+        };
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(if deleted { b"D" } else { b"F" });
+        hasher.update(b"\0");
+        hasher.update(format!("{mode:04o}").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(f.size.to_string().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(f.sha256.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct RewindJournal {
-    workspace_root: String,
-    target_snapshot_ref: String,
+pub struct StoredManifest {
+    pub snapshot: CasSnapshot,
+    #[serde(default)]
+    pub file_modes: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindJournal {
+    pub tx_id: String,
+    pub workspace_id: String,
+    pub workspace_root: String,
+    pub target_snapshot_ref: String,
+    pub rollback_snapshot_ref: String,
+    pub phase: String,
+    pub created_at_ms: u64,
+}
+
+/// Cross-process exclusive lock guard for a single canonical workspace (`flock` on Unix,
+/// `LockFileEx` on Windows via `std::fs::File::lock`).
+#[derive(Debug)]
+pub struct WorkspaceLock {
+    _file: File,
+    workspace_id: String,
+}
+
+impl WorkspaceLock {
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+}
+
+/// Two-phase File+SQLite rewind transaction handle. Holds the exclusive per-workspace lock
+/// AND keeps the durable journal on disk until `commit()` is called AFTER SQLite commits `tx_id`.
+#[derive(Debug)]
+pub struct PreparedRewindTx {
+    cas: CasStore,
+    canon_root: PathBuf,
+    tx_id: String,
+    journal_path: PathBuf,
     rollback_snapshot_ref: String,
-    created_at_ms: u64,
+    files_restored: u32,
+    _lock: WorkspaceLock,
+    finished: bool,
+}
+
+impl PreparedRewindTx {
+    pub fn tx_id(&self) -> &str {
+        &self.tx_id
+    }
+
+    pub fn files_restored(&self) -> u32 {
+        self.files_restored
+    }
+
+    pub fn rollback_snapshot_ref(&self) -> &str {
+        &self.rollback_snapshot_ref
+    }
+
+    /// Completes the two-phase rewind ONLY AFTER SQLite has durably committed `tx_id`.
+    /// Removes the durable journal file and releases the workspace lock.
+    pub fn commit(mut self) -> io::Result<()> {
+        match std::fs::remove_file(&self.journal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        sync_parent_dir(&self.journal_path);
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Rolls back workspace files to `rollback_snapshot_ref` if SQLite commit failed.
+    /// ONLY removes the journal if rollback succeeds; if rollback fails, retains the journal
+    /// on disk and propagates the error explicitly so subsequent recovery can finish it.
+    pub fn abort_and_rollback(mut self) -> io::Result<()> {
+        let rb_manifest = self
+            .cas
+            .load_verified_manifest(&self.rollback_snapshot_ref, &self.canon_root)?;
+        let rb_blobs = self.cas.preload_manifest_blobs(&rb_manifest)?;
+        let mut all_paths: BTreeSet<String> = rb_manifest
+            .snapshot
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        let mut current = Vec::new();
+        collect_workspace_files(&self.canon_root, &self.canon_root, &mut current)?;
+        for rel in current {
+            all_paths.insert(rel);
+        }
+        // If rollback fails, do NOT delete the journal!
+        self.cas.apply_manifest_files(
+            &self.canon_root,
+            &rb_manifest,
+            &rb_blobs,
+            &all_paths,
+            None,
+        )?;
+        match std::fs::remove_file(&self.journal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        sync_parent_dir(&self.journal_path);
+        self.finished = true;
+        Ok(())
+    }
 }
 
 /// Hidden content-addressed snapshot store stored OUTSIDE the user's git working tree
-/// (zero `git status` pollution), with handle-anchored workspace confinement and
-/// two-phase journaled rollback for zero torn state on crash or mid-restore failure.
+/// (zero `git status` pollution), with handle-anchored workspace confinement, canonical
+/// manifest digest verification, per-workspace exclusive locking, and two-phase journaled
+/// commit/rollback spanning files & SQLite.
 #[derive(Debug, Clone)]
 pub struct CasStore {
     root: PathBuf,
@@ -98,16 +267,57 @@ impl CasStore {
         let root = cas_root.into();
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("manifests"))?;
+        std::fs::create_dir_all(root.join("journals"))?;
+        std::fs::create_dir_all(root.join("locks"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { root })
+        let canon = std::fs::canonicalize(&root)?;
+        Ok(Self { root: canon })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Fails closed if the CAS store directory lives inside `workspace_root`
+    /// (preventing self-snapshot recursion and git working-tree pollution).
+    pub fn ensure_outside_workspace(&self, workspace_root: &Path) -> io::Result<PathBuf> {
+        let canon_ws = std::fs::canonicalize(workspace_root)?;
+        let canon_cas = std::fs::canonicalize(&self.root)?;
+        if canon_cas == canon_ws || canon_cas.starts_with(&canon_ws) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing CAS root inside workspace: cas={} workspace={}",
+                    canon_cas.display(),
+                    canon_ws.display()
+                ),
+            ));
+        }
+        Ok(canon_ws)
+    }
+
+    /// Acquires a cross-process exclusive lock for `workspace_root`.
+    pub fn lock_workspace(&self, workspace_root: &Path) -> io::Result<WorkspaceLock> {
+        let _canon_ws = self.ensure_outside_workspace(workspace_root)?;
+        let ws_id = workspace_id_for_root(workspace_root)?;
+        let lock_path = self.root.join("locks").join(format!("{ws_id}.lock"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        file.lock()?;
+        Ok(WorkspaceLock {
+            _file: file,
+            workspace_id: ws_id,
+        })
     }
 
     fn blob_path(&self, sha: &str) -> io::Result<PathBuf> {
@@ -134,15 +344,33 @@ impl CasStore {
         Ok(self.root.join("manifests").join(format!("{snapshot_ref}.json")))
     }
 
-    fn journal_path(&self) -> PathBuf {
-        self.root.join("rewind_journal.json")
+    pub fn journal_path_for_workspace(&self, workspace_root: &Path) -> io::Result<PathBuf> {
+        let ws_id = workspace_id_for_root(workspace_root)?;
+        Ok(self.root.join("journals").join(format!("{ws_id}.journal.json")))
+    }
+
+    /// Strictly read-only check for an interrupted rewind journal for `workspace_root`.
+    /// Never mutates workspace files or journals.
+    pub fn pending_journal_for_workspace(
+        &self,
+        workspace_root: &Path,
+    ) -> io::Result<Option<RewindJournal>> {
+        let _canon_ws = self.ensure_outside_workspace(workspace_root)?;
+        let jpath = self.journal_path_for_workspace(workspace_root)?;
+        if !jpath.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read(&jpath)?;
+        let j: RewindJournal = serde_json::from_slice(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Some(j))
     }
 
     /// Writes a content-addressed blob atomically and returns its 64-hex SHA-256.
     pub fn put_blob(&self, bytes: &[u8]) -> io::Result<String> {
         let sha = sha256_hex(bytes);
         let dest = self.blob_path(&sha)?;
-        if dest.is_file() {
+        if dest.exists() {
             return Ok(sha);
         }
         if let Some(parent) = dest.parent() {
@@ -152,7 +380,7 @@ impl CasStore {
         Ok(sha)
     }
 
-    /// Reads and SHA-256 verifies a content-addressed blob (fails closed on tampering/corruption).
+    /// Reads a blob and verifies its SHA-256 matches `sha` (fail-closed corruption check).
     pub fn get_blob(&self, sha: &str) -> io::Result<Vec<u8>> {
         let path = self.blob_path(sha)?;
         let bytes = std::fs::read(&path)?;
@@ -160,249 +388,443 @@ impl CasStore {
         if actual != sha {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("CAS blob integrity mismatch for {sha} (got {actual})"),
+                format!("CAS blob corruption: expected {sha}, got {actual}"),
             ));
         }
         Ok(bytes)
     }
 
-    /// Captures a workspace-confined snapshot of `rel_paths` (or all regular non-excluded files
-    /// when `rel_paths` is `None`), storing blobs & manifest in the hidden CAS store.
+    /// Captures a content-addressed snapshot of workspace files (default: all non-ignored
+    /// regular files under `workspace_root`) along with exact Unix permission mode bits,
+    /// without creating any files inside the workspace.
     pub fn capture_snapshot(
         &self,
         workspace_root: &Path,
         rel_paths: Option<&[String]>,
     ) -> io::Result<CasSnapshot> {
-        let canon_root = std::fs::canonicalize(workspace_root)?;
+        let canon_root = self.ensure_outside_workspace(workspace_root)?;
         let root_uri = path_to_file_uri(&canon_root)?;
 
-        let paths: Vec<String> = match rel_paths {
-            Some(list) => {
-                let mut set = BTreeSet::new();
-                for p in list {
-                    let parts = validate_rel_path(p)?;
-                    set.insert(parts.join("/"));
-                }
-                set.into_iter().collect()
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        if let Some(list) = rel_paths {
+            for p in list {
+                let norm = p.replace('\\', "/");
+                let _ = validate_rel_path(&norm)?;
+                paths.insert(norm);
             }
-            None => {
-                let mut found = Vec::new();
-                collect_workspace_files(&canon_root, &canon_root, &mut found)?;
-                found.sort();
-                found
+        } else {
+            let mut discovered = Vec::new();
+            collect_workspace_files(&canon_root, &canon_root, &mut discovered)?;
+            for p in discovered {
+                paths.insert(p);
             }
-        };
+        }
 
         let mut files = Vec::with_capacity(paths.len());
-        let mut manifest_hasher = Sha256::new();
-        manifest_hasher.update(root_uri.as_bytes());
-        manifest_hasher.update(b"\n");
+        let mut file_modes: BTreeMap<String, u32> = BTreeMap::new();
 
         for rel in paths {
-            let (dir, fname, _) = ConfinedDir::open_parent_for(&canon_root, &rel)?;
-            match dir.read_file_bytes(&fname, MAX_CAS_FILE_BYTES) {
-                Ok((bytes, _mode)) => {
-                    let sha = self.put_blob(&bytes)?;
-                    let size = bytes.len() as u64;
-                    manifest_hasher.update(rel.as_bytes());
-                    manifest_hasher.update(b":");
-                    manifest_hasher.update(sha.as_bytes());
-                    manifest_hasher.update(b"\n");
-                    files.push(CasFile {
-                        path: rel,
-                        sha256: sha,
-                        size,
-                        deleted: Some(false),
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let empty_sha = self.put_blob(b"")?;
-                    manifest_hasher.update(rel.as_bytes());
-                    manifest_hasher.update(b":deleted\n");
-                    files.push(CasFile {
-                        path: rel,
-                        sha256: empty_sha,
-                        size: 0,
-                        deleted: Some(true),
-                    });
-                }
+            let (dir, fname, _) = match ConfinedDir::open_parent_for(&canon_root, &rel) {
+                Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
-            }
+            };
+            let (bytes, raw_mode) = match dir.read_file_bytes(&fname, MAX_CAS_FILE_BYTES) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let mode = {
+                let m = raw_mode & 0o777;
+                if m == 0 { DEFAULT_FILE_MODE } else { m }
+            };
+            let sha = self.put_blob(&bytes)?;
+            file_modes.insert(rel.clone(), mode);
+            files.push(CasFile {
+                path: rel,
+                sha256: sha,
+                size: bytes.len() as u64,
+                deleted: Some(false),
+            });
         }
 
-        let digest = manifest_hasher.finalize();
-        let mut snapshot_ref = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut snapshot_ref, "{b:02x}");
-        }
-
-        let snap = CasSnapshot {
+        let snapshot_ref = compute_canonical_snapshot_ref(&root_uri, &files, &file_modes)?;
+        let snapshot = CasSnapshot {
             snapshot_ref: snapshot_ref.clone(),
             root_uri,
             files,
             created_at_ms: Some(now_ms()),
         };
-        validate_md::cas(&snap)
+        validate_md::cas(&snapshot)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-        let mpath = self.manifest_path(&snapshot_ref)?;
-        if !mpath.is_file() {
-            let encoded = serde_json::to_vec_pretty(&snap)
+        let stored = StoredManifest {
+            snapshot: snapshot.clone(),
+            file_modes,
+        };
+        let manifest_path = self.manifest_path(&snapshot_ref)?;
+        if !manifest_path.exists() {
+            let json_bytes = serde_json::to_vec_pretty(&stored)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            atomic_write_local(&mpath, &encoded)?;
+            atomic_write_local(&manifest_path, &json_bytes)?;
         }
-        Ok(snap)
+        Ok(snapshot)
     }
 
-    pub fn load_snapshot(&self, snapshot_ref: &str) -> io::Result<CasSnapshot> {
-        let mpath = self.manifest_path(snapshot_ref)?;
-        let bytes = std::fs::read(&mpath)?;
-        let snap: CasSnapshot = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if snap.snapshot_ref != snapshot_ref {
+    /// Saves a pre-constructed verified snapshot + file modes (used by 3-way branch merges).
+    pub fn store_constructed_snapshot(
+        &self,
+        workspace_root: &Path,
+        files: Vec<CasFile>,
+        file_modes: BTreeMap<String, u32>,
+    ) -> io::Result<CasSnapshot> {
+        let canon_root = self.ensure_outside_workspace(workspace_root)?;
+        let root_uri = path_to_file_uri(&canon_root)?;
+        let mut sorted_files = files;
+        sorted_files.sort_by(|a, b| a.path.cmp(&b.path));
+        for f in &sorted_files {
+            validate_rel_path(&f.path)?;
+            if f.deleted != Some(true) {
+                let _ = self.get_blob(&f.sha256)?;
+                let mode = file_modes.get(&f.path).copied().unwrap_or(DEFAULT_FILE_MODE);
+                validate_mode(mode)?;
+            }
+        }
+        let snapshot_ref = compute_canonical_snapshot_ref(&root_uri, &sorted_files, &file_modes)?;
+        let snapshot = CasSnapshot {
+            snapshot_ref: snapshot_ref.clone(),
+            root_uri,
+            files: sorted_files,
+            created_at_ms: Some(now_ms()),
+        };
+        validate_md::cas(&snapshot)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let stored = StoredManifest {
+            snapshot: snapshot.clone(),
+            file_modes,
+        };
+        let manifest_path = self.manifest_path(&snapshot_ref)?;
+        if !manifest_path.exists() {
+            let json_bytes = serde_json::to_vec_pretty(&stored)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            atomic_write_local(&manifest_path, &json_bytes)?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Loads a manifest by `snapshot_ref`, recomputes its canonical digest over
+    /// `(root_uri, files, file_modes)`, and fails closed on any tamper/mismatch.
+    pub fn load_manifest_verified_any(&self, snapshot_ref: &str) -> io::Result<StoredManifest> {
+        let path = self.manifest_path(snapshot_ref)?;
+        let raw = std::fs::read(&path)?;
+        let stored: StoredManifest = serde_json::from_slice(&raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid CAS manifest JSON: {e}"),
+            )
+        })?;
+        validate_md::cas(&stored.snapshot)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if stored.snapshot.snapshot_ref != snapshot_ref {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "CAS manifest snapshot_ref mismatch",
+                "CAS manifest snapshot_ref header mismatch",
             ));
         }
-        validate_md::cas(&snap)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        Ok(snap)
+        for f in &stored.snapshot.files {
+            validate_rel_path(&f.path)?;
+            if f.deleted != Some(true) {
+                let mode = stored
+                    .file_modes
+                    .get(&f.path)
+                    .copied()
+                    .unwrap_or(DEFAULT_FILE_MODE);
+                validate_mode(mode)?;
+            }
+        }
+        let recomputed = compute_canonical_snapshot_ref(
+            &stored.snapshot.root_uri,
+            &stored.snapshot.files,
+            &stored.file_modes,
+        )?;
+        if recomputed != snapshot_ref {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CAS manifest digest mismatch (tampered): expected {snapshot_ref}, computed {recomputed}"
+                ),
+            ));
+        }
+        Ok(stored)
     }
 
-    /// Pre-verifies that every non-deleted blob referenced by `snap` exists and matches its SHA-256.
-    pub fn verify_snapshot_blobs(&self, snap: &CasSnapshot) -> io::Result<BTreeMap<String, Vec<u8>>> {
-        let mut loaded = BTreeMap::new();
-        for f in &snap.files {
+    /// Loads a manifest AND enforces that its `root_uri` matches `expected_workspace_root`.
+    /// Prevents cross-workspace snapshot replay/overwrite.
+    pub fn load_verified_manifest(
+        &self,
+        snapshot_ref: &str,
+        expected_workspace_root: &Path,
+    ) -> io::Result<StoredManifest> {
+        let canon_ws = self.ensure_outside_workspace(expected_workspace_root)?;
+        let expected_uri = path_to_file_uri(&canon_ws)?;
+        let stored = self.load_manifest_verified_any(snapshot_ref)?;
+        if stored.snapshot.root_uri != expected_uri {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cross-workspace CAS snapshot refused: manifest root_uri={} != workspace {}",
+                    stored.snapshot.root_uri, expected_uri
+                ),
+            ));
+        }
+        Ok(stored)
+    }
+
+    /// Convenience loader returning the verified `CasSnapshot` (digest verified).
+    pub fn load_snapshot(&self, snapshot_ref: &str) -> io::Result<CasSnapshot> {
+        Ok(self.load_manifest_verified_any(snapshot_ref)?.snapshot)
+    }
+
+    fn preload_manifest_blobs(
+        &self,
+        manifest: &StoredManifest,
+    ) -> io::Result<BTreeMap<String, Vec<u8>>> {
+        let mut blobs = BTreeMap::new();
+        for f in &manifest.snapshot.files {
             validate_rel_path(&f.path)?;
             if f.deleted == Some(true) {
                 continue;
             }
-            let bytes = self.get_blob(&f.sha256)?;
-            if bytes.len() as u64 != f.size {
+            let data = self.get_blob(&f.sha256)?;
+            if data.len() as u64 != f.size {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("CAS blob size mismatch for {}", f.path),
+                    format!("CAS size mismatch for {}", f.path),
                 ));
             }
-            loaded.insert(f.path.clone(), bytes);
+            blobs.insert(f.path.clone(), data);
         }
-        Ok(loaded)
+        Ok(blobs)
     }
 
-    /// Atomically restores `workspace_root` to `target_snapshot_ref` using a two-phase
-    /// journaled restore with automatic rollback on any mid-flight failure (zero torn state!).
-    /// Returns `(files_restored, rollback_snapshot_ref)`.
+    /// Begins a two-phase File+SQLite rewind transaction under an exclusive per-workspace lock.
+    /// Applies target snapshot files while keeping the durable journal on disk until the caller
+    /// commits SQLite and invokes `PreparedRewindTx::commit()` (or rolls back on DB failure).
+    pub fn begin_rewind_tx(
+        &self,
+        workspace_root: &Path,
+        target_snapshot_ref: &str,
+        tx_id: &str,
+        fail_after_n: Option<usize>,
+    ) -> io::Result<PreparedRewindTx> {
+        let canon_root = self.ensure_outside_workspace(workspace_root)?;
+        let lock = self.lock_workspace(&canon_root)?;
+        let ws_id = lock.workspace_id().to_owned();
+        let jpath = self.journal_path_for_workspace(&canon_root)?;
+
+        // Fail closed if an unresolved journal already exists for this workspace.
+        if jpath.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "pending rewind journal exists for workspace {ws_id}; run recovery before starting a new rewind"
+                ),
+            ));
+        }
+
+        // 1. Verify target manifest digest, workspace ownership, and every referenced blob BEFORE touching workspace.
+        let target_manifest = self.load_verified_manifest(target_snapshot_ref, &canon_root)?;
+        let target_blobs = self.preload_manifest_blobs(&target_manifest)?;
+
+        // 2. Capture pre-rewind rollback snapshot & verify its blobs too.
+        let rollback_snap = self.capture_snapshot(&canon_root, None)?;
+        let rollback_manifest =
+            self.load_verified_manifest(&rollback_snap.snapshot_ref, &canon_root)?;
+        let rollback_blobs = self.preload_manifest_blobs(&rollback_manifest)?;
+
+        // 3. Persist durable per-workspace rewind journal BEFORE mutating any workspace file.
+        let mut journal = RewindJournal {
+            tx_id: tx_id.to_owned(),
+            workspace_id: ws_id,
+            workspace_root: canon_root.to_string_lossy().into_owned(),
+            target_snapshot_ref: target_snapshot_ref.to_owned(),
+            rollback_snapshot_ref: rollback_snap.snapshot_ref.clone(),
+            phase: "applying".into(),
+            created_at_ms: now_ms(),
+        };
+        let journal_bytes = serde_json::to_vec_pretty(&journal)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write_local(&jpath, &journal_bytes)?;
+
+        // 4. Compute union of current files and target snapshot files.
+        let mut all_paths: BTreeSet<String> = target_manifest
+            .snapshot
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        for f in &rollback_manifest.snapshot.files {
+            all_paths.insert(f.path.clone());
+        }
+
+        // 5. Apply target snapshot files; on ANY error, roll back automatically.
+        match self.apply_manifest_files(
+            &canon_root,
+            &target_manifest,
+            &target_blobs,
+            &all_paths,
+            fail_after_n,
+        ) {
+            Ok(changed) => {
+                // Advance journal phase to "files_applied" (keep journal until SQLite commit confirms!)
+                journal.phase = "files_applied".into();
+                let updated_bytes = serde_json::to_vec_pretty(&journal)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                atomic_write_local(&jpath, &updated_bytes)?;
+                Ok(PreparedRewindTx {
+                    cas: self.clone(),
+                    canon_root,
+                    tx_id: tx_id.to_owned(),
+                    journal_path: jpath,
+                    rollback_snapshot_ref: rollback_snap.snapshot_ref,
+                    files_restored: changed,
+                    _lock: lock,
+                    finished: false,
+                })
+            }
+            Err(apply_err) => {
+                // Automatic rollback to pre-rewind snapshot!
+                let rb_res = self.apply_manifest_files(
+                    &canon_root,
+                    &rollback_manifest,
+                    &rollback_blobs,
+                    &all_paths,
+                    None,
+                );
+                match rb_res {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&jpath);
+                        sync_parent_dir(&jpath);
+                        Err(apply_err)
+                    }
+                    Err(rb_err) => {
+                        // Retain journal on disk and report BOTH errors fail-closed!
+                        Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!(
+                                "rewind failed ({apply_err}) AND rollback failed ({rb_err}); journal retained at {}",
+                                jpath.display()
+                            ),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Standalone atomic file restore (for tests or non-SQLite CAS restores).
     pub fn restore_snapshot_atomic(
         &self,
         workspace_root: &Path,
         target_snapshot_ref: &str,
         fail_after_n: Option<usize>,
     ) -> io::Result<(u32, String)> {
-        let canon_root = std::fs::canonicalize(workspace_root)?;
-        let target_snap = self.load_snapshot(target_snapshot_ref)?;
-        let target_blobs = self.verify_snapshot_blobs(&target_snap)?;
-
-        // Union of current workspace files + target snapshot files so files created AFTER the
-        // target snapshot are cleanly removed on rewind (and restored on rollback!).
-        let mut all_paths: BTreeSet<String> = BTreeSet::new();
-        for f in &target_snap.files {
-            all_paths.insert(f.path.clone());
-        }
-        let mut current_files = Vec::new();
-        collect_workspace_files(&canon_root, &canon_root, &mut current_files)?;
-        for rel in current_files {
-            all_paths.insert(rel);
-        }
-
-        let tracked_vec: Vec<String> = all_paths.iter().cloned().collect();
-        let rollback_snap = self.capture_snapshot(&canon_root, Some(&tracked_vec))?;
-
-        // Write durable WAL journal BEFORE modifying any file in the workspace!
-        let journal = RewindJournal {
-            workspace_root: canon_root.to_string_lossy().into_owned(),
-            target_snapshot_ref: target_snapshot_ref.to_owned(),
-            rollback_snapshot_ref: rollback_snap.snapshot_ref.clone(),
-            created_at_ms: now_ms(),
-        };
-        let jbytes = serde_json::to_vec(&journal)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let jpath = self.journal_path();
-        atomic_write_local(&jpath, &jbytes)?;
-
-        // Phase 2: Apply target snapshot file-by-file via handle-confined operations.
-        let apply_res = self.apply_snapshot_files(
-            &canon_root,
-            &target_snap,
-            &target_blobs,
-            &all_paths,
-            fail_after_n,
+        let tx_id = format!(
+            "cas_{}_{}",
+            now_ms(),
+            CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        match apply_res {
-            Ok(count) => {
-                let _ = std::fs::remove_file(&jpath);
-                Ok((count, rollback_snap.snapshot_ref))
-            }
-            Err(apply_err) => {
-                // Automatic rollback to pre-rewind snapshot so ZERO torn state survives!
-                let rb_blobs = self.verify_snapshot_blobs(&rollback_snap)?;
-                let rb_res = self.apply_snapshot_files(
-                    &canon_root,
-                    &rollback_snap,
-                    &rb_blobs,
-                    &all_paths,
-                    None,
-                );
-                if rb_res.is_ok() {
-                    let _ = std::fs::remove_file(&jpath);
-                    Err(apply_err)
-                } else {
-                    Err(io::Error::new(
-                        apply_err.kind(),
-                        format!(
-                            "{apply_err}; rollback also failed (journal retained for recovery): {:?}",
-                            rb_res.err()
-                        ),
-                    ))
-                }
-            }
-        }
+        let prepared =
+            self.begin_rewind_tx(workspace_root, target_snapshot_ref, &tx_id, fail_after_n)?;
+        let changed = prepared.files_restored();
+        let rb = prepared.rollback_snapshot_ref().to_owned();
+        prepared.commit()?;
+        Ok((changed, rb))
     }
 
-    /// Recovers from an interrupted rewind (e.g., hard process crash mid-rewind) by rolling
-    /// back cleanly to the journal's `rollback_snapshot_ref`.
-    pub fn recover_interrupted_rewind(&self, workspace_root: &Path) -> io::Result<bool> {
-        let jpath = self.journal_path();
-        if !jpath.is_file() {
+    /// Recovers an interrupted rewind journal for `workspace_root` under the exclusive workspace lock.
+    /// Queries `is_tx_committed(tx_id)`:
+    /// - If `true`: SQLite already committed `tx_id`, so rolls FORWARD to `target_snapshot_ref`.
+    /// - If `false`: SQLite did NOT commit `tx_id`, so rolls BACK to `rollback_snapshot_ref`.
+    /// Verifies `journal.workspace_root` and `journal.workspace_id` before touching ANY file.
+    /// Retains the journal if recovery fails.
+    pub fn recover_interrupted_rewind<F>(
+        &self,
+        workspace_root: &Path,
+        is_tx_committed: F,
+    ) -> io::Result<bool>
+    where
+        F: FnOnce(&str) -> io::Result<bool>,
+    {
+        let canon_root = self.ensure_outside_workspace(workspace_root)?;
+        let _lock = self.lock_workspace(&canon_root)?;
+        let expected_ws_id = workspace_id_for_root(&canon_root)?;
+        let jpath = self.journal_path_for_workspace(&canon_root)?;
+        if !jpath.exists() {
             return Ok(false);
         }
-        let journal: RewindJournal = serde_json::from_slice(&std::fs::read(&jpath)?)
+        let raw = std::fs::read(&jpath)?;
+        let journal: RewindJournal = serde_json::from_slice(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let canon_root = std::fs::canonicalize(workspace_root)?;
-        let rb_snap = self.load_snapshot(&journal.rollback_snapshot_ref)?;
-        let rb_blobs = self.verify_snapshot_blobs(&rb_snap)?;
-        let mut all_paths: BTreeSet<String> = rb_snap.files.iter().map(|f| f.path.clone()).collect();
+
+        let journal_canon = std::fs::canonicalize(&journal.workspace_root).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cannot canonicalize journal workspace_root: {e}"),
+            )
+        })?;
+        if journal_canon != canon_root || journal.workspace_id != expected_ws_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cross-workspace rewind journal mismatch: journal={} ({}) != workspace={} ({})",
+                    journal.workspace_root,
+                    journal.workspace_id,
+                    canon_root.display(),
+                    expected_ws_id
+                ),
+            ));
+        }
+
+        let committed = is_tx_committed(&journal.tx_id)?;
+        let desired_ref = if committed {
+            &journal.target_snapshot_ref
+        } else {
+            &journal.rollback_snapshot_ref
+        };
+        let manifest = self.load_verified_manifest(desired_ref, &canon_root)?;
+        let blobs = self.preload_manifest_blobs(&manifest)?;
+        let mut all_paths: BTreeSet<String> = manifest
+            .snapshot
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
         let mut current = Vec::new();
         collect_workspace_files(&canon_root, &canon_root, &mut current)?;
         for rel in current {
             all_paths.insert(rel);
         }
-        self.apply_snapshot_files(&canon_root, &rb_snap, &rb_blobs, &all_paths, None)?;
-        let _ = std::fs::remove_file(&jpath);
+        self.apply_manifest_files(&canon_root, &manifest, &blobs, &all_paths, None)?;
+        std::fs::remove_file(&jpath)?;
+        sync_parent_dir(&jpath);
         Ok(true)
     }
 
-    fn apply_snapshot_files(
+    fn apply_manifest_files(
         &self,
         canon_root: &Path,
-        snap: &CasSnapshot,
+        manifest: &StoredManifest,
         blobs: &BTreeMap<String, Vec<u8>>,
         all_paths: &BTreeSet<String>,
         fail_after_n: Option<usize>,
     ) -> io::Result<u32> {
-        let target_map: BTreeMap<&str, &CasFile> =
-            snap.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let target_map: BTreeMap<&str, &CasFile> = manifest
+            .snapshot
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f))
+            .collect();
         let mut changed = 0u32;
         let mut ops_done = 0usize;
 
@@ -419,16 +841,26 @@ impl CasStore {
             match target_map.get(rel.as_str()) {
                 Some(cf) if cf.deleted != Some(true) => {
                     let bytes = blobs.get(rel).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, format!("missing verified blob for {rel}"))
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("missing verified blob for {rel}"),
+                        )
                     })?;
+                    let mode = validate_mode(
+                        manifest
+                            .file_modes
+                            .get(rel)
+                            .copied()
+                            .unwrap_or(DEFAULT_FILE_MODE),
+                    )?;
                     ConfinedDir::ensure_confined_dirs(canon_root, &parts[..parts.len() - 1])?;
                     let (dir, fname, _) = ConfinedDir::open_parent_for(canon_root, rel)?;
                     let seq = CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                     let tmp = format!(".lyon_cas_{}_{}.tmp", std::process::id(), seq);
-                    match dir.atomic_write_file(&fname, bytes, 0o644, &tmp) {
+                    match dir.atomic_write_file(&fname, bytes, mode, &tmp) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            dir.create_new_file(&fname, bytes, 0o644)?;
+                            dir.create_new_file(&fname, bytes, mode)?;
                         }
                         Err(e) => return Err(e),
                     }
@@ -437,19 +869,32 @@ impl CasStore {
                 }
                 _ => {
                     // File absent or marked deleted in target snapshot -> remove via handle-anchored unlink.
-                    if let Ok((dir, fname, _)) = ConfinedDir::open_parent_for(canon_root, rel) {
-                        if dir.read_file_bytes(&fname, 0).is_err() {
-                            // Unlink if present (NotFound is a no-op inside unlink_regular_file).
+                    // ONLY treat explicit NotFound on parent open as idempotent; propagate all other errors!
+                    match ConfinedDir::open_parent_for(canon_root, rel) {
+                        Ok((dir, fname, _)) => {
+                            dir.unlink_regular_file(&fname)?;
+                            changed += 1;
+                            ops_done += 1;
                         }
-                        dir.unlink_regular_file(&fname)?;
-                        changed += 1;
-                        ops_done += 1;
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
                     }
                 }
             }
         }
         Ok(changed)
     }
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(d) = File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn atomic_write_local(dest: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -477,6 +922,7 @@ fn atomic_write_local(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    sync_parent_dir(dest);
     Ok(())
 }
 
