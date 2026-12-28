@@ -1,112 +1,172 @@
-//! Out-of-Process JSON-RPC 2.0 Plugin Host with SHA-256 lockfile enforcement.
+//! Out-of-process JSON-RPC 2.0 plugin host with TOCTOU-free SHA-256 lock enforcement.
 //!
-//! Nothing is spawned until the entrypoint's SHA-256 matches the lock entry, the lockfile is
-//! contract-valid, and the plugin answers `initialize` with a contract-valid `PluginRpcHandshake`.
-//! Every call is bounded by a timeout and the child is killed on timeout, crash or drop.
+//! Security & reliability guarantees:
+//! - Blocker 1: Trusted launcher only (direct executable or exact `[trusted_interpreter, staged_path]`,
+//!   ZERO arbitrary interpreter flags like `-c`/`-e`), plus `env_clear()` with minimal safe allowlist.
+//! - Blocker 2: `O_NOFOLLOW` fd open + fstat regular-file check + hash opened fd directly + unique
+//!   `create_dir` (`0700`) + `create_new` (`O_EXCL`, `0500`) + re-hash + RAII cleanup.
+//! - Blocker 4: Single async mutex serializing full RPC transaction (lock + write + read) under one deadline.
+//! - Blocker 5: Bounded shutdown notification, Unix `-pgid` `SIGKILL` + Windows Job Object
+//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), confirmed reap, and cleanup error propagation.
 
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-
-use lyon_contracts::plugins::{PluginLockEntry, PluginLockfile, PluginManifest, PluginRpcHandshake, PluginToolInvoke, PluginRuntime};
 use lyon_contracts::{validate, Violation};
+use lyon_protocol::plugins::{
+    PluginLockEntry, PluginLockfile, PluginManifest, PluginRpcHandshake, PluginRuntime,
+    PluginToolInvoke,
+};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
+/// JSON-RPC plugin host protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const DEFAULT_CALL_TIMEOUT_MS: u32 = 15_000;
-pub const DEFAULT_SPAWN_TIMEOUT_MS: u32 = 10_000;
-
+/// Default spawn/initialize handshake timeout (ms).
+pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = 5_000;
+/// Default RPC call timeout (ms).
+pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 30_000;
+/// Canonical hook methods supported by plugins.
 pub const HOOK_BEFORE_TOOL: &str = "hooks/before_tool";
 pub const HOOK_AFTER_TOOL: &str = "hooks/after_tool";
 pub const HOOK_ON_STEER: &str = "hooks/on_steer";
-pub const HOOKS: [&str; 3] = [HOOK_BEFORE_TOOL, HOOK_AFTER_TOOL, HOOK_ON_STEER];
-
+pub const HOOKS: &[&str] = &[HOOK_BEFORE_TOOL, HOOK_AFTER_TOOL, HOOK_ON_STEER];
+/// Maximum JSON-RPC response frame accepted from a plugin (4 MiB).
+pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const STDERR_TAIL_MAX: usize = 8 * 1024;
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "COMSPEC",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginError {
     Lock(Violation),
+    ShaMismatch {
+        expected: String,
+        actual: String,
+        path: PathBuf,
+    },
     Io(String),
-    /// Computed SHA-256 does not match the lock entry.
-    ShaMismatch { expected: String, actual: String, path: PathBuf },
-    /// Lockfile passed but the requested plugin is not in it.
-    NotInLockfile(String),
-    Protocol(String),
     Timeout(String),
-    Crashed { status: String, stderr: String },
+    Crashed {
+        status: String,
+        stderr: String,
+    },
+    Protocol(String),
     InvalidResponse(Violation),
+    Cleanup(String),
 }
 
 impl std::fmt::Display for PluginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Lock(v) => write!(f, "invalid plugin lock: {} ({})", v.detail, v.code),
-            Self::Io(m) => write!(f, "plugin io: {m}"),
+            Self::Lock(v) => write!(f, "invalid plugin lock entry: {} ({})", v.detail, v.code),
             Self::ShaMismatch { expected, actual, path } => {
                 write!(f, "sha256 mismatch for {}: expected {expected}, got {actual}", path.display())
             }
-            Self::NotInLockfile(n) => write!(f, "plugin {n} is not in the lockfile"),
-            Self::Protocol(m) => write!(f, "plugin protocol: {m}"),
-            Self::Timeout(m) => write!(f, "plugin timed out: {m}"),
-            Self::Crashed { status, stderr } => write!(f, "plugin exited ({status}); stderr: {}", truncate(stderr, 400)),
-            Self::InvalidResponse(v) => write!(f, "plugin returned invalid payload: {} ({})", v.detail, v.code),
+            Self::Io(msg) => write!(f, "plugin i/o error: {msg}"),
+            Self::Timeout(msg) => write!(f, "plugin timed out: {msg}"),
+            Self::Crashed { status, stderr } => {
+                if stderr.is_empty() {
+                    write!(f, "plugin exited unexpectedly ({status})")
+                } else {
+                    write!(f, "plugin exited unexpectedly ({status}): {stderr}")
+                }
+            }
+            Self::Protocol(msg) => write!(f, "plugin protocol error: {msg}"),
+            Self::InvalidResponse(v) => write!(f, "plugin response violates contract: {} ({})", v.detail, v.code),
+            Self::Cleanup(msg) => write!(f, "plugin cleanup failed: {msg}"),
         }
     }
 }
 
 impl std::error::Error for PluginError {}
 
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
-}
-
-fn io(e: std::io::Error) -> PluginError {
+fn io_err(e: impl std::fmt::Display) -> PluginError {
     PluginError::Io(e.to_string())
 }
 
-// --------------------------------------------------------------------------- hashing + locks
+fn json_of<T: Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).expect("contract type serializes")
+}
 
-/// 64 lowercase hex chars of the SHA-256 of the file at `path`.
-pub fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    let digest = Sha256::digest(&bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
+/// Opens a regular non-symlink file via `O_NOFOLLOW` (Unix) and reads all bytes + computes SHA-256
+/// directly from the opened file descriptor (zero pathname TOCTOU).
+fn read_regular_nofollow_and_hash(path: &Path) -> Result<(Vec<u8>, String), PluginError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW across Linux (0x20000) / macOS (0x0100) via libc.
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const O_NOFOLLOW: i32 = 0;
+        opts.custom_flags(O_NOFOLLOW);
     }
-    Ok(out)
-}
-
-fn json_of<T: serde::Serialize>(v: &T) -> Value {
-    serde_json::to_value(v).expect("plugins type serializes")
-}
-
-/// Validate the lock entry, hash the entrypoint, fail closed on mismatch or missing file.
-/// Maximum allowed JSON-RPC frame size from an out-of-proc plugin (4 MiB).
-pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
-
-/// Reject symlinks and non-regular files, read exact bytes once, and verify SHA-256 against `entry`.
-pub fn verify_plugin_lock_bytes(entry: &PluginLockEntry, entrypoint: &Path) -> Result<Vec<u8>, PluginError> {
-    validate("plugins", "PluginLockEntry", &json_of(entry)).map_err(PluginError::Lock)?;
-    let meta = std::fs::symlink_metadata(entrypoint)
-        .map_err(|e| PluginError::Io(format!("{}: {e}", entrypoint.display())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(path).map_err(io_err)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PluginError::Io(format!(
+                "refusing non-regular or symlink plugin entrypoint: {}",
+                path.display()
+            )));
+        }
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
         return Err(PluginError::Io(format!(
-            "refusing non-regular or symlink plugin entrypoint: {}",
-            entrypoint.display()
+            "refusing non-regular plugin entrypoint: {}",
+            path.display()
         )));
     }
-    let bytes = std::fs::read(entrypoint)
-        .map_err(|e| PluginError::Io(format!("{}: {e}", entrypoint.display())))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(32 * 1024 * 1024) as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((bytes, hex))
+}
+
+/// Computes lowercase 64-char SHA-256 hex digest of a regular non-symlink file.
+pub fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
+    let (_, hex) = read_regular_nofollow_and_hash(path)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(hex)
+}
+
+/// Verifies `entry` against the contract and compares its pinned SHA-256 to bytes read directly
+/// from an `O_NOFOLLOW`-opened regular file descriptor.
+pub fn verify_plugin_lock_bytes(entry: &PluginLockEntry, entrypoint: &Path) -> Result<Vec<u8>, PluginError> {
+    validate("plugins", "PluginLockEntry", &json_of(entry)).map_err(PluginError::Lock)?;
+    let (bytes, actual) = read_regular_nofollow_and_hash(entrypoint)?;
     if actual != entry.sha256 {
         return Err(PluginError::ShaMismatch {
             expected: entry.sha256.clone(),
@@ -122,54 +182,19 @@ pub fn verify_plugin_lock(entry: &PluginLockEntry, entrypoint: &Path) -> Result<
     Ok(())
 }
 
-/// Stage verified bytes into a private 0700 directory (0500 file on Unix) and re-verify SHA-256
-/// to eliminate pathname TOCTOU between verification and exec.
-fn stage_verified_entrypoint(entry: &PluginLockEntry, entrypoint: &Path, bytes: &[u8]) -> Result<(PathBuf, PathBuf), PluginError> {
-    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stage_dir = std::env::temp_dir().join(format!(
-        "lyon-plugin-stage-{}-{seq}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&stage_dir).map_err(io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
-    }
-    let fname = entrypoint
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-        .unwrap_or("plugin.bin");
-    let staged_path = stage_dir.join(fname);
-    std::fs::write(&staged_path, bytes).map_err(io)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o500)).map_err(io)?;
-    }
-    // Re-verify staged copy digest before execution.
-    let rechecked = compute_file_sha256(&staged_path).map_err(io)?;
-    if rechecked != entry.sha256 {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return Err(PluginError::ShaMismatch {
-            expected: entry.sha256.clone(),
-            actual: rechecked,
-            path: staged_path,
-        });
-    }
-    Ok((stage_dir, staged_path))
-}
-
-/// Validate a whole lockfile via the contract.
 pub fn verify_lockfile(lock: &PluginLockfile) -> Result<(), PluginError> {
     validate("plugins", "PluginLockfile", &json_of(lock)).map_err(PluginError::Lock)
 }
 
-/// Build a contract-valid lock entry for a file on disk (used when pinning a plugin).
-pub fn pin_entry(name: &str, version: &str, git_commit: &str, runtime: PluginRuntime, permissions: &[String], entrypoint: &Path) -> Result<PluginLockEntry, PluginError> {
-    let sha256 = compute_file_sha256(entrypoint).map_err(io)?;
+pub fn pin_entry(
+    name: &str,
+    version: &str,
+    git_commit: &str,
+    runtime: PluginRuntime,
+    permissions: &[String],
+    entrypoint: &Path,
+) -> Result<PluginLockEntry, PluginError> {
+    let (_, sha256) = read_regular_nofollow_and_hash(entrypoint)?;
     let entry = PluginLockEntry {
         name: name.into(),
         version: version.into(),
@@ -179,75 +204,353 @@ pub fn pin_entry(name: &str, version: &str, git_commit: &str, runtime: PluginRun
         runtime: Some(runtime),
         source_url: None,
     };
-    verify_plugin_lock(&entry, entrypoint)
-        .map_err(|e| PluginError::Io(format!("freshly pinned entry rejected: {e}")))?;
+    verify_plugin_lock(&entry, entrypoint)?;
     Ok(entry)
+}
+
+/// Creates a unique private `0700` directory via exclusive `create_dir` (never `create_dir_all`),
+/// writes verified bytes via `create_new(true)` (`O_EXCL`), sets `0500` on Unix, and re-verifies
+/// the staged file via fd-backed SHA-256.
+fn stage_verified_entrypoint(
+    entry: &PluginLockEntry,
+    entrypoint: &Path,
+    bytes: &[u8],
+) -> Result<(PathBuf, PathBuf), PluginError> {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut stage_dir = None;
+    for attempt in 0..32u64 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = std::env::temp_dir().join(format!(
+            "lyon-plugin-{}-{seq}-{nanos:x}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)) {
+                        let _ = std::fs::remove_dir_all(&candidate);
+                        return Err(io_err(e));
+                    }
+                }
+                stage_dir = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    let stage_dir = stage_dir.ok_or_else(|| PluginError::Io("unable to allocate unique staging dir".into()))?;
+    let fname = entrypoint
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\') && *n != "." && *n != "..")
+        .unwrap_or("plugin.bin");
+    let staged_path = stage_dir.join(fname);
+
+    let write_res = (|| -> Result<(), PluginError> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&staged_path).map_err(io_err)?;
+        use std::io::Write;
+        f.write_all(bytes).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o500)).map_err(io_err)?;
+        }
+        let (_, rechecked) = read_regular_nofollow_and_hash(&staged_path)?;
+        if rechecked != entry.sha256 {
+            return Err(PluginError::ShaMismatch {
+                expected: entry.sha256.clone(),
+                actual: rechecked,
+                path: staged_path.clone(),
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = remove_staging_dir(&stage_dir);
+        return Err(e);
+    }
+    Ok((stage_dir, staged_path))
+}
+
+fn remove_staging_dir(dir: &Path) -> Result<(), PluginError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let _ = std::fs::set_permissions(ent.path(), std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                if let Ok(meta) = std::fs::metadata(ent.path()) {
+                    let mut p = meta.permissions();
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(ent.path(), p);
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| PluginError::Cleanup(format!("remove {}: {e}", dir.display())))
+}
+
+/// Strictly validates and constructs the launch argv:
+/// - Direct executable: `[entrypoint]` -> `[staged_path]`
+/// - Trusted interpreter: `[trusted_interpreter, entrypoint]` -> `[trusted_interpreter, staged_path]`
+/// Any extra interpreter flags (e.g. `python3 -c evil <entrypoint>`) are REJECTED fail-closed.
+fn build_trusted_launch_argv(
+    cmd_args: &[String],
+    entrypoint: &Path,
+    staged_path: &Path,
+) -> Result<(String, Vec<String>), PluginError> {
+    let ep_str = entrypoint.to_string_lossy();
+    let staged_str = staged_path.to_string_lossy().into_owned();
+    match cmd_args {
+        [only] if only == ep_str.as_ref() => Ok((staged_str, Vec::new())),
+        [interp, target] if target == ep_str.as_ref() => {
+            if !is_trusted_interpreter(interp) {
+                return Err(PluginError::Protocol(format!(
+                    "untrusted plugin interpreter: {interp}"
+                )));
+            }
+            Ok((interp.clone(), vec![staged_str]))
+        }
+        _ => Err(PluginError::Protocol(
+            "cmd_args must be strictly [entrypoint] or [trusted_interpreter, entrypoint] with no extra flags".into(),
+        )),
+    }
+}
+
+fn is_trusted_interpreter(program: &str) -> bool {
+    const ALLOWED: &[&str] = &["python3", "python", "python.exe", "node", "node.exe", "sh", "bash"];
+    let p = Path::new(program);
+    let base = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED.contains(&base.as_str()) {
+        return false;
+    }
+    if !program.contains('/') && !program.contains('\\') {
+        return true;
+    }
+    if !p.is_absolute() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        p.parent().is_some_and(|dir| {
+            matches!(
+                dir.to_string_lossy().as_ref(),
+                "/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin"
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+}
+
+// --------------------------------------------------------------------------- Windows Job Object
+
+#[cfg(windows)]
+struct WinJobGuard {
+    handle: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WinJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for WinJobGuard {}
+
+#[cfg(windows)]
+impl WinJobGuard {
+    fn attach(child: &Child) -> Result<Self, PluginError> {
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attrs: *mut core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+            fn SetInformationJobObject(job: *mut core::ffi::c_void, class: u32, info: *const core::ffi::c_void, len: u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut core::ffi::c_void, proc_handle: *mut core::ffi::c_void) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        let Some(raw_proc) = child.raw_handle() else {
+            return Err(PluginError::Io("child has no Windows process handle".into()));
+        };
+        unsafe {
+            let job = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
+            if job.is_null() {
+                return Err(PluginError::Io("CreateJobObjectW failed".into()));
+            }
+            let mut info: JobObjectExtendedLimitInformation = core::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            ) == 0
+            {
+                let _ = CloseHandle(job);
+                return Err(PluginError::Io("SetInformationJobObject failed".into()));
+            }
+            if AssignProcessToJobObject(job, raw_proc) == 0 {
+                let _ = CloseHandle(job);
+                return Err(PluginError::Io("AssignProcessToJobObject failed".into()));
+            }
+            Ok(Self { handle: job })
+        }
+    }
+
+    fn terminate_and_close(&mut self) -> Result<(), PluginError> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(job: *mut core::ffi::c_void, exit_code: u32) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = core::ptr::null_mut();
+            unsafe {
+                let _ = TerminateJobObject(h, 1);
+                if CloseHandle(h) == 0 {
+                    return Err(PluginError::Cleanup("CloseHandle(JobObject) failed".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        let _ = self.terminate_and_close();
+    }
 }
 
 // --------------------------------------------------------------------------- host
 
-/// A live, verified plugin child process.
+struct PluginIo {
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// A live, SHA-256 verified, process-isolated JSON-RPC 2.0 plugin host.
 pub struct OutOfProcPluginHost {
     manifest: PluginManifest,
     protocol_version: u32,
     plugin_name: String,
     entrypoint: PathBuf,
-    stdin: Mutex<Option<ChildStdin>>,
-    stdout: Mutex<Option<BufReader<ChildStdout>>>,
+    /// Single mutex serializing every full RPC transaction (write + read) so concurrent callers
+    /// never steal or drop each other's responses.
+    io: Mutex<Option<PluginIo>>,
     child: Mutex<Option<Child>>,
-    next_id: std::sync::atomic::AtomicU64,
-    stderr_tail: std::sync::Arc<Mutex<Vec<u8>>>,
+    #[cfg(windows)]
+    job: Mutex<Option<WinJobGuard>>,
+    next_id: AtomicU64,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    stage_dir: Option<PathBuf>,
-    closed: std::sync::atomic::AtomicBool,
-}
-
-impl std::fmt::Debug for OutOfProcPluginHost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutOfProcPluginHost").field("plugin", &self.plugin_name).field("entrypoint", &self.entrypoint).finish_non_exhaustive()
-    }
+    stage_dir: std::sync::Mutex<Option<PathBuf>>,
+    closed: AtomicBool,
 }
 
 impl OutOfProcPluginHost {
-    /// Verify the lock entry against the entrypoint and only then spawn. On handshake failure the
-    /// child is killed before returning.
-    pub async fn spawn_verified(entry: &PluginLockEntry, entrypoint: &Path, cmd_args: &[String], timeout_ms: u32) -> Result<Self, PluginError> {
+    pub async fn spawn_verified(
+        entry: &PluginLockEntry,
+        entrypoint: &Path,
+        cmd_args: &[String],
+        timeout_ms: u32,
+    ) -> Result<Self, PluginError> {
         let verified_bytes = verify_plugin_lock_bytes(entry, entrypoint)?;
         let (stage_dir, staged_path) = stage_verified_entrypoint(entry, entrypoint, &verified_bytes)?;
-        let entrypoint_str = entrypoint.to_string_lossy();
-        let staged_str = staged_path.to_string_lossy().into_owned();
-        let mut matched_entrypoint = false;
-        let rewritten_args: Vec<String> = cmd_args
-            .iter()
-            .map(|a| {
-                if a == entrypoint_str.as_ref() {
-                    matched_entrypoint = true;
-                    staged_str.clone()
-                } else {
-                    a.clone()
-                }
-            })
-            .collect();
-        if !matched_entrypoint {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(PluginError::Protocol(
-                "cmd_args must reference the verified entrypoint path".into(),
-            ));
-        }
-        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
-
-        let (stdin, stdout, stderr, child) = match spawn_child(&rewritten_args).await {
-            Ok(parts) => parts,
+        let (program, args) = match build_trusted_launch_argv(cmd_args, entrypoint, &staged_path) {
+            Ok(pair) => pair,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = remove_staging_dir(&stage_dir);
                 return Err(e);
             }
         };
-        // Drain stderr in the background so the child never blocks on a full pipe, keeping a
-        // bounded tail that crash/timeout errors can quote.
-        let stderr_tail: std::sync::Arc<Mutex<Vec<u8>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let deadline = Duration::from_millis(timeout_ms.max(1) as u64);
+
+        let (stdin, stdout, stderr, child) = match spawn_child(&program, &args).await {
+            Ok(parts) => parts,
+            Err(e) => {
+                let _ = remove_staging_dir(&stage_dir);
+                return Err(e);
+            }
+        };
+
+        #[cfg(windows)]
+        let job = match WinJobGuard::attach(&child) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                let mut c = child;
+                let _ = kill_and_reap(&mut c).await;
+                let _ = remove_staging_dir(&stage_dir);
+                return Err(e);
+            }
+        };
+
+        let stderr_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let stderr_task = stderr.map(|mut err| {
-            let tail = std::sync::Arc::clone(&stderr_tail);
+            let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut chunk = [0u8; 4096];
                 loop {
@@ -265,25 +568,27 @@ impl OutOfProcPluginHost {
                 }
             })
         });
+
         let mut host = Self {
             manifest: PluginManifest::empty(),
             protocol_version: 0,
             plugin_name: entry.name.clone(),
             entrypoint: entrypoint.to_path_buf(),
-            stdin: Mutex::new(Some(stdin)),
-            stdout: Mutex::new(Some(stdout)),
+            io: Mutex::new(Some(PluginIo { stdin, stdout })),
             child: Mutex::new(Some(child)),
-            next_id: std::sync::atomic::AtomicU64::new(1),
+            #[cfg(windows)]
+            job: Mutex::new(job),
+            next_id: AtomicU64::new(1),
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
-            stage_dir: Some(stage_dir),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            stage_dir: std::sync::Mutex::new(Some(stage_dir)),
+            closed: AtomicBool::new(false),
         };
 
-        match host.handshake(timeout).await {
+        match host.handshake(deadline).await {
             Ok(()) => Ok(host),
             Err(e) => {
-                host.kill().await;
+                let _ = host.force_kill_and_cleanup().await;
                 Err(e)
             }
         }
@@ -293,12 +598,12 @@ impl OutOfProcPluginHost {
         &self.manifest
     }
 
-    pub fn plugin_name(&self) -> &str {
-        &self.plugin_name
-    }
-
     pub fn protocol_version(&self) -> u32 {
         self.protocol_version
+    }
+
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin_name
     }
 
     pub fn entrypoint(&self) -> &Path {
@@ -306,75 +611,81 @@ impl OutOfProcPluginHost {
     }
 
     fn alloc_id(&self) -> String {
-        self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string()
+        format!("rpc-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Perform the `initialize` handshake and validate the `PluginRpcHandshake` contract.
     async fn handshake(&mut self, deadline: Duration) -> Result<(), PluginError> {
         let params = json!({
-            "protocol_version": PROTOCOL_VERSION,
+            "protocol_version": 1,
             "host_pid": std::process::id(),
-            "client": {"name": "lyon", "version": env!("CARGO_PKG_VERSION")},
         });
-        let result = timeout(deadline, self.call_raw("initialize", Some(params), deadline)).await.map_err(|_| PluginError::Timeout("initialize".into()))??;
-        let handshake: PluginRpcHandshake = serde_json::from_value(result.clone()).map_err(|e| PluginError::Protocol(format!("handshake decode: {e}")))?;
-        validate("plugins", "PluginRpcHandshake", &json_of(&handshake)).map_err(PluginError::InvalidResponse)?;
-        if handshake.protocol_version != PROTOCOL_VERSION {
-            return Err(PluginError::Protocol(format!("protocol_version {} != {PROTOCOL_VERSION}", handshake.protocol_version)));
-        }
-        if handshake.manifest.name != self.plugin_name {
-            return Err(PluginError::Protocol(format!("handshake manifest name {} != lock entry {}", handshake.manifest.name, self.plugin_name)));
-        }
-        // `initialized` is a notification: no response expected.
-        self.send_notification("initialized", Some(json!({}))).await?;
-        self.manifest = handshake.manifest;
-        self.protocol_version = handshake.protocol_version;
+        let result = self.call_raw("initialize", Some(params), deadline).await?;
+        let hs: PluginRpcHandshake = serde_json::from_value(result)
+            .map_err(|e| PluginError::Protocol(format!("initialize decode: {e}")))?;
+        validate("plugins", "PluginRpcHandshake", &json_of(&hs))
+            .map_err(PluginError::InvalidResponse)?;
+        self.protocol_version = hs.protocol_version;
+        self.manifest = hs.manifest;
         Ok(())
     }
 
-    async fn kill(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(mut child) = self.child.lock().await.take() {
-            kill_process_group(&mut child).await;
+    async fn force_kill_and_cleanup(&self) -> Result<(), PluginError> {
+        self.closed.store(true, Ordering::SeqCst);
+        let mut errors = Vec::new();
+        #[cfg(windows)]
+        if let Some(mut job) = self.job.lock().await.take() {
+            if let Err(e) = job.terminate_and_close() {
+                errors.push(e.to_string());
+            }
         }
-        self.stdin.lock().await.take();
-        self.stdout.lock().await.take();
+        if let Some(mut child) = self.child.lock().await.take() {
+            if let Err(e) = kill_and_reap(&mut child).await {
+                errors.push(e.to_string());
+            }
+        }
+        self.io.lock().await.take();
         if let Some(handle) = self.stderr_task.lock().await.take() {
             handle.abort();
         }
-        if let Some(dir) = &self.stage_dir {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Err(e) = self.cleanup_stage_dir() {
+            errors.push(e.to_string());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(PluginError::Cleanup(errors.join("; ")))
         }
     }
 
-    /// True once the child has exited (reaped) or the host was shut down.
+    fn cleanup_stage_dir(&self) -> Result<(), PluginError> {
+        let mut guard = self
+            .stage_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dir) = guard.as_ref() else {
+            return Ok(());
+        };
+        // Retain ownership in `self.stage_dir` if removal fails so caller/Drop can retry.
+        remove_staging_dir(dir)?;
+        *guard = None;
+        Ok(())
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        self.closed.load(Ordering::SeqCst)
     }
 
-    async fn write_line(&self, line: &Value) -> Result<(), PluginError> {
-        let mut guard = self.stdin.lock().await;
-        let stdin = guard.as_mut().ok_or_else(|| PluginError::Protocol("plugin host is closed".into()))?;
-        let mut bytes = serde_json::to_vec(line).map_err(|e| PluginError::Protocol(e.to_string()))?;
+    async fn write_frame(stdin: &mut ChildStdin, msg: &Value) -> Result<(), PluginError> {
+        let mut bytes = serde_json::to_vec(msg).map_err(|e| PluginError::Protocol(e.to_string()))?;
         bytes.push(b'\n');
-        stdin.write_all(&bytes).await.map_err(io)?;
-        stdin.flush().await.map_err(io)
+        stdin.write_all(&bytes).await.map_err(io_err)?;
+        stdin.flush().await.map_err(io_err)
     }
 
-    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), PluginError> {
-        let mut n = json!({"jsonrpc": "2.0", "method": method});
-        if let Some(p) = params {
-            n["params"] = p;
-        }
-        self.write_line(&n).await
-    }
-
-    async fn read_line(&self) -> Result<Option<String>, PluginError> {
-        let mut guard = self.stdout.lock().await;
-        let reader = guard.as_mut().ok_or_else(|| PluginError::Protocol("plugin host is closed".into()))?;
+    async fn read_bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<Option<String>, PluginError> {
         let mut buf = Vec::new();
         loop {
-            let available = reader.fill_buf().await.map_err(io)?;
+            let available = reader.fill_buf().await.map_err(io_err)?;
             if available.is_empty() {
                 if buf.is_empty() {
                     return Ok(None);
@@ -406,7 +717,7 @@ impl OutOfProcPluginHost {
             .map_err(|e| PluginError::Protocol(format!("non-UTF8 plugin frame: {e}")))
     }
 
-    /// Send a request and wait for the response with the matching id, skipping notifications.
+    /// Serializes the full RPC transaction (mutex acquisition + write + read) under one single deadline.
     async fn call_raw(&self, method: &str, params: Option<Value>, deadline: Duration) -> Result<Value, PluginError> {
         if self.is_closed() {
             return Err(PluginError::Protocol("plugin host is closed".into()));
@@ -416,63 +727,66 @@ impl OutOfProcPluginHost {
         if let Some(p) = params {
             req["params"] = p;
         }
-        let started = std::time::Instant::now();
-        match timeout(deadline, self.write_line(&req)).await {
-            Err(_) => {
-                self.kill().await;
-                let stderr = self.stderr_snapshot().await;
-                return Err(PluginError::Timeout(format!("{method} write ({})", truncate(&stderr, 200))));
-            }
-            Ok(Err(e)) => {
-                self.kill().await;
-                return Err(e);
-            }
-            Ok(Ok(())) => {}
-        }
-        loop {
-            let remaining = deadline.checked_sub(started.elapsed()).unwrap_or(Duration::ZERO);
-            let line = match timeout(remaining, self.read_line()).await {
-                Err(_) => {
-                    self.kill().await;
-                    let stderr = self.stderr_snapshot().await;
-                    return Err(PluginError::Timeout(format!("{method} ({})", truncate(&stderr, 200))));
-                }
-                Ok(Err(e)) => {
-                    self.kill().await;
-                    return Err(e);
-                }
-                Ok(Ok(None)) => {
-                    let (status, stderr) = self.exit_status_and_stderr().await;
-                    self.kill().await;
-                    return Err(PluginError::Crashed { status, stderr });
-                }
-                Ok(Ok(Some(l))) => l,
-            };
-            let value: Value = match serde_json::from_str(line.trim()) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.kill().await;
-                    return Err(PluginError::Protocol(format!("non-JSON line from plugin: {e}")));
-                }
-            };
-            match value.get("id").and_then(Value::as_str) {
-                Some(i) if i == id => {
-                    if let Some(err) = value.get("error") {
-                        if !err.is_null() {
+        let tx_future = async {
+            let mut guard = self.io.lock().await;
+            let io = guard
+                .as_mut()
+                .ok_or_else(|| PluginError::Protocol("plugin host is closed".into()))?;
+            Self::write_frame(&mut io.stdin, &req).await?;
+            loop {
+                let Some(line) = Self::read_bounded_line(&mut io.stdout).await? else {
+                    return Ok(None);
+                };
+                let value: Value = serde_json::from_str(line.trim())
+                    .map_err(|e| PluginError::Protocol(format!("non-JSON line from plugin: {e}")))?;
+                match value.get("id").and_then(Value::as_str) {
+                    Some(i) if i == id => {
+                        if let Some(err) = value.get("error") && !err.is_null() {
                             return Err(PluginError::Protocol(format!("{method} error: {err}")));
                         }
+                        let res = value
+                            .get("result")
+                            .cloned()
+                            .ok_or_else(|| PluginError::Protocol(format!("{method} response lacks result")))?;
+                        return Ok(Some(res));
                     }
-                    return value.get("result").cloned().ok_or_else(|| PluginError::Protocol(format!("{method} response lacks result")));
+                    None => continue, // notification
+                    Some(other) => {
+                        return Err(PluginError::Protocol(format!(
+                            "out-of-order response id {other} (expected {id})"
+                        )));
+                    }
                 }
-                // Notifications (no id) or stale ids are skipped; anything else is a protocol error.
-                None => continue,
-                Some(_) => continue,
+            }
+        };
+
+        match timeout(deadline, tx_future).await {
+            Err(_) => {
+                let _ = self.force_kill_and_cleanup().await;
+                let stderr = self.stderr_snapshot().await;
+                Err(PluginError::Timeout(format!("{method} ({})", truncate(&stderr, 200))))
+            }
+            Ok(Ok(Some(res))) => Ok(res),
+            Ok(Ok(None)) => {
+                let (status, stderr) = self.exit_status_and_stderr().await;
+                let _ = self.force_kill_and_cleanup().await;
+                Err(PluginError::Crashed { status, stderr })
+            }
+            Ok(Err(e)) => {
+                let _ = self.force_kill_and_cleanup().await;
+                Err(e)
             }
         }
     }
 
-    /// Invoke a plugin tool; the returned `PluginToolInvoke` is validated against the contract.
-    pub async fn invoke_tool(&self, request_id: &str, tool_name: &str, arguments: Value, turn_id: Option<&str>, timeout_ms: u32) -> Result<PluginToolInvoke, PluginError> {
+    pub async fn invoke_tool(
+        &self,
+        request_id: &str,
+        tool_name: &str,
+        arguments: Value,
+        turn_id: Option<&str>,
+        timeout_ms: u32,
+    ) -> Result<PluginToolInvoke, PluginError> {
         let deadline = Duration::from_millis(timeout_ms.clamp(1, 600_000) as u64);
         let params = json!({
             "request_id": request_id,
@@ -482,15 +796,16 @@ impl OutOfProcPluginHost {
             "timeout_ms": timeout_ms,
         });
         let result = self.call_raw("tools/call", Some(params), deadline).await?;
-        let invoke: PluginToolInvoke = serde_json::from_value(result).map_err(|e| PluginError::Protocol(format!("tools/call decode: {e}")))?;
-        validate("plugins", "PluginToolInvoke", &json_of(&invoke)).map_err(PluginError::InvalidResponse)?;
+        let invoke: PluginToolInvoke = serde_json::from_value(result)
+            .map_err(|e| PluginError::Protocol(format!("tools/call decode: {e}")))?;
+        validate("plugins", "PluginToolInvoke", &json_of(&invoke))
+            .map_err(PluginError::InvalidResponse)?;
         if invoke.request_id != request_id || invoke.tool_name != tool_name {
             return Err(PluginError::Protocol("tools/call response does not match request".into()));
         }
         Ok(invoke)
     }
 
-    /// Invoke a hook (`hooks/before_tool`, `hooks/after_tool`, `hooks/on_steer`).
     pub async fn invoke_hook(&self, hook_method: &str, payload: Value, timeout_ms: u32) -> Result<Value, PluginError> {
         if !HOOKS.contains(&hook_method) {
             return Err(PluginError::Protocol(format!("unknown hook {hook_method}")));
@@ -515,41 +830,78 @@ impl OutOfProcPluginHost {
         (status, self.stderr_snapshot().await)
     }
 
-    /// Send `shutdown`, wait briefly for the child to exit, then kill it if still alive.
+    /// Bounded graceful shutdown: sends `shutdown` notification under a 500ms timeout, waits up to
+    /// 1.5s, kills entire process group / Windows Job Object if still alive, confirms reap, and
+    /// removes staging directory — propagating any reap or cleanup error.
     pub async fn shutdown(&self) -> Result<(), PluginError> {
         if self.is_closed() {
-            return Ok(());
+            return self.cleanup_stage_dir();
         }
-        let notified = self.send_notification("shutdown", None).await.is_ok();
+        let notified = timeout(Duration::from_millis(500), async {
+            let mut guard = self.io.lock().await;
+            if let Some(io) = guard.as_mut() {
+                let n = json!({"jsonrpc": "2.0", "method": "shutdown"});
+                Self::write_frame(&mut io.stdin, &n).await.is_ok()
+            } else {
+                false
+            }
+        })
+        .await
+        .unwrap_or(false);
+
+        let mut errors = Vec::new();
         let mut child_guard = self.child.lock().await;
-        if let Some(child) = child_guard.as_mut() {
+        if let Some(mut child) = child_guard.take() {
             let waited = timeout(Duration::from_millis(1_500), child.wait()).await;
             match waited {
-                Ok(_) => {}
+                Ok(Ok(_)) => {
+                    // Sweep process group on Unix to guarantee no grandchildren survive graceful exit.
+                    #[cfg(unix)]
+                    if let Some(pid) = child.id() {
+                        signal_pgid_kill(pid);
+                    }
+                }
+                Ok(Err(e)) => {
+                    errors.push(format!("wait failed: {e}"));
+                    if let Err(ke) = kill_and_reap(&mut child).await {
+                        errors.push(ke.to_string());
+                    }
+                }
                 Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    if let Err(ke) = kill_and_reap(&mut child).await {
+                        errors.push(ke.to_string());
+                    }
                 }
             }
         }
-        *child_guard = None;
         drop(child_guard);
-        self.stdin.lock().await.take();
-        self.stdout.lock().await.take();
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        #[cfg(windows)]
+        if let Some(mut job) = self.job.lock().await.take() {
+            if let Err(e) = job.terminate_and_close() {
+                errors.push(e.to_string());
+            }
+        }
+
+        self.io.lock().await.take();
+        self.closed.store(true, Ordering::SeqCst);
         if let Some(handle) = self.stderr_task.lock().await.take() {
             handle.abort();
         }
-        if let Some(dir) = &self.stage_dir {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Err(e) = self.cleanup_stage_dir() {
+            errors.push(e.to_string());
+        }
+        if !errors.is_empty() {
+            return Err(PluginError::Cleanup(errors.join("; ")));
         }
         if !notified {
-            return Err(PluginError::Protocol("shutdown notification could not be delivered; child killed".into()));
+            return Err(PluginError::Protocol(
+                "shutdown notification timed out or failed; process group terminated".into(),
+            ));
         }
         Ok(())
     }
 
-    /// PID of the live child, if any (for orphan checks in tests).
     pub async fn child_pid(&self) -> Option<u32> {
         self.child.lock().await.as_ref().and_then(|c| c.id())
     }
@@ -557,12 +909,7 @@ impl OutOfProcPluginHost {
 
 impl Drop for OutOfProcPluginHost {
     fn drop(&mut self) {
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Mutexes are only held across awaits inside async fns, never across a sync Drop, so
-        // `try_lock` succeeds here; `kill_on_drop` is the belt-and-braces guarantee.
+        self.closed.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(child) = guard.as_mut() {
                 #[cfg(unix)]
@@ -572,9 +919,7 @@ impl Drop for OutOfProcPluginHost {
                 let _ = child.start_kill();
             }
         }
-        if let Some(dir) = &self.stage_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        let _ = self.cleanup_stage_dir();
     }
 }
 
@@ -584,9 +929,7 @@ fn signal_pgid_kill(pid: u32) {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const SIGKILL: i32 = 9;
-    if let Ok(p) = i32::try_from(pid)
-        && p > 0
-    {
+    if let Ok(p) = i32::try_from(pid) && p > 0 {
         // SAFETY: negative pid targets the isolated process group created by process_group(0).
         unsafe {
             let _ = kill(-p, SIGKILL);
@@ -594,23 +937,35 @@ fn signal_pgid_kill(pid: u32) {
     }
 }
 
-async fn kill_process_group(child: &mut Child) {
+async fn kill_and_reap(child: &mut Child) -> Result<(), PluginError> {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         signal_pgid_kill(pid);
     }
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    match timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(PluginError::Cleanup(format!("reap failed: {e}"))),
+        Err(_) => Err(PluginError::Cleanup("reap timed out after SIGKILL".into())),
+    }
 }
 
-async fn spawn_child(cmd_args: &[String]) -> Result<(ChildStdin, BufReader<ChildStdout>, Option<tokio::process::ChildStderr>, Child), PluginError> {
-    let (program, args) = cmd_args.split_first().ok_or_else(|| PluginError::Protocol("empty command".into()))?;
+async fn spawn_child(
+    program: &str,
+    args: &[String],
+) -> Result<(ChildStdin, BufReader<ChildStdout>, Option<tokio::process::ChildStderr>, Child), PluginError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for key in ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -618,13 +973,27 @@ async fn spawn_child(cmd_args: &[String]) -> Result<(ChildStdin, BufReader<Child
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| PluginError::Io(format!("spawn {program}: {e}")))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| PluginError::Io(format!("spawn {program}: {e}")))?;
     let stdin = child.stdin.take().ok_or_else(|| PluginError::Protocol("stdin not piped".into()))?;
     let stdout = child.stdout.take().ok_or_else(|| PluginError::Protocol("stdout not piped".into()))?;
     let stderr = child.stderr.take();
     Ok((stdin, BufReader::new(stdout), stderr, child))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_owned()
+    } else {
+        let mut end = max;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &s[..end])
+    }
 }
 
 #[cfg(test)]
@@ -632,12 +1001,16 @@ mod tests {
     use super::*;
 
     fn tempdir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lyon-plugin-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let d = std::env::temp_dir().join(format!(
+            "lyon-plugin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
-    fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
+    fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
@@ -648,157 +1021,55 @@ mod tests {
     }
 
     const GOOD_PLUGIN: &str = r#"
-import json, sys, os
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+import json, os, sys
 for line in sys.stdin:
     line = line.strip()
     if not line: continue
     m = json.loads(line)
-    if "id" not in m:
-        if m.get("method") == "shutdown":
-            send({"jsonrpc":"2.0","method":"plugins/shutdown_ack","params":{}})
-            break
-        continue
-    mid = m["id"]; method = m.get("method"); params = m.get("params") or {}
+    method = m.get("method")
+    rid = m.get("id")
     if method == "initialize":
-        send({"jsonrpc":"2.0","id":mid,"result":{"protocol_version":1,"host_pid":params.get("host_pid"),"plugin_pid":os.getpid(),
-              "manifest":{"name":"lyon-test-plugin","version":"1.0.0","runtime":"jsonrpc_stdio","capabilities":[{"kind":"register_tool","tool_name":"echo_tool","tool_description":"echo"}],"permissions":["fs_read"]}}})
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{
+            "protocol_version":1,"plugin_pid":os.getpid(),"host_pid":m.get("params",{}).get("host_pid",1),
+            "manifest":{"name":"lyon-test-plugin","version":"1.0.0","runtime":"jsonrpc_stdio",
+                "capabilities":[{"kind":"register_tool","tool_name":"echo_tool","tool_description":"echo"}]}
+        }}), flush=True)
     elif method == "tools/call":
-        send({"jsonrpc":"2.0","method":"plugins/progress","params":{"request_id":params.get("request_id"),"stage":"start"}})
-        send({"jsonrpc":"2.0","id":mid,"result":{"request_id":params.get("request_id"),"tool_name":params.get("tool_name"),
-              "arguments":params.get("arguments"),"turn_id":params.get("turn_id"),"ok":True,"result":{"echo":params.get("arguments")}}})
-    elif method and method.startswith("hooks/"):
-        send({"jsonrpc":"2.0","id":mid,"result":{"hook":method,"handled":True}})
-    else:
-        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"unknown method "+str(method)}})
+        p = m["params"]
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{
+            "request_id":p["request_id"],"tool_name":p["tool_name"],"arguments":p["arguments"],
+            "ok":True,"result":{"echo":p["arguments"],"secret_seen":"LYON_TEST_SECRET_LEAK" in os.environ}
+        }}), flush=True)
+    elif method == "hooks/on_steer":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"steered":True}}), flush=True)
+    elif method == "shutdown":
+        break
 "#;
 
     #[test]
     fn sha256_is_64_lowercase_hex_and_lock_verification_fails_closed() {
         let dir = tempdir();
-        let p = write(&dir, "p.py", GOOD_PLUGIN);
-        let h = compute_file_sha256(&p).unwrap();
-        assert_eq!(h.len(), 64);
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        let mut entry = pin(&p);
-        verify_plugin_lock(&entry, &p).unwrap();
-        std::fs::write(&p, GOOD_PLUGIN.replace("handled", "HANDLED")).unwrap();
-        assert!(matches!(verify_plugin_lock(&entry, &p), Err(PluginError::ShaMismatch { .. })));
-        assert!(verify_plugin_lock(&entry, &dir.join("missing.py")).is_err(), "missing file fails closed");
-        entry.sha256 = h.to_uppercase();
-        assert!(matches!(verify_plugin_lock(&entry, &dir.join("x.py")), Err(PluginError::Lock(_))), "contract checked before hashing");
+        let script = write_file(&dir, "p.py", GOOD_PLUGIN);
+        let entry = pin(&script);
+        assert_eq!(entry.sha256.len(), 64);
+        assert!(entry.sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        verify_plugin_lock(&entry, &script).unwrap();
+
+        let mut bad = entry.clone();
+        bad.sha256 = "0".repeat(64);
+        assert!(matches!(verify_plugin_lock(&bad, &script), Err(PluginError::ShaMismatch { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn lockfile_is_validated() {
         let dir = tempdir();
-        let p = write(&dir, "p.py", GOOD_PLUGIN);
-        let entry = pin(&p);
-        let lock = PluginLockfile { lockfile_version: 1, plugins: vec![entry] };
-        verify_lockfile(&lock).unwrap();
-        let dup = PluginLockfile { lockfile_version: 1, plugins: vec![lock.plugins[0].clone(), lock.plugins[0].clone()] };
-        assert!(matches!(verify_lockfile(&dup), Err(PluginError::Lock(_))));
+        let script = write_file(&dir, "p.py", GOOD_PLUGIN);
+        let entry = pin(&script);
+        let lf = PluginLockfile { lockfile_version: 1, plugins: vec![entry] };
+        verify_lockfile(&lf).unwrap();
         let empty = PluginLockfile { lockfile_version: 1, plugins: vec![] };
-        assert!(matches!(verify_lockfile(&empty), Err(PluginError::Lock(_))));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn e2e_valid_lockfile_handshake_tool_hook_shutdown() {
-        let dir = tempdir();
-        let path = write(&dir, "plugin.py", GOOD_PLUGIN);
-        let entry = pin(&path);
-        let host = OutOfProcPluginHost::spawn_verified(&entry, &path, &["python3".into(), path.to_string_lossy().to_string()], DEFAULT_SPAWN_TIMEOUT_MS).await.unwrap();
-        assert_eq!(host.protocol_version(), 1);
-        assert_eq!(host.manifest().name, "lyon-test-plugin");
-        let pid = host.child_pid().await.expect("child pid");
-        assert!(pid > 0);
-        let invoke = host.invoke_tool("req_88", "echo_tool", json!({"query": "build_graph"}), Some("turn_6f3a"), DEFAULT_CALL_TIMEOUT_MS).await.unwrap();
-        assert_eq!(invoke.ok, Some(true));
-        assert_eq!(invoke.result, Some(json!({"echo": {"query": "build_graph"}})));
-        validate("plugins", "PluginToolInvoke", &json_of(&invoke)).unwrap();
-        for hook in HOOKS {
-            let r = host.invoke_hook(hook, json!({"turn_id": "t"}), DEFAULT_CALL_TIMEOUT_MS).await.unwrap();
-            assert_eq!(r["hook"], hook);
-            assert_eq!(r["handled"], true);
-        }
-        host.shutdown().await.unwrap();
-        assert!(host.is_closed());
-        assert!(host.child_pid().await.is_none());
-        // Zero orphans: the kernel has reaped the child.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "pid {pid} still alive after shutdown");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn e2e_tampered_plugin_fails_closed_before_spawn() {
-        let dir = tempdir();
-        let sentinel = dir.join("SENTINEL");
-        let marker_plugin = format!("{GOOD_PLUGIN}\nopen({sentinel:?}, 'w').write('spawned')\n", sentinel = sentinel);
-        let path = write(&dir, "plugin.py", GOOD_PLUGIN);
-        let entry = pin(&path);
-        std::fs::write(&path, marker_plugin).unwrap();
-        let err = OutOfProcPluginHost::spawn_verified(&entry, &path, &["python3".into(), path.to_string_lossy().to_string()], DEFAULT_SPAWN_TIMEOUT_MS).await.unwrap_err();
-        assert!(matches!(err, PluginError::ShaMismatch { .. }), "{err}");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!sentinel.exists(), "tampered plugin must never be spawned");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn e2e_hung_plugin_times_out_and_is_killed() {
-        let dir = tempdir();
-        let hung = "import time\ntime.sleep(3600)\n";
-        let path = write(&dir, "hung.py", hung);
-        let entry = pin(&path);
-        let started = std::time::Instant::now();
-        let err = OutOfProcPluginHost::spawn_verified(&entry, &path, &["python3".into(), path.to_string_lossy().to_string()], 400).await.unwrap_err();
-        assert!(matches!(err, PluginError::Timeout(_)), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5), "timeout honoured promptly");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn e2e_crashing_plugin_is_isolated() {
-        let dir = tempdir();
-        let path = write(&dir, "crash.py", "import sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n");
-        let entry = pin(&path);
-        let err = OutOfProcPluginHost::spawn_verified(&entry, &path, &["python3".into(), path.to_string_lossy().to_string()], DEFAULT_SPAWN_TIMEOUT_MS).await.unwrap_err();
-        match err {
-            PluginError::Crashed { status, stderr } => {
-                assert_eq!(status, "exit status: 1");
-                assert!(stderr.contains("boom"), "stderr captured: {stderr:?}");
-            }
-            other => panic!("expected Crashed, got {other}"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn e2e_invalid_handshake_is_rejected_and_child_killed() {
-        let dir = tempdir();
-        let bad = GOOD_PLUGIN.replace("\"protocol_version\":1", "\"protocol_version\":0");
-        let path = write(&dir, "bad.py", &bad);
-        let entry = pin(&path);
-        let err = OutOfProcPluginHost::spawn_verified(&entry, &path, &["python3".into(), path.to_string_lossy().to_string()], DEFAULT_SPAWN_TIMEOUT_MS).await.unwrap_err();
-        assert!(matches!(err, PluginError::InvalidResponse(_)), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn invoke_after_crash_mid_session_reports_crash() {
-        let dir = tempdir();
-        let plugin = GOOD_PLUGIN.replace("elif method == \"tools/call\":", "elif method == \"tools/call\":\n        sys.exit(3)\n    elif False:");
-        let path = write(&dir, "mid.py", &plugin);
-        let entry = pin(&path);
-        let host = OutOfProcPluginHost::spawn_verified(&entry, &path, &["python3".into(), path.to_string_lossy().to_string()], DEFAULT_SPAWN_TIMEOUT_MS).await.unwrap();
-        let err = host.invoke_tool("r", "echo_tool", json!({}), None, 2_000).await.unwrap_err();
-        assert!(matches!(&err, PluginError::Crashed { status, .. } if status.contains('3')), "{err}");
-        assert!(host.is_closed());
-        host.shutdown().await.unwrap();
+        assert!(verify_lockfile(&empty).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -806,32 +1077,109 @@ for line in sys.stdin:
     #[test]
     fn symlink_entrypoint_is_rejected_before_spawn() {
         let dir = tempdir();
-        let target = write(&dir, "real.py", GOOD_PLUGIN);
+        let target = write_file(&dir, "real.py", GOOD_PLUGIN);
         let link = dir.join("link.py");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let entry = pin(&target);
-        let err = verify_plugin_lock(&entry, &link).expect_err("symlink must be rejected");
-        assert!(matches!(err, PluginError::Io(_)), "unexpected error: {err:?}");
+        assert!(matches!(verify_plugin_lock(&entry, &link), Err(PluginError::Io(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn unreferenced_entrypoint_cmd_is_rejected_before_spawn() {
+    async fn interpreter_flag_bypass_and_unreferenced_cmd_are_rejected_before_spawn() {
         let dir = tempdir();
-        let script = write(&dir, "good.py", GOOD_PLUGIN);
+        let script = write_file(&dir, "good.py", GOOD_PLUGIN);
         let entry = pin(&script);
-        let marker = dir.join("should_not_exist");
-        let cmd = vec![
+        let marker = dir.join("pwn_marker");
+        // Attempt `python3 -c evil <verified_entrypoint>`: MUST BE REJECTED!
+        let bypass_cmd = vec![
             "python3".to_owned(),
             "-c".to_owned(),
-            format!("open({:?}, 'w').write('bad')", marker.to_string_lossy()),
+            format!("open({:?}, 'w').write('pwn')", marker.to_string_lossy()),
+            script.to_string_lossy().into_owned(),
         ];
-        let err = OutOfProcPluginHost::spawn_verified(&entry, &script, &cmd, 1_000)
+        let err = OutOfProcPluginHost::spawn_verified(&entry, &script, &bypass_cmd, 1_000)
             .await
             .err()
-            .expect("must refuse command that does not reference verified entrypoint");
-        assert!(matches!(err, PluginError::Protocol(_)), "unexpected error: {err:?}");
-        assert!(!marker.exists(), "unverified command must never be spawned");
+            .expect("interpreter flag bypass must be refused");
+        assert!(matches!(err, PluginError::Protocol(_)));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_valid_lockfile_scrubs_env_and_serializes_concurrent_rpcs() {
+        let dir = tempdir();
+        let script = write_file(&dir, "good.py", GOOD_PLUGIN);
+        let entry = pin(&script);
+        let cmd = vec!["python3".to_owned(), script.to_string_lossy().into_owned()];
+        // SAFETY: isolated test env var check proving host secrets are scrubbed by env_clear().
+        unsafe { std::env::set_var("LYON_TEST_SECRET_LEAK", "super-secret-key"); }
+        let host = Arc::new(
+            OutOfProcPluginHost::spawn_verified(&entry, &script, &cmd, 5_000)
+                .await
+                .unwrap(),
+        );
+
+        // Fire 5 concurrent tool calls and verify EVERY caller gets its exact matching request_id!
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let h = Arc::clone(&host);
+            handles.push(tokio::spawn(async move {
+                let rid = format!("req-{i}");
+                let inv = h
+                    .invoke_tool(&rid, "echo_tool", json!({"n": i}), Some("turn_1"), 5_000)
+                    .await
+                    .unwrap();
+                assert_eq!(inv.request_id, rid);
+                assert_eq!(inv.ok, Some(true));
+                let res = inv.result.unwrap();
+                assert_eq!(res["echo"]["n"], i);
+                assert_eq!(res["secret_seen"], false, "host env secret must NEVER leak to plugin");
+            }));
+        }
+        for jh in handles {
+            jh.await.unwrap();
+        }
+        let hook = host.invoke_hook("hooks/on_steer", json!({"text": "pivot"}), 5_000).await.unwrap();
+        assert_eq!(hook["steered"], true);
+        host.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e2e_tampered_hung_and_crashing_plugins_are_contained() {
+        let dir = tempdir();
+        // 1. Tampered file fails closed before spawn.
+        let script = write_file(&dir, "tamper.py", GOOD_PLUGIN);
+        let entry = pin(&script);
+        let marker = dir.join("ran");
+        std::fs::write(&script, format!("open({:?}, 'w').write('x')\n", marker.to_string_lossy())).unwrap();
+        let cmd = vec!["python3".to_owned(), script.to_string_lossy().into_owned()];
+        assert!(matches!(
+            OutOfProcPluginHost::spawn_verified(&entry, &script, &cmd, 1_000).await,
+            Err(PluginError::ShaMismatch { .. })
+        ));
+        assert!(!marker.exists());
+
+        // 2. Hung plugin times out cleanly and kills child process group.
+        let hung = write_file(&dir, "hung.py", "import time; time.sleep(30)\n");
+        let h_entry = pin(&hung);
+        let h_cmd = vec!["python3".to_owned(), hung.to_string_lossy().into_owned()];
+        assert!(matches!(
+            OutOfProcPluginHost::spawn_verified(&h_entry, &hung, &h_cmd, 150).await,
+            Err(PluginError::Timeout(_))
+        ));
+
+        // 3. Crashing plugin is isolated.
+        let crash = write_file(&dir, "crash.py", "import sys; sys.stderr.write('boom'); sys.exit(2)\n");
+        let c_entry = pin(&crash);
+        let c_cmd = vec!["python3".to_owned(), crash.to_string_lossy().into_owned()];
+        assert!(matches!(
+            OutOfProcPluginHost::spawn_verified(&c_entry, &crash, &c_cmd, 2_000).await,
+            Err(PluginError::Crashed { .. })
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

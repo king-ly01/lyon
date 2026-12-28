@@ -813,6 +813,35 @@ impl Store {
         self.write(id, revision, messages).await.map(drop)
     }
 
+    /// Atomically rewinds a session's persisted SQLite message log to exactly `keep_count` messages
+    /// (deleting `seq >= keep_count` and clearing stale redo history).
+    pub async fn truncate_to(&self, id: &str, keep_count: usize) -> Result<usize> {
+        let id = id.to_owned();
+        let keep = i64::try_from(keep_count)?;
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_session(&tx, &id, cwd)?;
+            if pending(&tx, &id)? {
+                return Err("session has pending tool writes; cannot rewind".into());
+            }
+            let current: i64 = tx.query_row(
+                "SELECT count(*) FROM messages WHERE session_id = ?1",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if keep > current {
+                return Err(format!("rewind target {keep} exceeds current message count {current}").into());
+            }
+            tx.execute("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2", params![id, keep])?;
+            tx.execute("DELETE FROM redo WHERE id = ?1", [&id])?;
+            let updated: i64 = tx.query_row("SELECT coalesce(max(updated), 0) + 1 FROM sessions", [], |r| r.get(0))?;
+            tx.execute("UPDATE sessions SET updated = ?1 WHERE id = ?2", params![updated, &id])?;
+            tx.commit()?;
+            Ok(usize::try_from(keep)?)
+        })
+        .await
+    }
+
     /// [`Self::save`] for a session that is written again in the same turn: on success
     /// `revision` becomes what that next write has to present.
     pub async fn save_more(&self, id: &str, revision: &mut Revision, messages: &[Value]) -> Result<()> {

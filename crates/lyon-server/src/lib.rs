@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_PROMPT: &str = "session/prompt";
+pub const METHOD_SUBMIT: &str = "session/submit";
 pub const METHOD_STEER: &str = "session/steer";
 pub const METHOD_FOLLOWUP: &str = "session/followup";
 pub const METHOD_APPROVE: &str = "session/approve";
@@ -156,6 +157,9 @@ pub trait SessionHandler: Send {
     fn plugins_list(&mut self) -> Result<Value, RpcError> {
         Ok(json!({ "plugins": [] }))
     }
+
+    /// Invoked when the transport closes (EOF) so handlers can cancel/reap in-flight turns.
+    fn shutdown(&mut self) {}
 }
 
 /// What one inbound frame produced: at most one response (requests only) plus stream notifications.
@@ -188,6 +192,7 @@ pub struct AcpServer<H: SessionHandler> {
     handler: H,
     sequencer: Arc<StreamSequencer>,
     handled: u64,
+    event_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(String, Value)>>,
 }
 
 impl<H: SessionHandler> AcpServer<H> {
@@ -196,6 +201,7 @@ impl<H: SessionHandler> AcpServer<H> {
             handler,
             sequencer: Arc::new(StreamSequencer::new("str_main")),
             handled: 0,
+            event_rx: None,
         }
     }
 
@@ -204,7 +210,16 @@ impl<H: SessionHandler> AcpServer<H> {
             handler,
             sequencer: Arc::new(StreamSequencer::new(stream_id)),
             handled: 0,
+            event_rx: None,
         }
+    }
+
+    /// Attach an async event stream emitted by in-flight turns (deltas, tool events, approvals,
+    /// steering deliveries, completions) so `run_stdio_loop` forwards them as contract-valid
+    /// `lyon/stream` notifications in real time.
+    pub fn with_events(mut self, rx: tokio::sync::mpsc::UnboundedReceiver<(String, Value)>) -> Self {
+        self.event_rx = Some(rx);
+        self
     }
 
     pub fn sequencer(&self) -> &Arc<StreamSequencer> {
@@ -268,7 +283,7 @@ impl<H: SessionHandler> AcpServer<H> {
 
         let (method_for_event, outcome): (&'static str, Result<Value, RpcError>) = match method.as_str() {
             METHOD_INITIALIZE => ("session_ready", self.handler.initialize(params.as_ref())),
-            METHOD_PROMPT => (
+            METHOD_PROMPT | METHOD_SUBMIT => (
                 "turn_started",
                 parse_validated::<SubmitCommand>("acp_jsonrpc", "SubmitCommand", &params_value)
                     .and_then(|cmd| self.handler.submit(cmd)),
@@ -335,19 +350,16 @@ impl<H: SessionHandler> AcpServer<H> {
 
     fn emit(&self, event: &'static str, method: &str, result: Value) -> Vec<Notification> {
         let data = json!({ "method": method, "result": result });
-        // The sequencer hands out the monotonic seq and builds the contract-valid event.
-        let ev = match self.sequencer.next_event(event, Some(data)) {
-            Ok(ev) => ev,
-            Err(_) => return Vec::new(),
-        };
-        let params = match serde_json::to_value(&ev) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-        match make_notification(METHOD_STREAM, Some(params)) {
-            Ok(n) => vec![n],
-            Err(_) => Vec::new(),
-        }
+        self.emit_dynamic(event, data).into_iter().collect()
+    }
+
+    fn emit_dynamic(&self, event: &str, data: Value) -> Option<Notification> {
+        let ev = self.sequencer.next_event(event, Some(data)).ok()?;
+        let params = serde_json::to_value(&ev).ok()?;
+        let notif = make_notification(METHOD_STREAM, Some(params)).ok()?;
+        let val = serde_json::to_value(&notif).ok()?;
+        validate_acp_frame(&val).ok()?;
+        Some(notif)
     }
 
     /// NDJSON loop over any async reader/writer pair (stdio in production, duplex pipes in tests).
@@ -360,51 +372,89 @@ impl<H: SessionHandler> AcpServer<H> {
         W: AsyncWrite + Unpin,
     {
         let mut buf = Vec::new();
+        let mut exceeded = false;
         loop {
-            buf.clear();
-            let mut exceeded = false;
-            loop {
-                let avail = reader.fill_buf().await?;
-                if avail.is_empty() {
-                    break;
-                }
-                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
-                    let take = nl + 1;
-                    if !exceeded && buf.len() + take <= Self::MAX_LINE_BYTES {
-                        buf.extend_from_slice(&avail[..take]);
-                    } else {
-                        exceeded = true;
+            let mut eof = false;
+            let mut line_ready = false;
+            tokio::select! {
+                biased;
+                maybe_ev = async {
+                    match self.event_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
                     }
-                    reader.consume(take);
-                    break;
+                } => {
+                    match maybe_ev {
+                        Some((event_name, data)) => {
+                            if let Some(notif) = self.emit_dynamic(&event_name, data) {
+                                if let Ok(bytes) = encode_ndjson_line(&notif) {
+                                    writer.write_all(&bytes).await?;
+                                    writer.flush().await?;
+                                }
+                            }
+                        }
+                        None => {
+                            self.event_rx = None;
+                        }
+                    }
                 }
-                let take = avail.len();
-                if !exceeded && buf.len() + take <= Self::MAX_LINE_BYTES {
-                    buf.extend_from_slice(avail);
-                } else {
-                    exceeded = true;
+                res = reader.fill_buf() => {
+                    let avail = res?;
+                    if avail.is_empty() {
+                        eof = true;
+                    } else if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                        let take = nl + 1;
+                        if !exceeded && buf.len() + take <= Self::MAX_LINE_BYTES {
+                            buf.extend_from_slice(&avail[..take]);
+                        } else {
+                            exceeded = true;
+                        }
+                        reader.consume(take);
+                        line_ready = true;
+                    } else {
+                        let take = avail.len();
+                        if !exceeded && buf.len() + take <= Self::MAX_LINE_BYTES {
+                            buf.extend_from_slice(avail);
+                        } else {
+                            exceeded = true;
+                        }
+                        reader.consume(take);
+                    }
                 }
-                reader.consume(take);
             }
-            if exceeded {
-                let resp = make_error_response("0", ERR_INVALID_REQUEST, "frame exceeds 4 MiB limit", None)
-                    .expect("static error response");
-                if let Ok(bytes) = encode_ndjson_line(&resp) {
-                    writer.write_all(&bytes).await?;
+
+            if line_ready || (eof && (!buf.is_empty() || exceeded)) {
+                if exceeded {
+                    let resp = make_error_response("0", ERR_INVALID_REQUEST, "frame exceeds 4 MiB limit", None)
+                        .expect("static error response");
+                    if let Ok(bytes) = encode_ndjson_line(&resp) {
+                        writer.write_all(&bytes).await?;
+                        writer.flush().await?;
+                    }
+                } else if !buf.is_empty() && !buf.iter().all(|b| b.is_ascii_whitespace()) {
+                    for line in self.handle_line(&buf) {
+                        writer.write_all(&line).await?;
+                    }
                     writer.flush().await?;
                 }
-                continue;
+                buf.clear();
+                exceeded = false;
             }
-            if buf.is_empty() {
+
+            if eof {
+                self.handler.shutdown();
+                if let Some(mut rx) = self.event_rx.take() {
+                    while let Ok((event_name, data)) = rx.try_recv() {
+                        if let Some(notif) = self.emit_dynamic(&event_name, data) {
+                            if let Ok(bytes) = encode_ndjson_line(&notif) {
+                                writer.write_all(&bytes).await?;
+                            }
+                        }
+                    }
+                    writer.flush().await?;
+                }
                 break;
             }
-            if buf.iter().all(|b| b.is_ascii_whitespace()) {
-                continue;
-            }
-            for line in self.handle_line(&buf) {
-                writer.write_all(&line).await?;
-            }
-            writer.flush().await?;
         }
         Ok(())
     }

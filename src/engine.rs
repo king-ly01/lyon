@@ -1837,6 +1837,8 @@ struct Inner {
     /// Per-session frozen system prompt so multi-turn sessions keep a byte-identical
     /// KV cache prefix across turns even when files are created or edited.
     system_prompts: std::sync::Mutex<HashMap<String, String>>,
+    /// Per-session persistent KV-cache prefix guard across turns.
+    kv_cache_guards: std::sync::Mutex<HashMap<String, lyon_ai::KvCachePrefixGuard>>,
 }
 
 impl Engine {
@@ -1908,6 +1910,7 @@ impl Engine {
                 touched: Mutex::default(),
                 checkpoints: std::sync::Mutex::default(),
                 system_prompts: std::sync::Mutex::default(),
+                kv_cache_guards: std::sync::Mutex::default(),
             }),
         })
     }
@@ -1977,6 +1980,55 @@ impl Engine {
     /// Resets the observed context-window occupancy (e.g. when switching/clearing session).
     pub fn reset_context_tokens(&self) {
         self.inner.last_context_tokens.store(0, Ordering::Relaxed);
+    }
+
+    /// Records the turn's frozen prefix (`system_prompt` + active tool definitions + `model_name`)
+    /// into the persistent per-session `KvCachePrefixGuard` so prefix stability and cache reuse
+    /// are measured across turns rather than discarded after a single call.
+    pub(crate) fn record_kv_cache_prefix(
+        &self,
+        session_key: &str,
+        system_prompt: &str,
+        definitions: &[Value],
+        model_name: &str,
+        tail: &[Value],
+    ) -> (String, u64, u64, f64) {
+        let schemas: Vec<(String, Value)> = definitions
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str().map(|n| (n.to_owned(), d.clone())))
+            .collect();
+        let candidate = lyon_ai::KvCachePrefixGuard::freeze(system_prompt, schemas, model_name);
+        let mut map = self
+            .inner
+            .kv_cache_guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 && !map.contains_key(session_key) {
+            map.clear();
+        }
+        let replace = map
+            .get(session_key)
+            .is_none_or(|existing| existing.prefix_hash() != candidate.prefix_hash());
+        if replace {
+            map.insert(session_key.to_owned(), candidate);
+        }
+        let entry = map.get_mut(session_key).expect("kv_cache_guard inserted");
+        let _ = entry.assemble(tail);
+        let (hits, total) = entry.counts();
+        (entry.prefix_hash().to_owned(), hits, total, entry.reuse_rate())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kv_cache_stats(&self, session_key: &str) -> Option<(String, u64, u64, f64)> {
+        let map = self
+            .inner
+            .kv_cache_guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(session_key).map(|g| {
+            let (hits, total) = g.counts();
+            (g.prefix_hash().to_owned(), hits, total, g.reuse_rate())
+        })
     }
 
     /// Continues the token count of `previous`: an engine rebuilt by `/models`, `/connect`
@@ -3242,18 +3294,25 @@ impl Engine {
         let force_router = std::env::var("LYON_TOOL_ROUTER")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
-        if force_router || definitions.len() > 30 {
-            let latest_intent = messages
+        if force_router || definitions.len() > 15 {
+            let base_intent = messages
                 .iter()
                 .rev()
                 .find(|m| m["role"] == "user")
                 .and_then(|m| m["content"].as_str())
                 .unwrap_or("general task");
+            let has_delegation = self.agents > 0
+                && definitions.iter().any(|d| {
+                    matches!(d["function"]["name"].as_str(), Some("orchestrate" | "delegate"))
+                });
+            let routing_intent = if has_delegation {
+                format!("{base_intent} orchestrate delegate")
+            } else {
+                base_intent.to_owned()
+            };
             let turn_key = session.unwrap_or("turn_1");
-            let (routed, _) = route_tool_definitions_for_intent(&definitions, turn_key, latest_intent, &[], Some(12));
-            if !routed.is_empty() {
-                definitions = routed;
-            }
+            let (routed, _) = route_tool_definitions_for_intent(&definitions, turn_key, &routing_intent, &[], Some(15));
+            definitions = routed;
         }
         let mut call_ids = HashSet::new();
         let mut charged = 0usize;
@@ -3333,6 +3392,13 @@ impl Engine {
         }
         model.plan = plan && !detached;
         model.progress = parent.is_none().then_some(self.thinking);
+        let _ = self.record_kv_cache_prefix(
+            session.unwrap_or("ephemeral"),
+            &model.project,
+            &definitions,
+            &model.name,
+            &messages,
+        );
         let key = self.routed.as_deref().unwrap_or(&self.inner.model).key.as_deref();
         let mut attachments = Vec::<Value>::new();
         // Images inspected with view_image/read_file stay in view for the whole turn, labelled
@@ -7673,7 +7739,7 @@ fn classify_tool_cluster(name: &str) -> lyon_contracts::tool_router::ToolCluster
         | "code_symbols" | "code_hover" | "code_diagnostics" | "ast_edit" => ToolCluster::Codeintel,
         n if n.starts_with("desktop_") => ToolCluster::Desktop,
         "browser" | "web_search" | "web_fetch" => ToolCluster::Browser,
-        "delegate" | "swarm" | "message_agent" | "steer_agent" | "wait_agents" => ToolCluster::SwarmCompiler,
+        "delegate" | "orchestrate" | "manage_task" | "swarm" | "message_agent" | "steer_agent" | "wait_agents" => ToolCluster::SwarmCompiler,
         n if n.starts_with("memory_") || n.starts_with("rewind") => ToolCluster::MemoryTimetravel,
         n if n.starts_with("meeting_") || n.starts_with("routine_") => ToolCluster::AutomationMeeting,
         n if n.starts_with("mcp_") || n.starts_with("load_mcp") => ToolCluster::Connectors,
@@ -7681,9 +7747,11 @@ fn classify_tool_cluster(name: &str) -> lyon_contracts::tool_router::ToolCluster
     }
 }
 
-/// Dynamically routes large toolsets (>24 schemas, or when `LYON_TOOL_ROUTER=1`) through
-/// `lyon_core::tool_router::ToolRouter` down to 8..=15 deterministic sorted schemas per turn,
-/// guarding KV-Cache prefix stability via `lyon_ai::KvCachePrefixGuard`.
+/// Dynamically routes toolsets (>15 schemas, or when `LYON_TOOL_ROUTER=1`) through
+/// `lyon_core::tool_router::ToolRouter` down to at most 15 deterministic sorted schemas per turn.
+///
+/// Fails closed: denied tools are stripped unconditionally before routing and on any fallback,
+/// and routing errors NEVER return the unfiltered tool list or exceed the 15-schema ceiling.
 pub(crate) fn route_tool_definitions_for_intent(
     definitions: &[Value],
     turn_id: &str,
@@ -7695,6 +7763,8 @@ pub(crate) fn route_tool_definitions_for_intent(
     use lyon_contracts::tool_router::{ToolDescriptor, ToolRouteRequest};
     use lyon_core::tool_router::ToolRouter;
 
+    let deny_set: HashSet<&str> = deny.iter().map(String::as_str).collect();
+    let effective_cap = cap.unwrap_or(12).clamp(8, 15);
     let mut by_name: HashMap<String, Value> = HashMap::new();
     let mut descriptors = Vec::new();
     let mut candidates = Vec::new();
@@ -7702,7 +7772,7 @@ pub(crate) fn route_tool_definitions_for_intent(
         let Some(name) = def["function"]["name"].as_str() else {
             continue;
         };
-        if by_name.contains_key(name) {
+        if deny_set.contains(name) || by_name.contains_key(name) {
             continue;
         }
         by_name.insert(name.to_owned(), def.clone());
@@ -7723,7 +7793,7 @@ pub(crate) fn route_tool_definitions_for_intent(
         });
     }
     if candidates.is_empty() {
-        return (definitions.to_vec(), None);
+        return (Vec::new(), None);
     }
     let router = ToolRouter::new(descriptors);
     let req = ToolRouteRequest {
@@ -7731,23 +7801,40 @@ pub(crate) fn route_tool_definitions_for_intent(
         intent: if intent.trim().is_empty() { "general task".to_owned() } else { intent.to_owned() },
         candidate_tools: candidates.into_iter().take(64).collect(),
         profile_layers: None,
-        active_tools_cap: Some(cap.unwrap_or(12).clamp(8, 15)),
+        active_tools_cap: Some(effective_cap),
     };
     match router.route(&req, deny) {
         Ok(resp) => {
-            let mut active_defs = Vec::with_capacity(resp.active_tools.len());
+            let mut active_defs = Vec::with_capacity(resp.active_tools.len().min(effective_cap as usize));
             for name in &resp.active_tools {
+                if deny_set.contains(name.as_str()) {
+                    continue;
+                }
                 if let Some(def) = by_name.get(name) {
                     active_defs.push(def.clone());
+                    if active_defs.len() >= effective_cap as usize {
+                        break;
+                    }
                 }
             }
-            // Record deterministic prefix stability through lyon-ai KvCachePrefixGuard.
-            let schemas = active_defs.iter().filter_map(|d| d["function"]["name"].as_str().map(|n| (n.to_owned(), d.clone())));
-            let guard = lyon_ai::KvCachePrefixGuard::freeze("", schemas, "");
-            let _ = guard.prefix_hash();
             (active_defs, Some(resp))
         }
-        Err(_) => (definitions.to_vec(), None),
+        Err(_) => {
+            // Fail closed: keep only non-denied safe read-only core tools within the schema ceiling.
+            let mut safe_fallback: Vec<(String, Value)> = by_name
+                .into_iter()
+                .filter(|(name, _)| !deny_set.contains(name.as_str()))
+                .filter(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "read_file" | "list_dir" | "find_files" | "grep_search" | "glob" | "grep" | "update_tasks"
+                    )
+                })
+                .collect();
+            safe_fallback.sort_by(|a, b| a.0.cmp(&b.0));
+            safe_fallback.truncate(effective_cap as usize);
+            (safe_fallback.into_iter().map(|(_, v)| v).collect(), None)
+        }
     }
 }
 

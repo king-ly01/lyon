@@ -1,5 +1,6 @@
 use lyon_contracts::{validate, validate_envelope, ContractEnvelope};
-use lyon_core::plugin_runtime::{pin_entry, verify_lockfile, OutOfProcPluginHost};
+use lyon_core::plugin_runtime::{pin_entry, verify_lockfile, verify_plugin_lock, OutOfProcPluginHost};
+use lyon_core::tool_router::EffectTracker;
 use lyon_core::tool_router::ToolRouter;
 use lyon_protocol::acp_jsonrpc::{
     AnswerCommand, ApproveCommand, CancelCommand, FollowUpCommand, RewindCommand, SteerCommand,
@@ -352,4 +353,185 @@ for line in sys.stdin:
         host.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     });
+}
+
+#[test]
+fn p1_r2_replay_golden_fixtures_through_production_components() {
+    let root = golden_root();
+    let mut server = AcpServer::new(LiveHandler::new());
+
+    let cmd_method = |ty: &str| -> Option<&'static str> {
+        match ty {
+            "SubmitCommand" => Some(METHOD_PROMPT),
+            "SteerCommand" => Some(METHOD_STEER),
+            "FollowUpCommand" => Some(METHOD_FOLLOWUP),
+            "ApproveCommand" => Some(METHOD_APPROVE),
+            "AnswerCommand" => Some(METHOD_ANSWER),
+            "CancelCommand" => Some(METHOD_CANCEL),
+            "RewindCommand" => Some(METHOD_REWIND),
+            _ => None,
+        }
+    };
+
+    let mut replayed_valid = 0usize;
+    for entry in std::fs::read_dir(root.join("valid")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let env: ContractEnvelope = serde_json::from_str(&raw).unwrap();
+        match (env.contract.as_str(), env.type_name.as_str()) {
+            ("acp_jsonrpc", "Request") => {
+                let out = server.handle_value(env.payload.clone());
+                let resp = out.response.expect("valid Request must produce Response");
+                assert!(resp.error.is_none(), "valid Request fixture {name} errored: {resp:?}");
+                validate("acp_jsonrpc", "Response", &serde_json::to_value(&resp).unwrap()).unwrap();
+                replayed_valid += 1;
+            }
+            ("acp_jsonrpc", ty) if cmd_method(ty).is_some() => {
+                let method = cmd_method(ty).unwrap();
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("gv_{replayed_valid}"),
+                    "method": method,
+                    "params": env.payload,
+                });
+                let out = server.handle_value(req);
+                let resp = out.response.expect("valid command must produce Response");
+                assert!(resp.error.is_none(), "valid command fixture {name} errored: {resp:?}");
+                validate("acp_jsonrpc", "Response", &serde_json::to_value(&resp).unwrap()).unwrap();
+                replayed_valid += 1;
+            }
+            ("tool_router", "ToolRouteRequest") => {
+                let req: ToolRouteRequest = serde_json::from_value(env.payload.clone()).unwrap();
+                // Build router covering all candidate tools in the fixture so production routing runs end-to-end.
+                let descriptors: Vec<ToolDescriptor> = req
+                    .candidate_tools
+                    .iter()
+                    .map(|n| ToolDescriptor {
+                        name: n.clone(),
+                        cluster: ToolCluster::Codeintel,
+                        description: Some(format!("fixture tool {n}")),
+                        risk: RiskLevel::SafeRead,
+                        cost_ms: 5,
+                        input_schema: None,
+                        requires_approval: Some(false),
+                        plugin: None,
+                    })
+                    .collect();
+                let router = ToolRouter::new(descriptors);
+                let res = router.route(&req, &[]);
+                // Enterprise profile layers fail closed in Personal edition; personal requests must succeed.
+                let has_enterprise_layer = req
+                    .profile_layers
+                    .as_ref()
+                    .is_some_and(|l| l.iter().any(|p| *p != lyon_contracts::tool_router::ProfileLayer::Personal));
+                if has_enterprise_layer {
+                    assert!(res.is_err(), "Personal ToolRouter must reject enterprise profile_layers in {name}");
+                } else {
+                    let resp = res.unwrap_or_else(|e| panic!("valid ToolRouteRequest {name} failed: {e}"));
+                    validate("tool_router", "ToolRouteResponse", &serde_json::to_value(&resp).unwrap()).unwrap();
+                }
+                replayed_valid += 1;
+            }
+            ("plugins", "PluginLockfile") => {
+                let lf: PluginLockfile = serde_json::from_value(env.payload.clone()).unwrap();
+                verify_lockfile(&lf)
+                    .unwrap_or_else(|e| panic!("valid PluginLockfile fixture {name} rejected: {e}"));
+                replayed_valid += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(replayed_valid >= 10, "expected >=10 valid golden fixtures replayed through production, got {replayed_valid}");
+
+    let mut replayed_invalid = 0usize;
+    for entry in std::fs::read_dir(root.join("invalid")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let Ok(env) = serde_json::from_str::<ContractEnvelope>(&raw) else {
+            continue;
+        };
+        match (env.contract.as_str(), env.type_name.as_str()) {
+            ("acp_jsonrpc", "Request") => {
+                let out = server.handle_value(env.payload.clone());
+                let resp = out.response.expect("invalid Request must return JSON-RPC error response");
+                assert!(resp.error.is_some(), "invalid Request fixture {name} unexpectedly succeeded");
+                replayed_invalid += 1;
+            }
+            ("acp_jsonrpc", ty) if cmd_method(ty).is_some() => {
+                let method = cmd_method(ty).unwrap();
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("gi_{replayed_invalid}"),
+                    "method": method,
+                    "params": env.payload,
+                });
+                let out = server.handle_value(req);
+                let resp = out.response.expect("invalid command must return JSON-RPC error response");
+                assert!(resp.error.is_some(), "invalid command fixture {name} unexpectedly succeeded");
+                replayed_invalid += 1;
+            }
+            ("tool_router", "ToolRouteRequest") => {
+                if let Ok(req) = serde_json::from_value::<ToolRouteRequest>(env.payload.clone()) {
+                    let router = ToolRouter::new(Vec::new());
+                    assert!(
+                        router.route(&req, &[]).is_err(),
+                        "invalid ToolRouteRequest fixture {name} unexpectedly succeeded"
+                    );
+                }
+                replayed_invalid += 1;
+            }
+            ("plugins", "PluginLockfile") => {
+                if let Ok(lf) = serde_json::from_value::<PluginLockfile>(env.payload.clone()) {
+                    assert!(
+                        verify_lockfile(&lf).is_err(),
+                        "invalid PluginLockfile fixture {name} unexpectedly succeeded"
+                    );
+                }
+                replayed_invalid += 1;
+            }
+            ("plugins", "PluginLockEntry") => {
+                if let Ok(entry) = serde_json::from_value::<lyon_protocol::plugins::PluginLockEntry>(env.payload.clone()) {
+                    assert!(
+                        verify_plugin_lock(&entry, Path::new("/nonexistent")).is_err(),
+                        "invalid PluginLockEntry fixture {name} unexpectedly succeeded"
+                    );
+                }
+                replayed_invalid += 1;
+            }
+            ("tool_router", "EffectRegistration") => {
+                if let Ok(eff) = serde_json::from_value::<lyon_protocol::tool_router::EffectRegistration>(env.payload.clone()) {
+                    let mut tracker = EffectTracker::new();
+                    assert!(
+                        tracker.register(eff).is_err(),
+                        "invalid EffectRegistration fixture {name} unexpectedly succeeded"
+                    );
+                }
+                replayed_invalid += 1;
+            }
+            ("acp_jsonrpc", "Response") => {
+                assert!(
+                    !matches!(lyon_protocol::validate_acp_frame(&env.payload), Ok(AcpFrame::Response(_))),
+                    "invalid ACP Response fixture {name} unexpectedly validated as Response"
+                );
+                replayed_invalid += 1;
+            }
+            ("acp_jsonrpc", "Notification") => {
+                assert!(
+                    !matches!(lyon_protocol::validate_acp_frame(&env.payload), Ok(AcpFrame::Notification(_))),
+                    "invalid ACP Notification fixture {name} unexpectedly validated as Notification"
+                );
+                replayed_invalid += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(replayed_invalid >= 6, "expected >=6 invalid golden fixtures rejected by production, got {replayed_invalid}");
 }

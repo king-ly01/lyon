@@ -13,7 +13,7 @@ use serde_json::Value;
 pub const DEFAULT_ACTIVE_TOOLS_CAP: u32 = 12;
 
 /// Core file/shell tools that are always worth keeping when they are candidates.
-pub const CORE_BASELINE_TOOLS: &[&str] = &["read_file", "edit_file", "write_file", "shell", "glob", "grep", "update_tasks"];
+pub const CORE_BASELINE_TOOLS: &[&str] = &["read_file", "edit_file", "write_file", "shell", "glob", "grep", "grep_search", "find_files", "list_dir", "update_tasks", "read_tool_output", "web_fetch", "remember"];
 
 /// Intent keywords that pull a cluster in. Checked as lowercase substring matches on the intent.
 fn cluster_keywords(c: ToolCluster) -> &'static [&'static str] {
@@ -63,6 +63,9 @@ pub fn score_tool(name: &str, cluster: Option<ToolCluster>, intent_lower: &str) 
         if name_tokens.iter().any(|t| t.len() >= 3 && intent_lower.contains(t)) {
             score += 4;
         }
+    }
+    if name.starts_with("mcp__") || name == "load_mcp_tools" {
+        score += 2;
     }
     if CORE_BASELINE_TOOLS.contains(&name) {
         score += 1;
@@ -192,16 +195,41 @@ impl ToolRouter {
 
 // --------------------------------------------------------------------------- effects
 
-/// Tracks side effects opened during a turn; every effect must be released with zero residue.
-#[derive(Debug, Default)]
+/// Verified cleanup callback executed during sealed unwinding.
+pub type EffectCleanupFn = Box<dyn FnOnce() -> Result<String, String> + Send>;
+
+struct OpenEffect {
+    registration: EffectRegistration,
+    cleanup: Option<EffectCleanupFn>,
+}
+
+/// Summary produced by [`EffectTracker::seal_and_unwind`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnwindReport {
+    pub released: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl UnwindReport {
+    pub fn zero_residue(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// Tracks open effects for a turn with strict uniqueness, sealed unwinding, and verified cleanup.
+#[derive(Default)]
 pub struct EffectTracker {
-    open: BTreeMap<String, EffectRegistration>,
+    open: BTreeMap<String, OpenEffect>,
+    order: Vec<String>,
     released: Vec<EffectRegistration>,
+    sealed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectError {
     Unknown(String),
+    Duplicate(String),
+    Sealed,
     AlreadyReleased(String),
     Invalid(Violation),
     Residue(String),
@@ -211,6 +239,8 @@ impl std::fmt::Display for EffectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown effect {id}"),
+            Self::Duplicate(id) => write!(f, "duplicate effect {id}"),
+            Self::Sealed => write!(f, "effect tracker is sealed; no new effects allowed"),
             Self::AlreadyReleased(id) => write!(f, "effect {id} already released"),
             Self::Invalid(v) => write!(f, "invalid EffectRegistration: {} ({})", v.detail, v.code),
             Self::Residue(msg) => write!(f, "effect left residue: {msg}"),
@@ -225,20 +255,53 @@ impl EffectTracker {
         Self::default()
     }
 
-    /// Register an effect; the registration must already be contract-valid.
-    pub fn register(&mut self, effect: EffectRegistration) -> Result<(), EffectError> {
-        validate("tool_router", "EffectRegistration", &serde_json::to_value(&effect).expect("effect serializes"))
-            .map_err(EffectError::Invalid)?;
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    pub fn register_with_cleanup(
+        &mut self,
+        effect: EffectRegistration,
+        cleanup: Option<EffectCleanupFn>,
+    ) -> Result<(), EffectError> {
+        if self.sealed {
+            return Err(EffectError::Sealed);
+        }
+        validate(
+            "tool_router",
+            "EffectRegistration",
+            &serde_json::to_value(&effect).expect("effect serializes"),
+        )
+        .map_err(EffectError::Invalid)?;
         if effect.released == Some(true) {
             return Err(EffectError::AlreadyReleased(effect.effect_id));
         }
-        self.open.insert(effect.effect_id.clone(), effect);
+        if self.open.contains_key(&effect.effect_id)
+            || self.released.iter().any(|e| e.effect_id == effect.effect_id)
+        {
+            return Err(EffectError::Duplicate(effect.effect_id));
+        }
+        let id = effect.effect_id.clone();
+        self.order.push(id.clone());
+        self.open.insert(
+            id,
+            OpenEffect {
+                registration: effect,
+                cleanup,
+            },
+        );
         Ok(())
     }
 
-    /// Release an effect only when `residue_check` proves nothing is left behind. The released
-    /// registration (with the residue check recorded) is what gets validated against the contract.
-    pub fn release(&mut self, id: &str, residue_check: &str) -> Result<EffectRegistration, EffectError> {
+    pub fn register(&mut self, effect: EffectRegistration) -> Result<(), EffectError> {
+        self.register_with_cleanup(effect, None)
+    }
+
+    pub fn release_with_verifier(
+        &mut self,
+        id: &str,
+        verifier: impl FnOnce() -> Result<String, String>,
+    ) -> Result<EffectRegistration, EffectError> {
         if !self.open.contains_key(id) {
             return Err(if self.released.iter().any(|e| e.effect_id == id) {
                 EffectError::AlreadyReleased(id.to_string())
@@ -246,37 +309,111 @@ impl EffectTracker {
                 EffectError::Unknown(id.to_string())
             });
         }
-        let mut effect = self.open.remove(id).ok_or_else(|| EffectError::Unknown(id.to_string()))?;
-        if residue_check.trim().is_empty() {
-            // Put it back: a release without evidence is not a release.
-            self.open.insert(id.to_string(), effect);
-            return Err(EffectError::Residue("residue_check must not be empty".into()));
+        let evidence = verifier().map_err(EffectError::Residue)?;
+        if evidence.trim().is_empty() {
+            return Err(EffectError::Residue("verifier returned empty residue evidence".into()));
         }
-        effect.released = Some(true);
-        effect.residue_check = Some(residue_check.to_string());
-        validate("tool_router", "EffectRegistration", &serde_json::to_value(&effect).expect("effect serializes"))
-            .map_err(|e| {
-                self.open.insert(id.to_string(), EffectRegistration { released: Some(false), residue_check: None, ..effect.clone() });
-                EffectError::Invalid(e)
-            })?;
-        self.released.push(effect.clone());
-        Ok(effect)
+        let mut open_entry = self.open.remove(id).ok_or_else(|| EffectError::Unknown(id.to_string()))?;
+        open_entry.registration.released = Some(true);
+        open_entry.registration.residue_check = Some(evidence);
+        if let Err(e) = validate(
+            "tool_router",
+            "EffectRegistration",
+            &serde_json::to_value(&open_entry.registration).expect("effect serializes"),
+        ) {
+            open_entry.registration.released = Some(false);
+            open_entry.registration.residue_check = None;
+            self.open.insert(id.to_string(), open_entry);
+            return Err(EffectError::Invalid(e));
+        }
+        self.released.push(open_entry.registration.clone());
+        Ok(open_entry.registration)
     }
 
-    pub fn open(&self) -> impl Iterator<Item = &EffectRegistration> {
-        self.open.values()
+    pub fn release(&mut self, id: &str, residue_check: &str) -> Result<EffectRegistration, EffectError> {
+        let check = residue_check.to_owned();
+        self.release_with_verifier(id, move || {
+            if check.trim().is_empty() {
+                Err("residue_check must not be empty".to_owned())
+            } else {
+                Ok(check)
+            }
+        })
+    }
+
+    pub fn seal_and_unwind(&mut self) -> UnwindReport {
+        self.sealed = true;
+        let mut report = UnwindReport::default();
+        let ids: Vec<String> = self.order.iter().rev().cloned().collect();
+        for id in ids {
+            let Some(mut entry) = self.open.remove(&id) else {
+                continue;
+            };
+            let cleanup_res = match entry.cleanup.take() {
+                Some(f) => f(),
+                None => Err("no verified cleanup closure registered".to_owned()),
+            };
+            match cleanup_res {
+                Ok(evidence) if !evidence.trim().is_empty() => {
+                    entry.registration.released = Some(true);
+                    entry.registration.residue_check = Some(evidence);
+                    match validate(
+                        "tool_router",
+                        "EffectRegistration",
+                        &serde_json::to_value(&entry.registration).expect("effect serializes"),
+                    ) {
+                        Ok(()) => {
+                            self.released.push(entry.registration);
+                            report.released.push(id);
+                        }
+                        Err(e) => {
+                            entry.registration.released = Some(false);
+                            entry.registration.residue_check = None;
+                            self.open.insert(id.clone(), entry);
+                            report.failed.push((id, e.to_string()));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    self.open.insert(id.clone(), entry);
+                    report.failed.push((id, "cleanup returned empty evidence".to_owned()));
+                }
+                Err(err) => {
+                    self.open.insert(id.clone(), entry);
+                    report.failed.push((id, err));
+                }
+            }
+        }
+        report
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.open.len()
+    }
+
+    pub fn open_ids(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|id| self.open.contains_key(*id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn all_released(&self) -> bool {
+        self.open.is_empty()
     }
 
     pub fn released(&self) -> &[EffectRegistration] {
         &self.released
     }
 
-    pub fn open_ids(&self) -> Vec<String> {
-        self.open.keys().cloned().collect()
-    }
-
-    pub fn all_released(&self) -> bool {
-        self.open.is_empty()
+    pub fn assert_zero_residue(&self) -> Result<(), EffectError> {
+        if self.open.is_empty() {
+            Ok(())
+        } else {
+            let ids: Vec<&str> = self.open.keys().map(String::as_str).collect();
+            Err(EffectError::Residue(format!("unreleased effects: {}", ids.join(", "))))
+        }
     }
 }
 
@@ -455,5 +592,57 @@ mod tests {
         for e in t.released() {
             validate("tool_router", "EffectRegistration", &serde_json::to_value(e).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn effect_tracker_rejects_duplicates_seals_and_retains_failed_cleanups() {
+        let mut tracker = EffectTracker::new();
+        let eff1 = EffectRegistration {
+            effect_id: "eff_dup".into(),
+            turn_id: "t1".into(),
+            kind: "temp_file".into(),
+            release_fn: "unlink".into(),
+            tool_name: None,
+            released: Some(false),
+            residue_check: None,
+            opened_at_ms: Some(1),
+        };
+        tracker.register_with_cleanup(eff1.clone(), Some(Box::new(|| Ok("unlinked verified".into())))).unwrap();
+        assert!(matches!(tracker.register(eff1), Err(EffectError::Duplicate(_))));
+
+        let eff2 = EffectRegistration {
+            effect_id: "eff_fail".into(),
+            turn_id: "t1".into(),
+            kind: "process".into(),
+            release_fn: "kill_pgid".into(),
+            tool_name: None,
+            released: Some(false),
+            residue_check: None,
+            opened_at_ms: Some(1),
+        };
+        tracker.register_with_cleanup(eff2, Some(Box::new(|| Err("EPERM".into())))).unwrap();
+
+        let report = tracker.seal_and_unwind();
+        assert!(tracker.is_sealed());
+        assert!(!report.zero_residue());
+        assert_eq!(report.released, vec!["eff_dup".to_owned()]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "eff_fail");
+        assert_eq!(tracker.open_count(), 1);
+
+        let late = EffectRegistration {
+            effect_id: "eff_late".into(),
+            turn_id: "t1".into(),
+            kind: "temp_file".into(),
+            release_fn: "unlink".into(),
+            tool_name: None,
+            released: Some(false),
+            residue_check: None,
+            opened_at_ms: Some(1),
+        };
+        assert!(matches!(tracker.register(late), Err(EffectError::Sealed)));
+
+        tracker.release_with_verifier("eff_fail", || Ok("pid reaped".into())).unwrap();
+        assert!(tracker.assert_zero_residue().is_ok());
     }
 }

@@ -1,3 +1,4 @@
+mod acp;
 mod agents;
 mod agent_routing;
 mod scheduler;
@@ -1228,7 +1229,7 @@ fn run() -> Result<()> {
     crate::i18n::set(crate::i18n::startup());
     let mut args = Args::parse();
     if args.acp {
-        return run_acp_stdio();
+        return run_acp_stdio(&args);
     }
     if let Some(cluster::Cluster::Install { dir, skip_voice }) = args.cluster.as_ref() {
         let dir = dir.clone().unwrap_or_else(update::default_install_dir);
@@ -2497,83 +2498,23 @@ fn permissions(s: &Settings) -> String {
 }
 
 
-struct LyonAcpHandler {
-    router: lyon_core::tool_router::ToolRouter,
-}
-
-impl LyonAcpHandler {
-    fn new() -> Self {
-        use lyon_contracts::desktop::RiskLevel;
-        use lyon_contracts::tool_router::{ToolCluster, ToolDescriptor};
-        let defaults = [
-            ("read_file", ToolCluster::Codeintel, RiskLevel::SafeRead),
-            ("edit_file", ToolCluster::Codeintel, RiskLevel::ReversibleUi),
-            ("write_file", ToolCluster::Codeintel, RiskLevel::ReversibleUi),
-            ("grep_search", ToolCluster::Codeintel, RiskLevel::SafeRead),
-            ("find_files", ToolCluster::Codeintel, RiskLevel::SafeRead),
-            ("list_dir", ToolCluster::Codeintel, RiskLevel::SafeRead),
-            ("shell", ToolCluster::SystemDocs, RiskLevel::IrreversibleCommit),
-            ("update_tasks", ToolCluster::SystemDocs, RiskLevel::SafeRead),
-            ("desktop_observe", ToolCluster::Desktop, RiskLevel::SafeRead),
-            ("desktop_act", ToolCluster::Desktop, RiskLevel::IrreversibleCommit),
-            ("browser", ToolCluster::Browser, RiskLevel::SafeRead),
-            ("web_search", ToolCluster::Browser, RiskLevel::SafeRead),
-        ];
-        let descriptors = defaults
-            .into_iter()
-            .map(|(name, cluster, risk)| ToolDescriptor {
-                name: name.to_owned(),
-                cluster,
-                description: Some(format!("lyon built-in tool {name}")),
-                risk,
-                cost_ms: 10,
-                input_schema: None,
-                requires_approval: Some(matches!(risk, RiskLevel::IrreversibleCommit)),
-                plugin: None,
-            })
-            .collect();
-        Self {
-            router: lyon_core::tool_router::ToolRouter::new(descriptors),
+fn run_acp_stdio(args: &Args) -> Result<()> {
+    let db_path = match args.db.clone().or_else(|| args.store.clone()) {
+        Some(path) => path,
+        None => {
+            let dir = platform::data_root()?;
+            std::fs::create_dir_all(&dir)?;
+            dir.join("sessions.db")
         }
-    }
-}
-
-impl lyon_server::SessionHandler for LyonAcpHandler {
-    fn submit(
-        &mut self,
-        cmd: lyon_protocol::acp_jsonrpc::SubmitCommand,
-    ) -> std::result::Result<serde_json::Value, lyon_server::RpcError> {
-        Ok(serde_json::json!({
-            "accepted": true,
-            "session_id": cmd.session_id,
-            "turn_id": format!("turn_{}", engine::next_attempt()),
-        }))
-    }
-
-    fn tools_route(
-        &mut self,
-        req: lyon_protocol::tool_router::ToolRouteRequest,
-    ) -> std::result::Result<lyon_protocol::tool_router::ToolRouteResponse, lyon_server::RpcError> {
-        lyon_server::route_tools(&self.router, &req, &[])
-    }
-
-    fn plugins_list(&mut self) -> std::result::Result<serde_json::Value, lyon_server::RpcError> {
-        let names: Vec<String> = plugins::discover(|root| {
-            plugins::load_lockfile_strict(root)
-                .map(|lf| lf.plugins.keys().cloned().collect())
-                .unwrap_or_default()
-        });
-        Ok(serde_json::json!({ "plugins": names }))
-    }
-}
-
-fn run_acp_stdio() -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let mut server = lyon_server::AcpServer::new(LyonAcpHandler::new());
-    rt.block_on(server.run_stdio())
-        .map_err(|e| format!("acp server error: {e}").into())
+    };
+    let model = if args.base_url.is_some() || args.model.is_some() || args.profile.is_some() {
+        selected_model(args)?
+    } else {
+        None
+    };
+    let change = permission_cli(args);
+    let perms = permissions::Permissions::default().apply(&change);
+    acp::run_stdio(db_path, model, perms)
 }
 
 fn main() {

@@ -8802,3 +8802,94 @@ fn p1_tool_router_routes_large_toolset_to_8_15_with_stable_kv_prefix() {
     );
     assert_eq!(g1.prefix_hash(), g2.prefix_hash());
 }
+
+#[test]
+fn p1_r2_tool_router_fails_closed_and_kv_cache_guard_persists() {
+    // 1. All-denied toolset must fail closed and return empty (never restoring denied tools).
+    let defs: Vec<Value> = ["shell", "desktop_act", "write_file"]
+        .into_iter()
+        .map(|name| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": format!("tool {name}"),
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })
+        })
+        .collect();
+    let deny = vec!["shell".into(), "desktop_act".into(), "write_file".into()];
+    let (routed, resp) = route_tool_definitions_for_intent(&defs, "t_deny", "run shell", &deny, Some(12));
+    assert!(resp.is_none());
+    assert!(routed.is_empty(), "all-denied set must return empty, got {}", routed.len());
+
+    // 2. Medium toolset (18 tools, previously bypassed by >30) must be strictly capped <= 15
+    //    and never include denied tools.
+    let defs18: Vec<Value> = (0..18)
+        .map(|i| {
+            let name = match i {
+                0 => "read_file".to_owned(),
+                1 => "edit_file".to_owned(),
+                2 => "write_file".to_owned(),
+                3 => "shell".to_owned(),
+                4 => "desktop_act".to_owned(),
+                5 => "grep_search".to_owned(),
+                6 => "find_files".to_owned(),
+                7 => "list_dir".to_owned(),
+                8 => "update_tasks".to_owned(),
+                9 => "orchestrate".to_owned(),
+                _ => format!("extra_tool_{i}"),
+            };
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": format!("tool {name}"),
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })
+        })
+        .collect();
+    let (routed18, resp18) = route_tool_definitions_for_intent(
+        &defs18,
+        "t_18",
+        "search code and orchestrate delegate",
+        &["desktop_act".into()],
+        Some(15),
+    );
+    assert!(resp18.is_some());
+    assert!(routed18.len() <= 15, "18-tool set must be capped <=15, got {}", routed18.len());
+    assert!(!routed18.iter().any(|d| d["function"]["name"] == "desktop_act"));
+
+    // 3. Persistent KvCachePrefixGuard across multiple turns on EngineInner.
+    let dir = std::env::temp_dir().join(format!("lyon_p1_r2_kv_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("kv.db")).unwrap();
+    let model = Model::new("http://127.0.0.1:9/v1", None, "test-model").unwrap();
+    let engine = Engine::new(model, store, None, 2).unwrap();
+    let (h1, hits1, total1, rate1) = engine.record_kv_cache_prefix(
+        "sess_kv",
+        "sys prompt",
+        &routed18,
+        "test-model",
+        &[json!({"role": "user", "content": "turn 1"})],
+    );
+    let (h2, hits2, total2, rate2) = engine.record_kv_cache_prefix(
+        "sess_kv",
+        "sys prompt",
+        &routed18,
+        "test-model",
+        &[json!({"role": "user", "content": "turn 2"})],
+    );
+    assert_eq!(h1, h2);
+    assert_eq!((hits1, total1), (0, 1));
+    assert_eq!(rate1, 0.0);
+    assert_eq!((hits2, total2), (1, 2));
+    assert!(rate2 >= 0.5);
+    let stats = engine.kv_cache_stats("sess_kv").expect("persistent kv guard");
+    assert_eq!(stats.0, h1);
+    assert_eq!(stats.1, 1);
+    assert_eq!(stats.2, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
