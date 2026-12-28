@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex, Notify};
-use tokio::time::{timeout, timeout_at};
+use tokio::time::timeout_at;
 
 use crate::repomap::SourceLang;
 use crate::uri::{path_to_file_uri, read_confined_file_bytes, resolve_confined_path};
@@ -639,13 +639,18 @@ impl Drop for WinJobGuard {
     }
 }
 
-async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Duration) -> io::Result<()> {
+async fn kill_and_reap(
+    child: &mut Child,
+    pgid: Option<u32>,
+    reap_deadline: Instant,
+) -> io::Result<()> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut first_err: Option<io::Error> = None;
     #[cfg(unix)]
     if let Some(pg) = pgid.or_else(|| child.id()) {
         let _ = signal_pgid(pg, libc::SIGTERM);
-        if timeout(Duration::from_millis(200), child.wait())
+        let sigterm_dl = (Instant::now() + Duration::from_millis(200)).min(reap_deadline);
+        if timeout_at(tokio::time::Instant::from_std(sigterm_dl), child.wait())
             .await
             .is_ok_and(|r| r.is_ok())
         {
@@ -659,7 +664,7 @@ async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Durati
     let _ = pgid;
 
     let _ = child.start_kill();
-    match timeout(reap_budget, child.wait()).await {
+    match timeout_at(tokio::time::Instant::from_std(reap_deadline), child.wait()).await {
         Ok(Ok(_)) => match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1075,17 +1080,19 @@ impl LspClient {
         Vec::new()
     }
 
-    async fn graceful_exit(&self) {
-        let now = Instant::now();
-        let _ = self
-            .request_until("shutdown", Value::Null, now + Duration::from_millis(150))
-            .await;
-        let _ = self
-            .notify_until("exit", Value::Null, Instant::now() + Duration::from_millis(100))
-            .await;
+    async fn graceful_exit(&self, abs_deadline: Option<Instant>) {
+        let cap = |ms: u64| {
+            let rel = Instant::now() + Duration::from_millis(ms);
+            abs_deadline.map(|dl| dl.min(rel)).unwrap_or(rel)
+        };
+        let _ = self.request_until("shutdown", Value::Null, cap(150)).await;
+        let _ = self.notify_until("exit", Value::Null, cap(100)).await;
         self.closed.store(true, Ordering::Release);
-        if let Some(h) = self.reader_task.lock().await.take() {
-            h.abort();
+        let lock_dl = tokio::time::Instant::from_std(cap(50));
+        if let Ok(mut guard) = timeout_at(lock_dl, self.reader_task.lock()).await {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
         }
     }
 }
@@ -1156,17 +1163,21 @@ impl ServerSlot {
 
     /// Runs cleanup ONLY if `self.generation == expected_gen` so an asynchronous background reap
     /// can never clobber a newer server generation.
-    async fn cleanup_if_generation(&mut self, expected_gen: u64) -> io::Result<()> {
+    async fn cleanup_if_generation(
+        &mut self,
+        expected_gen: u64,
+        abs_deadline: Option<Instant>,
+    ) -> io::Result<()> {
         if self.generation != expected_gen {
             return Ok(());
         }
-        self.cleanup().await
+        self.cleanup(abs_deadline).await
     }
 
-    async fn cleanup(&mut self) -> io::Result<()> {
+    async fn cleanup(&mut self, abs_deadline: Option<Instant>) -> io::Result<()> {
         self.initialized = false;
         if let Some(client) = self.client.take() {
-            client.graceful_exit().await;
+            client.graceful_exit(abs_deadline).await;
         }
         let mut errors = Vec::<String>::new();
 
@@ -1183,8 +1194,13 @@ impl ServerSlot {
         #[cfg(not(unix))]
         let pgid_opt: Option<u32> = None;
 
+        let default_reap_dl = Instant::now() + Duration::from_secs(2);
+        let reap_dl = abs_deadline
+            .map(|dl| dl.min(default_reap_dl))
+            .unwrap_or(default_reap_dl);
+
         if let Some(child) = self.child.as_mut() {
-            match kill_and_reap(child, pgid_opt, Duration::from_secs(2)).await {
+            match kill_and_reap(child, pgid_opt, reap_dl).await {
                 Ok(()) => {
                     self.child = None;
                     #[cfg(unix)]
@@ -1290,7 +1306,7 @@ impl LspPool {
             if guard.client.is_some()
                 && now.saturating_duration_since(guard.last_used) >= self.config.idle_timeout
             {
-                if guard.cleanup().await.is_ok() {
+                if guard.cleanup(None).await.is_ok() {
                     reaped += 1;
                 }
             }
@@ -1304,7 +1320,7 @@ impl LspPool {
         let mut errs = Vec::new();
         for slot in slots {
             let mut guard = slot.lock().await;
-            if let Err(e) = guard.cleanup().await {
+            if let Err(e) = guard.cleanup(None).await {
                 errs.push(e.to_string());
             }
         }
@@ -1390,7 +1406,7 @@ impl LspPool {
         if slot.client.is_some() || slot.has_unreaped_process() {
             if let Some(dl) = abs_deadline {
                 let _ = rem_or_timeout(Some(dl), "pending cleanup")?;
-                match timeout_at(tokio::time::Instant::from_std(dl), slot.cleanup()).await {
+                match timeout_at(tokio::time::Instant::from_std(dl), slot.cleanup(Some(dl))).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return Err(e),
                     Err(_) => {
@@ -1400,7 +1416,7 @@ impl LspPool {
                         let bg = Arc::clone(&slot_arc);
                         tokio::spawn(async move {
                             let mut g = bg.lock().await;
-                            let _ = g.cleanup_if_generation(dying_gen).await;
+                            let _ = g.cleanup_if_generation(dying_gen, None).await;
                         });
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -1409,7 +1425,7 @@ impl LspPool {
                     }
                 }
             } else {
-                slot.cleanup().await?;
+                slot.cleanup(None).await?;
             }
         }
         if slot.has_unreaped_process() {
@@ -1453,48 +1469,50 @@ impl LspPool {
 
         #[cfg(windows)]
         let win_job = {
-            let pid = match child.id() {
-                Some(p) => p,
-                None => {
-                    let e = io::Error::new(io::ErrorKind::Other, "missing Windows LSP pid");
-                    if let Err(re) = kill_and_reap(&mut child, None, Duration::from_secs(2)).await {
-                        slot.child = Some(child);
-                        slot.cleanup_pending = true;
-                        return Err(io::Error::new(e.kind(), format!("{e}; reap failed: {re}")));
-                    }
-                    return Err(e);
-                }
+            let attach_res: io::Result<WinJobGuard> = match child.id() {
+                Some(pid) => match WinJobGuard::attach(&child) {
+                    Ok(job) => match WinJobGuard::resume_process_threads(pid) {
+                        Ok(()) => Ok(job),
+                        Err(e) => {
+                            slot.job = Some(job);
+                            Err(e)
+                        }
+                    },
+                    Err(e) => Err(e),
+                },
+                None => Err(io::Error::new(io::ErrorKind::Other, "missing Windows LSP pid")),
             };
-            let mut job = match WinJobGuard::attach(&child) {
-                Ok(j) => j,
+            match attach_res {
+                Ok(job) => job,
                 Err(e) => {
-                    if let Err(re) = kill_and_reap(&mut child, None, Duration::from_secs(2)).await {
-                        slot.child = Some(child);
-                        slot.cleanup_pending = true;
-                        return Err(io::Error::new(e.kind(), format!("{e}; reap failed: {re}")));
+                    slot.generation = slot.generation.wrapping_add(1);
+                    slot.child = Some(child);
+                    if let Some(dl) = abs_deadline {
+                        let tok_dl = tokio::time::Instant::from_std(dl);
+                        if Instant::now() >= dl
+                            || timeout_at(tok_dl, slot.cleanup(Some(dl))).await.is_err()
+                        {
+                            let dying_gen = slot.generation;
+                            slot.cleanup_pending = true;
+                            drop(slot);
+                            let bg = Arc::clone(&slot_arc);
+                            tokio::spawn(async move {
+                                let mut g = bg.lock().await;
+                                let _ = g.cleanup_if_generation(dying_gen, None).await;
+                            });
+                            return Err(e);
+                        }
+                        return Err(e);
+                    }
+                    if let Err(ce) = slot.cleanup(None).await {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("{e}; Windows LSP cleanup failed: {ce}"),
+                        ));
                     }
                     return Err(e);
                 }
-            };
-            if let Err(e) = WinJobGuard::resume_process_threads(pid) {
-                let je = job.terminate_and_close().err();
-                let re = kill_and_reap(&mut child, None, Duration::from_secs(2)).await.err();
-                if je.is_some() || re.is_some() {
-                    if je.is_some() {
-                        slot.job = Some(job);
-                    }
-                    if re.is_some() {
-                        slot.child = Some(child);
-                    }
-                    slot.cleanup_pending = true;
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!("{e}; cleanup failed (job={je:?}, reap={re:?})"),
-                    ));
-                }
-                return Err(e);
             }
-            job
         };
 
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -1554,18 +1572,18 @@ impl LspPool {
                 {
                     if let Some(dl) = abs_deadline {
                         let tok_dl = tokio::time::Instant::from_std(dl);
-                        if Instant::now() >= dl || timeout_at(tok_dl, slot.cleanup()).await.is_err() {
+                        if Instant::now() >= dl || timeout_at(tok_dl, slot.cleanup(Some(dl))).await.is_err() {
                             let dying_gen = slot.generation;
                             slot.cleanup_pending = true;
                             drop(slot);
                             let bg = Arc::clone(&slot_arc);
                             tokio::spawn(async move {
                                 let mut g = bg.lock().await;
-                                let _ = g.cleanup_if_generation(dying_gen).await;
+                                let _ = g.cleanup_if_generation(dying_gen, None).await;
                             });
                             return Err(e);
                         }
-                    } else if let Err(ce) = slot.cleanup().await {
+                    } else if let Err(ce) = slot.cleanup(None).await {
                         return Err(io::Error::new(
                             e.kind(),
                             format!("{e}; LSP cleanup failed: {ce}"),
@@ -1587,11 +1605,11 @@ impl LspPool {
                         let bg = Arc::clone(&slot_arc);
                         tokio::spawn(async move {
                             let mut g = bg.lock().await;
-                            let _ = g.cleanup_if_generation(dying_gen).await;
+                            let _ = g.cleanup_if_generation(dying_gen, None).await;
                         });
                         return Err(e);
                     }
-                    match timeout_at(tok_dl, slot.cleanup()).await {
+                    match timeout_at(tok_dl, slot.cleanup(Some(dl))).await {
                         Ok(Ok(())) => Err(e),
                         Ok(Err(ce)) => Err(io::Error::new(
                             e.kind(),
@@ -1604,13 +1622,13 @@ impl LspPool {
                             let bg = Arc::clone(&slot_arc);
                             tokio::spawn(async move {
                                 let mut g = bg.lock().await;
-                                let _ = g.cleanup_if_generation(dying_gen).await;
+                                let _ = g.cleanup_if_generation(dying_gen, None).await;
                             });
                             Err(e)
                         }
                     }
                 } else {
-                    let cleanup_res = slot.cleanup().await;
+                    let cleanup_res = slot.cleanup(None).await;
                     if let Err(ce) = cleanup_res {
                         Err(io::Error::new(
                             e.kind(),
@@ -2177,11 +2195,11 @@ mod r2_hardening_tests {
         slot.generation = 2;
         slot.initialized = true;
         // Stale background cleanup task for generation 1 MUST be a strict no-op!
-        slot.cleanup_if_generation(1).await.unwrap();
+        slot.cleanup_if_generation(1, None).await.unwrap();
         assert_eq!(slot.generation, 2);
         assert!(slot.initialized, "stale-generation cleanup must never reset a newer slot");
         // Exact matching generation 2 cleans up cleanly.
-        slot.cleanup_if_generation(2).await.unwrap();
+        slot.cleanup_if_generation(2, None).await.unwrap();
         assert!(!slot.initialized);
     }
 }
