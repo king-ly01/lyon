@@ -79,6 +79,17 @@ impl Chat {
                 self.engine = self.engine.clone().options(&self.settings);
             }
             self.id = next;
+            self.start_wakeups();
+        }
+    }
+
+    /// Starts the wakeup ticker of the session now current (AGY-GAP-07): leaving the
+    /// previous session already stopped its own ticker through `clear_session_access`
+    /// or `clear_tasks`.
+    pub(crate) fn start_wakeups(&self) {
+        if let Some(id) = &self.id {
+            let _runtime = self.runtime.enter();
+            let _ = self.engine.start_wakeup_loop(id);
         }
     }
 }
@@ -1597,6 +1608,7 @@ fn run() -> Result<()> {
                     .create(&prompt.chars().take(60).collect::<String>()),
             )?);
         }
+        chat.start_wakeups();
         let id = chat.id.as_deref().unwrap_or_default();
         eprintln!(
             "{}",

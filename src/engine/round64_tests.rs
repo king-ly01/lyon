@@ -304,6 +304,197 @@ async fn r64_child_without_write(fixture: &mut Fixture, marker: &str) {
     child.answer(answer("audit ok"));
 }
 
+/// AGY-GAP-07: every `manage_task` the model may see advertises the mailbox actions
+/// with their parameters, and the delegated child's definition carries the mailbox
+/// contract alone, so a child is never handed task actions it has no session for.
+#[test]
+fn r64_manage_task_schemas_advertise_the_mailbox_actions() {
+    let actions = |definition: &Value| -> Vec<String> {
+        definition["function"]["parameters"]["properties"]["action"]["oneOf"]
+            .as_array()
+            .expect("action oneOf")
+            .iter()
+            .flat_map(|option| option["enum"].as_array().into_iter().flatten())
+            .filter_map(|a| a.as_str())
+            .map(str::to_owned)
+            .collect()
+    };
+    let properties = |definition: &Value| -> Vec<String> {
+        definition["function"]["parameters"]["properties"].as_object().expect("properties").keys().cloned().collect()
+    };
+    let mailbox = ["send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"];
+    for full in [true, false] {
+        let definition = delegation::manage_task_definition(full);
+        let advertised = actions(&definition);
+        for action in mailbox {
+            assert!(advertised.iter().any(|a| a == action), "{full}: {action} missing from {advertised:?}");
+        }
+        assert!(advertised.contains(&"subagents".to_owned()), "{full}: the record listing stays");
+        assert_eq!(advertised.contains(&"kill".to_owned()), full, "{full}: task actions only in the full definition");
+        let props = properties(&definition);
+        for name in ["to", "body", "message_id", "at_ms", "delay_ms", "every_ms", "reason", "wakeup_id"] {
+            assert!(props.iter().any(|p| p == name), "{full}: {name} missing from {props:?}");
+        }
+        assert!(definition["function"]["description"].as_str().unwrap().contains("mailbox"), "{full}: the description names the mailbox");
+        assert_eq!(definition["function"]["parameters"]["additionalProperties"], json!(false));
+    }
+    let child = delegation::mailbox_definition();
+    let advertised = actions(&child);
+    assert_eq!(advertised, mailbox.map(str::to_owned), "the child sees the mailbox contract alone");
+    assert_eq!(child["function"]["name"], json!("manage_task"), "the same tool name as the parent");
+    let props = properties(&child);
+    assert!(props.iter().all(|p| !matches!(p.as_str(), "task_id" | "timeout_secs" | "path" | "sha256" | "checks")), "{props:?}");
+}
+
+/// AGY-GAP-07 end to end: a delegated child reaches the parent's session mailbox with
+/// `manage_task`, its message is delivered to the parent, and the child's read does not
+/// consume the parent's alarm: the parent's wakeup fires on the parent's own read.
+#[tokio::test]
+async fn r64_delegated_child_reaches_the_session_mailbox_without_consuming_the_parents_wakeup() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::r64_delegated_child_reaches_the_session_mailbox_without_consuming_the_parents_wakeup").await else { return Ok(()) };
+    let repo = r39_git_repo(&fixture.root)?;
+    let (tx, mut rx) = mpsc::channel(4);
+    let engine = r64_interactive_engine(&fixture, &repo, tx, Level::Ask, Level::Ask)?;
+    let id = fixture.store.create("mailbox").await?;
+    let task = start(&engine, &id, "check with a child");
+    let parent = fixture.request().await;
+    assert!(r64_tools(&parent).contains(&"manage_task".to_owned()), "the parent advertises manage_task: {:?}", r64_tools(&parent));
+    parent.answer(call_as("w", "manage_task", json!({"action":"schedule_wakeup","delay_ms":0,"reason":"parent alarm"})));
+    let parent = fixture.request().await;
+    let scheduled_text = r39_tool_text(&parent.body, "w");
+    let scheduled: Value = serde_json::from_str(&scheduled_text).unwrap_or_else(|e| panic!("schedule_wakeup answers JSON, got {scheduled_text:?}: {e}"));
+    assert_eq!(scheduled["peer"], json!("parent"), "{scheduled}");
+    assert_eq!(scheduled["action"], json!("schedule_wakeup"), "{scheduled}");
+    let alarm = scheduled["wakeup_id"].as_str().expect("wakeup id").to_owned();
+    parent.answer(call_as("d", "delegate", json!({"tasks":["report back through the mailbox"]})));
+    let child = fixture.request().await;
+    let tools = r64_tools(&child);
+    assert!(tools.contains(&"manage_task".to_owned()), "the child advertises manage_task: {tools:?}");
+    for forbidden in R64_FORBIDDEN_FOR_CHILD {
+        assert!(!tools.iter().any(|t| t == forbidden), "{forbidden} leaked into {tools:?}");
+    }
+    let definition = child.body["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "manage_task").cloned().expect("definition");
+    let advertised: Vec<&str> = definition["function"]["parameters"]["properties"]["action"]["oneOf"]
+        .as_array().unwrap().iter().flat_map(|o| o["enum"].as_array().unwrap()).filter_map(|a| a.as_str()).collect();
+    assert_eq!(advertised, ["send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"]);
+    child.answer(call_as("s1", "manage_task", json!({"action":"send_message","to":"parent","body":"child done","message_id":"c-1"})));
+    let child = fixture.request().await;
+    let sent: Value = serde_json::from_str(&r39_tool_text(&child.body, "s1")).expect("send_message answers JSON");
+    assert_eq!(sent["result"]["status"], json!("fresh"), "{sent}");
+    // A retried send with the same id is a duplicate: nothing is delivered twice.
+    child.answer(call_as("s2", "manage_task", json!({"action":"send_message","to":"parent","body":"child done","message_id":"c-1"})));
+    let child = fixture.request().await;
+    let duplicate: Value = serde_json::from_str(&r39_tool_text(&child.body, "s2")).expect("send_message answers JSON");
+    assert_eq!(duplicate["result"]["status"], json!("duplicate"), "{duplicate}");
+    // The child's own read fires nothing: the parent's alarm is not the child's.
+    child.answer(call_as("s3", "manage_task", json!({"action":"read_messages"})));
+    let child = fixture.request().await;
+    let read: Value = serde_json::from_str(&r39_tool_text(&child.body, "s3")).expect("read_messages answers JSON");
+    assert_eq!(read["peer"], json!("sub-1"), "the child is the peer its run names: {read}");
+    assert!(read["messages"].as_array().is_some_and(Vec::is_empty), "{read}");
+    assert!(read.get("wakeups_fired").is_none(), "the child's read consumed the parent's alarm: {read}");
+    assert!(read["peers"].as_array().is_some_and(|p| p.iter().any(|p| p == "parent")), "{read}");
+    // An address the mailbox has never seen is accepted but flagged, so a typo is seen.
+    child.answer(call_as("s4", "manage_task", json!({"action":"send_message","to":"parnt","body":"typo"})));
+    let child = fixture.request().await;
+    let typo_text = r39_tool_text(&child.body, "s4");
+    let typo: Value = serde_json::from_str(typo_text.lines().next().unwrap_or_default()).unwrap_or_else(|e| panic!("send_message answers JSON, got {typo_text:?}: {e}"));
+    assert_eq!(typo["unknown_recipient"], json!(true), "{typo}");
+    assert!(typo["known_peers"].as_array().is_some_and(|p| p.iter().any(|p| p == "parent")), "{typo}");
+    child.answer(answer("done"));
+    let parent = fixture.request().await;
+    assert_eq!(r64_entries(&r64_child_result(&parent.body, "d"))[0], "done");
+    // The parent reads: the child's message (once) and its own alarm, still armed.
+    parent.answer(call_as("r", "manage_task", json!({"action":"read_messages"})));
+    let parent = fixture.request().await;
+    let read: Value = serde_json::from_str(&r39_tool_text(&parent.body, "r")).expect("read_messages answers JSON");
+    let messages = read["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1, "delivered once: {read}");
+    assert_eq!(messages[0]["body"], json!("child done"));
+    assert_eq!(messages[0]["from"], json!("sub-1"), "{read}");
+    let fired = read["wakeups_fired"].as_array().expect("the parent's alarm fires on its own read");
+    assert_eq!(fired[0]["id"], json!(alarm));
+    assert_eq!(fired[0]["reason"], json!("parent alarm"));
+    // Delivered is delivered: a second read returns nothing and fires nothing.
+    parent.answer(call_as("r2", "manage_task", json!({"action":"read_messages"})));
+    let parent = fixture.request().await;
+    let again: Value = serde_json::from_str(&r39_tool_text(&parent.body, "r2")).expect("read_messages answers JSON");
+    assert!(again["messages"].as_array().is_some_and(Vec::is_empty) && again.get("wakeups_fired").is_none(), "{again}");
+    parent.answer(answer("done"));
+    task.await.unwrap()?;
+    r64_assert_settled(&engine);
+    assert!(rx.try_recv().is_err(), "the mailbox is read-class and prompts nobody");
+    Ok(())
+}
+
+/// Waits for the wakeup ticker to announce a fired batch on the status channel.
+async fn r64_next_wakeup_notice(rx: &mut mpsc::Receiver<String>) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("a due wakeup fires on its own")
+        .expect("the status channel is open")
+}
+
+/// AGY-GAP-07: the engine runs its session's wakeup ticker itself, so a due alarm
+/// fires with no `read_messages`; the ticker is bound to its session and stops for
+/// good when the engine switches session, loses that session's access, or is dropped.
+#[tokio::test]
+async fn r64_wakeup_loop_fires_autonomously_and_stops_with_its_session() -> Result<()> {
+    let fixture = Fixture::new();
+    let (tx, mut rx) = mpsc::channel(16);
+    let engine = fixture.engine(1, false).with_status(tx);
+    let session = fixture.store.create("wakeups").await?;
+    let other = fixture.store.create("other").await?;
+    let store = mailbox::Store::open(fixture.store.directory(), &session)?;
+    let other_store = mailbox::Store::open(fixture.store.directory(), &other)?;
+    let armed = |store: &mailbox::Store, id: &str| {
+        store.read().unwrap().wakeups.iter().any(|w| w.id == id && w.enabled)
+    };
+    engine.start_wakeup_loop(&session)?;
+    // A due alarm fires with nobody reading the mailbox, and the ticker keeps
+    // running afterwards: a second alarm scheduled later fires as well.
+    let first = store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "first"))?;
+    assert!(r64_next_wakeup_notice(&mut rx).await.contains("first"));
+    assert!(!armed(&store, &first), "the ticker's own poll spent the alarm");
+    let second = store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms() + 150, None, "second"))?;
+    assert!(r64_next_wakeup_notice(&mut rx).await.contains("second"));
+    assert!(!armed(&store, &second));
+    // Switching the engine to another session stops the ticker bound to the first.
+    engine.start_wakeup_loop(&other)?;
+    let stranded = store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "stranded"))?;
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(armed(&store, &stranded), "the switched-away session's ticker fires nothing");
+    assert!(rx.try_recv().is_err(), "no notice arrives after the switch");
+    // The stop guard is session-bound: clearing the ticker's own session stops it,
+    // while clearing another session leaves it firing.
+    let live = other_store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "live"))?;
+    assert!(r64_next_wakeup_notice(&mut rx).await.contains("live"));
+    assert!(!armed(&other_store, &live));
+    engine.stop_wakeup_loop(&session);
+    let kept = other_store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "kept"))?;
+    assert!(r64_next_wakeup_notice(&mut rx).await.contains("kept"));
+    assert!(!armed(&other_store, &kept));
+    engine.stop_wakeup_loop(&other);
+    let stopped = other_store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "stopped"))?;
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(armed(&other_store, &stopped), "a stopped ticker fires nothing");
+    // Dropping the engine halts its ticker as well.
+    let (tx2, mut rx2) = mpsc::channel(4);
+    let doomed = fixture.engine(1, false).with_status(tx2);
+    let third = fixture.store.create("dropped").await?;
+    let third_store = mailbox::Store::open(fixture.store.directory(), &third)?;
+    doomed.start_wakeup_loop(&third)?;
+    let before = third_store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "before"))?;
+    assert!(r64_next_wakeup_notice(&mut rx2).await.contains("before"));
+    assert!(!armed(&third_store, &before));
+    drop(doomed);
+    let after = third_store.update(|m| m.schedule(mailbox::PARENT, crate::log::now_ms(), None, "after"))?;
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(armed(&third_store, &after), "the dropped engine's ticker is stopped");
+    assert!(rx2.try_recv().is_err(), "nothing fires after the engine is dropped");
+    Ok(())
+}
+
 /// RUST-10: a headless parent fails closed instead of silently downgrading a requested shell.
 #[tokio::test]
 async fn r64_headless_shell_request_fails_closed_instead_of_downgrading() -> Result<()> {
@@ -837,5 +1028,200 @@ async fn r64_verifier_shell_runs_in_a_read_only_sandbox() -> Result<()> {
     parent.answer(answer("done"));
     task.await.unwrap()?;
     r64_assert_settled(&engine);
+    Ok(())
+}
+
+// ---- TX-P0-5@s396: explicit GS1/escalate refusal wording -----------------------------
+
+/// Every refusal names its cause and ends with the fixed `Not executed; do not retry`
+/// sentence; no two causes share a wording and none is the old generic text.
+#[test]
+fn r64_escalation_refusal_names_each_cause_and_never_the_generic_text() {
+    let causes = [
+        EscalationRefusal::PlanMode,
+        EscalationRefusal::Delegated,
+        EscalationRefusal::Detached,
+        EscalationRefusal::NoReviewer,
+        EscalationRefusal::NotApplicable,
+        EscalationRefusal::Denied,
+        EscalationRefusal::Unverifiable,
+    ];
+    let mut wordings = std::collections::BTreeSet::new();
+    for cause in causes {
+        let text = cause.message();
+        assert!(text.starts_with("require_escalated refused: "), "{text}");
+        assert!(text.ends_with(" Not executed; do not retry"), "{text}");
+        assert_ne!(text, "Single-command escalation unavailable. Not executed; do not retry.");
+        assert!(wordings.insert(text), "two causes share a wording: {text}");
+    }
+    let named = |needle: &str, cause: EscalationRefusal| assert!(cause.message().contains(needle), "{} lacks {needle}", cause.message());
+    named("plan mode", EscalationRefusal::PlanMode);
+    named("subagent or isolated workspace", EscalationRefusal::Delegated);
+    named("no local terminal reviewer", EscalationRefusal::Detached);
+    named("no interactive reviewer", EscalationRefusal::NoReviewer);
+    named("workspace-write sandbox", EscalationRefusal::NotApplicable);
+    named("denied by the user", EscalationRefusal::Denied);
+    named("could not be verified or saved", EscalationRefusal::Unverifiable);
+}
+
+/// The pre-review cause is decided from the outermost context in: plan mode wins over a
+/// missing reviewer, a subagent over a detached run, and only a request that is otherwise
+/// eligible without a reviewer reports `NoReviewer`.
+#[test]
+fn r64_escalation_refusal_before_review_picks_the_outermost_cause() {
+    let pick = |plan, delegated, detached, reviewer, applicable| {
+        EscalationRefusal::before_review(plan, delegated, detached, reviewer, !applicable)
+    };
+    assert_eq!(pick(true, true, true, false, true), EscalationRefusal::PlanMode);
+    assert_eq!(pick(false, true, true, false, true), EscalationRefusal::Delegated);
+    assert_eq!(pick(false, false, true, false, true), EscalationRefusal::Detached);
+    assert_eq!(pick(false, false, false, false, true), EscalationRefusal::NoReviewer);
+    assert_eq!(pick(false, false, false, true, false), EscalationRefusal::NotApplicable);
+    assert_eq!(
+        pick(false, false, false, true, true),
+        EscalationRefusal::Policy,
+        "an attached reviewer whose policy denies advertisement is a policy refusal, not NoReviewer"
+    );
+    // A plan-mode denial after review is still plan mode; a deny otherwise is the user's.
+    assert_eq!(EscalationRefusal::after_review("policy_denied", true), EscalationRefusal::PlanMode);
+    assert_eq!(EscalationRefusal::after_review("policy_denied", false), EscalationRefusal::Policy);
+    assert!(EscalationRefusal::Policy.message().contains("policy"), "not reported as a user denial");
+    assert!(EscalationRefusal::Policy.message().contains("not by the user"), "a user denial is what it must not claim");
+    assert_eq!(EscalationRefusal::after_review("reviewer_unavailable", false), EscalationRefusal::NoReviewer);
+    assert_eq!(EscalationRefusal::after_review("user_denied", false), EscalationRefusal::Denied);
+    assert_eq!(EscalationRefusal::after_review("interrupted", false), EscalationRefusal::Unverifiable);
+}
+
+/// A headless (detached, session-less) run that is asked to escalate gets the
+/// detached wording in the tool result the model reads next, and nothing runs.
+/// The run goes through `btw`, which has no session at all, as `--detach` does.
+#[tokio::test]
+async fn r64_detached_escalation_is_refused_by_name() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::r64_detached_escalation_is_refused_by_name").await else { return Ok(()) };
+    let engine = fixture.engine(1, true).with_permissions(Permissions { shell: Level::Allow, ..Permissions::default() });
+    let (tx, mut rx) = mpsc::channel(4);
+    let task = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let turn = engine.btw("run it", tx);
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    result = &mut turn => return result,
+                    _ = rx.recv() => {}
+                }
+            }
+        })
+    };
+    fixture.request().await.answer(call_as("e1", "shell", json!({
+        "command":"printf GS1_RAN > gs1.txt", "sandbox_permissions":"require_escalated", "justification":"writes outside the root"})));
+    let follow_up = fixture.request().await;
+    let last = r64_last_content(&follow_up.body);
+    assert_eq!(
+        last,
+        EscalationRefusal::Detached.message(),
+        "the model must read the detached cause, not a generic refusal"
+    );
+    assert!(!fixture.root.join("gs1.txt").exists(), "the command was executed");
+    follow_up.answer(answer("done"));
+    task.await.unwrap()?;
+    Ok(())
+}
+
+/// Plan mode names itself whether or not a reviewer is attached, and the refusal arrives
+/// before any approval prompt.
+#[tokio::test]
+async fn r64_plan_mode_escalation_is_refused_by_name() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::r64_plan_mode_escalation_is_refused_by_name").await else { return Ok(()) };
+    let (tx, mut rx) = mpsc::channel(4);
+    let engine = fixture.engine(1, true)
+        .with_permissions(Permissions { mode: Mode::Plan, shell: Level::Allow, ..Permissions::default() })
+        .with_approvals(tx);
+    let id = fixture.store.create("gs1-plan").await?;
+    let task = start(&engine, &id, "plan it");
+    fixture.request().await.answer(call_as("e2", "shell", json!({
+        "command":"printf PLAN_RAN > plan.txt", "sandbox_permissions":"require_escalated", "justification":"plan mode probe"})));
+    let follow_up = fixture.request().await;
+    assert_eq!(r64_last_content(&follow_up.body), EscalationRefusal::PlanMode.message());
+    assert!(rx.try_recv().is_err(), "plan mode must not prompt the reviewer");
+    assert!(!fixture.root.join("plan.txt").exists(), "the command was executed");
+    follow_up.answer(answer("done"));
+    task.await.unwrap()?;
+    Ok(())
+}
+
+/// Plan mode with no reviewer attached: `shell` is not advertised, and the model's
+/// `require_escalated` request must still read the plan-mode cause instead of
+/// aborting the turn as an unadvertised tool.
+#[tokio::test]
+async fn r64_plan_mode_escalation_without_reviewer_is_refused_by_name() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::r64_plan_mode_escalation_without_reviewer_is_refused_by_name").await else { return Ok(()) };
+    let engine = fixture.engine(1, true)
+        .with_permissions(Permissions { mode: Mode::Plan, shell: Level::Allow, ..Permissions::default() });
+    let id = fixture.store.create("gs1-plan-noreviewer").await?;
+    let task = start(&engine, &id, "plan it");
+    let first = fixture.request().await;
+    assert!(
+        !first.body["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "shell")),
+        "shell is not advertised in plan mode"
+    );
+    first.answer(call_as("e2", "shell", json!({
+        "command":"printf PLAN_RAN > plan.txt", "sandbox_permissions":"require_escalated", "justification":"plan mode probe"})));
+    let follow_up = fixture.request().await;
+    assert_eq!(r64_last_content(&follow_up.body), EscalationRefusal::PlanMode.message());
+    assert!(!fixture.root.join("plan.txt").exists(), "the command was executed");
+    follow_up.answer(answer("done"));
+    task.await.unwrap()?;
+    Ok(())
+}
+
+/// A user denial on an eligible request is reported as `denied by the user ... do not retry`,
+/// never as the pre-review "unavailable" text.
+#[tokio::test]
+async fn r64_denied_escalation_is_refused_by_name() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::r64_denied_escalation_is_refused_by_name").await else { return Ok(()) };
+    let (tx, mut rx) = mpsc::channel(4);
+    let engine = fixture.engine(1, true)
+        .with_permissions(Permissions { shell: Level::Ask, sandbox: crate::sandbox::SandboxPolicy::WorkspaceWrite, ..Permissions::default() })
+        .with_approvals(tx);
+    let id = fixture.store.create("gs1-deny").await?;
+    let task = start(&engine, &id, "escalate");
+    fixture.request().await.answer(call_as("e3", "shell", json!({
+        "command":"printf DENY_RAN > deny.txt", "sandbox_permissions":"require_escalated", "justification":"reviewer probe"})));
+    let approval = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(approval.sandbox_choice, SandboxChoice::Required { allow_session: false });
+    assert!(!approval.reply.send(Decision::Deny).is_err());
+    let follow_up = fixture.request().await;
+    assert_eq!(r64_last_content(&follow_up.body), EscalationRefusal::Denied.message());
+    assert!(!fixture.root.join("deny.txt").exists(), "the command was executed");
+    follow_up.answer(answer("done"));
+    task.await.unwrap()?;
+    Ok(())
+}
+
+/// An attached reviewer with shell denied by policy: the escalation is refused as a
+/// policy denial in both debug and release builds, never as "no interactive reviewer"
+/// and never a debug assertion failure.
+#[tokio::test]
+async fn r64_policy_denied_escalation_with_reviewer_is_refused_by_name() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::r64_policy_denied_escalation_with_reviewer_is_refused_by_name").await else { return Ok(()) };
+    let (tx, mut rx) = mpsc::channel(4);
+    let engine = fixture.engine(1, true)
+        .with_permissions(Permissions {
+            shell: Level::Deny,
+            sandbox: crate::sandbox::SandboxPolicy::WorkspaceWrite,
+            ..Permissions::default()
+        })
+        .with_approvals(tx);
+    let id = fixture.store.create("gs1-policy").await?;
+    let task = start(&engine, &id, "escalate");
+    fixture.request().await.answer(call_as("e4", "shell", json!({
+        "command":"printf POLICY_RAN > policy.txt", "sandbox_permissions":"require_escalated", "justification":"policy probe"})));
+    let follow_up = fixture.request().await;
+    assert_eq!(r64_last_content(&follow_up.body), EscalationRefusal::Policy.message());
+    assert!(rx.try_recv().is_err(), "a policy refusal must not prompt the reviewer");
+    assert!(!fixture.root.join("policy.txt").exists(), "the command was executed");
+    follow_up.answer(answer("done"));
+    task.await.unwrap()?;
     Ok(())
 }

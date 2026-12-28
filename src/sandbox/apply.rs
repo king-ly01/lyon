@@ -61,6 +61,7 @@ fn safe_segment(part: &str) -> bool {
     !part.is_empty()
         && !part.ends_with([' ', '.'])
         && !part.contains([':', '\\', '<', '>', '"', '|', '?', '*', '~'])
+        && !super::boundary::is_short_segment(part)
         && !part.chars().any(char::is_control)
         && !matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
         && !stem
@@ -481,6 +482,10 @@ pub(super) fn run<'a>(
         return Ok((frame.code, frame.output));
     }
     require_write(policy)?;
+    // The workspace root reaches every containment check below in long form only: a
+    // device, verbatim or UNC spelling, or an unresolved 8.3 segment, is refused here so
+    // no later `starts_with` compares against a root that is not what it claims.
+    let root = &super::boundary::trusted(root)?;
     let mut targets = Vec::new();
     let mut originals = Vec::new();
     let mut hashes = Vec::new();

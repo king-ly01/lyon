@@ -661,15 +661,77 @@ pub(super) async fn evaluate(
     }
 }
 
+/// The mailbox half of `manage_task` (AGY-GAP-07), shared by the parent's definition and
+/// the delegated child's: the same action names and properties in both, so a child reads
+/// the contract the parent advertises.
+fn mailbox_properties() -> Value {
+    json!({
+        "to": {"type":"string","description":"The peer addressed by send_message: `parent`, or a subagent run id such as `sub-2` as read_messages lists under peers."},
+        "body": {"type":"string","description":"The message, 1..=65536 bytes."},
+        "message_id": {"type":"string","description":"Optional id of your choosing (1..=128 printable ASCII) that deduplicates a retried send_message."},
+        "at_ms": {"type":"integer","minimum":0,"description":"schedule_wakeup: epoch milliseconds to fire at."},
+        "delay_ms": {"type":"integer","minimum":0,"description":"schedule_wakeup: alternative to at_ms; fire this long from now."},
+        "every_ms": {"type":"integer","minimum":1000,"description":"schedule_wakeup: re-arm this often after firing instead of firing once."},
+        "reason": {"type":"string","description":"schedule_wakeup: a short reminder returned with the wakeup."},
+        "wakeup_id": {"type":"string","description":"cancel_wakeup: the id schedule_wakeup returned; omit to cancel all of your wakeups."}
+    })
+}
+
+fn mailbox_actions() -> Vec<Value> {
+    vec![
+        json!({"type":"string","enum":["send_message"],"description":"Leave a message for a peer of this session; retried sends with the same message_id are delivered once."}),
+        json!({"type":"string","enum":["read_messages"],"description":"Take the messages addressed to you (each delivered once) and fire your own due wakeups; other peers' wakeups stay armed for them."}),
+        json!({"type":"string","enum":["schedule_wakeup"],"description":"Ask to be woken at a time, once or periodically."}),
+        json!({"type":"string","enum":["cancel_wakeup"],"description":"Cancel one of your wakeups by id, or all of them."}),
+    ]
+}
+
+/// `action` as `oneOf` alternatives: the task actions of this definition followed by the
+/// mailbox ones, so a validator sees one flat set of alternatives.
+fn action_alternatives(task: &[&str]) -> Value {
+    let mut options: Vec<Value> = task.iter().map(|action| json!({"type":"string","enum":[action]})).collect();
+    options.extend(mailbox_actions());
+    let mut action = json!({"oneOf": options});
+    action["description"] = json!("The action to perform.");
+    action
+}
+
+/// `properties` with the mailbox parameters merged in; the task parameters of the
+/// full definition are added by the caller.
+fn with_mailbox(mut properties: Value) -> Value {
+    let mailbox = mailbox_properties();
+    for (name, value) in mailbox.as_object().expect("an object") {
+        properties[name] = value.clone();
+    }
+    properties
+}
+
+pub(super) fn mailbox_definition() -> Value {
+    let action = action_alternatives(&[]);
+    json!({"type":"function","function":{"name":"manage_task","description":"This session's peer mailbox (AGY-GAP-07): you are one peer of the session that delegated to you, and `parent` is the delegating agent. Leave a message for a peer with send_message, take what was addressed to you with read_messages (which also returns your due wakeups and the peers you may address), and schedule or cancel your own wakeups. Messages and wakeups survive a restart.","parameters":{"type":"object","properties":with_mailbox(json!({"action": action})),"required":["action"],"additionalProperties":false}}})
+}
+
 pub(super) fn manage_task_definition(full: bool) -> Value {
+    let mailbox_text = " The session's peer mailbox (AGY-GAP-07): send_message (to, body, optional message_id) leaves a message for a peer; read_messages takes what was addressed to you and fires your own due wakeups; schedule_wakeup (at_ms or delay_ms, optional every_ms, reason) and cancel_wakeup (wakeup_id, or all of yours) manage your wakeups. Each subagent is a peer named by its run id (sub-N); messages and wakeups survive a restart.";
     if !full {
-        return json!({"type":"function","function":{"name":"manage_task","description":"List this session's subagent records: id, status, limits and a retained worktree, when any. Read-only.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["subagents"]}},"required":["action"],"additionalProperties":false}}});
+        let action = action_alternatives(&["subagents"]);
+        let properties = with_mailbox(json!({"action": action, "task_id": {"type":"string"}}));
+        return json!({"type":"function","function":{"name":"manage_task","description":format!("List this session's subagent records: id, status, limits and a retained worktree, when any. Read-only.{mailbox_text}"),"parameters":{"type":"object","properties":properties,"required":["action"],"additionalProperties":false}}});
     }
     let mut checks = assertions::schema();
     checks["description"] = json!(
         "Verify a stopped task. All checks must pass, including at least one artifact check (file_exists, file_size, non_empty, sha256, regex or json_field). exit_code, process_running and window_title are read-only signals and cannot establish business_verified alone."
     );
-    json!({"type":"function","function":{"name":"manage_task","description":"List, inspect, wait or kill this session's tasks; list its subagents. Prefer wait over repeated status polling: wait blocks until the task settles (30s default, up to 600s); omit task_id to wait for whichever running task finishes first, or set task_id=all to wait for all currently running tasks. Zero seconds checks immediately. Timeout does not cancel. Waiting, list and status do not consume the tool budget. For a stopped task, verify either compares path (up to 64 MiB) against an independently expected sha256, or evaluates checks on the artifacts. A match or an exit code does not prove provenance or business completion.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","status","wait","kill","verify","subagents"]},"task_id":{"type":"string"},"timeout_secs":{"type":"integer","minimum":0,"maximum":600},"path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"checks":checks},"required":["action"],"additionalProperties":false}}})
+    let action = action_alternatives(&["list", "status", "wait", "kill", "verify", "subagents"]);
+    let properties = with_mailbox(json!({
+        "action": action,
+        "task_id":{"type":"string"},
+        "timeout_secs":{"type":"integer","minimum":0,"maximum":600},
+        "path":{"type":"string"},
+        "sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+        "checks":checks
+    }));
+    json!({"type":"function","function":{"name":"manage_task","description":format!("List, inspect, wait or kill this session's tasks; list its subagents. Prefer wait over repeated status polling: wait blocks until the task settles (30s default, up to 600s); omit task_id to wait for whichever running task finishes first, or set task_id=all to wait for all currently running tasks. Zero seconds checks immediately. Timeout does not cancel. Waiting, list and status do not consume the tool budget. For a stopped task, verify either compares path (up to 64 MiB) against an independently expected sha256, or evaluates checks on the artifacts. A match or an exit code does not prove provenance or business completion.{mailbox_text}"),"parameters":{"type":"object","properties":properties,"required":["action"],"additionalProperties":false}}})
 }
 
 pub(super) fn delegate_properties() -> Value {
@@ -1081,19 +1143,28 @@ mod tests {
 
     #[test]
     fn definitions_keep_the_legacy_actions_and_add_the_new_ones() {
-        let full = manage_task_definition(true);
-        assert_eq!(
-            full["function"]["parameters"]["properties"]["action"]["enum"]
+        let action_names = |def: &Value| -> Vec<String> {
+            def["function"]["parameters"]["properties"]["action"]["oneOf"]
                 .as_array()
                 .unwrap()
-                .len(),
-            6
+                .iter()
+                .flat_map(|v| v["enum"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()))
+                .collect()
+        };
+        let full = manage_task_definition(true);
+        assert_eq!(
+            action_names(&full),
+            vec!["list", "status", "wait", "kill", "verify", "subagents", "send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"]
         );
         assert!(full["function"]["parameters"]["properties"]["checks"].is_object());
         let listing = manage_task_definition(false);
         assert_eq!(
-            listing["function"]["parameters"]["properties"]["action"]["enum"],
-            json!(["subagents"])
+            action_names(&listing),
+            vec!["subagents", "send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"]
+        );
+        assert_eq!(
+            action_names(&mailbox_definition()),
+            vec!["send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"]
         );
         assert!(
             listing["function"]["parameters"]["properties"]

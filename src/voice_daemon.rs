@@ -105,7 +105,7 @@ pub const LOOPBACK: &str = "127.0.0.1";
 /// `BCryptGenRandom` on Windows); no userspace hash or clock/pid mixing is
 /// involved. `None` when the OS source is unavailable, so a caller refuses the
 /// connection instead of falling back to predictable bytes.
-fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+pub(crate) fn random_bytes<const N: usize>() -> Option<[u8; N]> {
     let mut out = [0u8; N];
     #[cfg(unix)]
     {
@@ -251,11 +251,6 @@ pub(crate) fn daemon_log_path_for_test() -> Result<PathBuf> {
     daemon_log_path()
 }
 
-/// Test accessor for the OS random source.
-#[cfg(test)]
-pub(crate) fn random_bytes_for_test<const N: usize>() -> Option<[u8; N]> {
-    random_bytes::<N>()
-}
 /// base64 of SHA-1(`key` + the magic GUID).
 pub fn expected_ws_accept(key: &str) -> String {
     const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -1150,6 +1145,11 @@ pub fn stop_speaking() {
         let _ = child.wait();
         record_tts_stop_now();
     }
+    // `spd-say -w` hands the text to speech-dispatcherd, which keeps talking
+    // after the client dies; `-C` is what actually silences it.
+    if let Some(cancel) = crate::voice::tts::tts_cancel_command() {
+        let _ = std::process::Command::new(cancel.program).args(cancel.args).status();
+    }
 }
 
 pub fn is_speaking() -> bool {
@@ -1176,24 +1176,24 @@ pub fn speak_async(text: &str) {
     stop_speaking();
 
     #[cfg(target_os = "macos")]
-    let child = Command::new("say")
-        .arg(&summary)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
+    let child = {
+        let (program, args) = macos_say_command(&summary);
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    };
 
     #[cfg(windows)]
     let child = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = summary.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; $s.Speak('{escaped}')"
-        );
         Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &windows_speak_script()])
+            .env("LYON_TTS_TEXT", &summary)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1203,26 +1203,39 @@ pub fn speak_async(text: &str) {
     };
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let child = {
-        let try_bin = |bin: &str, args: &[&str]| {
-            Command::new(bin)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
-        };
-        try_bin("spd-say", &[&summary])
-            .or_else(|| try_bin("espeak-ng", &[&summary]))
-            .or_else(|| try_bin("espeak", &[&summary]))
-    };
+    let child = crate::voice::tts::tts_command_for(&summary).and_then(|cmd| {
+        Command::new(cmd.program)
+            .args(cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    });
 
     if let Some(c) = child
         && let Ok(mut guard) = speaker_slot().lock()
     {
         *guard = Some(c);
     }
+}
+
+/// `say -- <text>`: the text follows `--`, so a reply that begins with `-v` or
+/// `-f` is read aloud rather than taken as a voice or file option.
+#[cfg(any(target_os = "macos", test))]
+fn macos_say_command(text: &str) -> (&'static str, Vec<std::ffi::OsString>) {
+    (
+        "say",
+        vec![std::ffi::OsString::from("--"), std::ffi::OsString::from(text)],
+    )
+}
+
+/// The Windows speech script. The spoken text never appears in the statement: it
+/// travels in `LYON_TTS_TEXT`, so an apostrophe, a quote or `$` in the reply
+/// cannot terminate the PowerShell string or expand a variable.
+#[cfg(any(windows, test))]
+fn windows_speak_script() -> &'static str {
+    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; $s.Speak($env:LYON_TTS_TEXT)"
 }
 
 #[cfg(test)]
@@ -1875,6 +1888,38 @@ mod tests {
                 running = our_daemon_running(pid, &exe);
             }
             assert!(!running, "daemon {pid} survived its parent's abnormal exit");
+        }
+    }
+
+    /// The spoken text is passed as data on every platform: `--` for `say` and the
+    /// Linux synthesizers, an environment variable for PowerShell. Nothing a reply
+    /// can contain is ever interpolated into a statement the tool parses.
+    #[test]
+    fn speak_passes_text_as_data_never_as_syntax() {
+        let (program, args) = macos_say_command("-v zarvox 不是选项");
+        assert_eq!(program, "say");
+        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--".to_owned(), "-v zarvox 不是选项".to_owned()]);
+
+        let script = windows_speak_script();
+        assert!(script.contains("$s.Speak($env:LYON_TTS_TEXT)"), "{script}");
+        assert!(!script.contains(".Speak('"), "{script}");
+        assert!(script.is_ascii(), "PowerShell 5.1 decodes non-ASCII consoles unreliably");
+
+        // Linux: the shared `tts_args_for` is what the daemon spawns.
+        for program in ["spd-say", "espeak-ng", "espeak"] {
+            let args = crate::voice::tts::tts_args_for(program, "--force 已完成 $(rm -rf /)");
+            let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let text = args.last().unwrap();
+            assert_eq!(args[args.len() - 2], "--", "{program}: {args:?}");
+            assert!(!text.starts_with('-'), "{program}: {text}");
+            assert!(!text.contains("$("), "{program}: {text}");
+            assert!(text.contains("已完成"), "{program}: {text}");
+            match program {
+                "spd-say" => assert_eq!(args[0], "-w"),
+                "espeak-ng" | "espeak" => assert_eq!(&args[..2], ["-v", "zh"]),
+                _ => unreachable!(),
+            }
         }
     }
 }

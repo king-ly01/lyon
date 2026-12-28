@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 
 #[cfg(unix)]
 use {
@@ -51,6 +52,9 @@ const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
 /// Entries named as examples when the system kept a search from reading some of them.
 const UNREADABLE_EXAMPLES: usize = 3;
 const MAX_SHELL_TIMEOUT: u64 = 300;
+/// Upper bound for `start_seconds`/`end_seconds` media clipping; a longer clip is
+/// read in full, so requests must stay a bounded, reviewable window.
+pub(crate) const MAX_MEDIA_SECONDS: u64 = 6 * 60 * 60;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
@@ -146,6 +150,9 @@ pub struct Tools {
     session: String,
     spill_capture: bool,
     session_tmp: Arc<std::sync::OnceLock<Option<SessionTmp>>>,
+    /// The host approval gate for sensitive desktop actions; `None` (no attached
+    /// terminal, a subagent) means nothing can be approved and nothing sensitive runs.
+    approvals: Option<mpsc::Sender<crate::engine::Approval>>,
 }
 
 /// A session's temporary directory below the workspace: `<workspace>/.lyon-tmp/<session>`,
@@ -270,6 +277,14 @@ where
     outcome
 }
 
+/// No host is attached to approve a sensitive desktop action (detached run,
+/// subagent, or a display that never installed the approval channel).
+const DESKTOP_NO_REVIEWER: &str = "desktop action not executed: sensitive desktop actions need approval from the host terminal, which is not attached here; do not retry";
+/// The host denied the approval prompt.
+const DESKTOP_DENIED: &str = "desktop action not executed: denied by the host approval gate; do not retry";
+/// The host dismissed (cancelled) the prompt without deciding.
+const DESKTOP_CANCELLED: &str = "desktop action not executed: the approval prompt was cancelled; do not retry unless the host asks for it";
+
 impl Tools {
     pub(crate) fn for_agent(root: &Path, shell: bool) -> crate::Result<Self> {
         Ok(Self {
@@ -323,7 +338,49 @@ impl Tools {
             web: false,
             browser: Arc::new(crate::browser::Browser::new()),
             session,
+            approvals: None,
         })
+    }
+
+    /// Routes sensitive desktop actions (`RiskLevel::Confirm`) to the host approval
+    /// gate. Without a gate nothing sensitive can run; the model cannot approve it.
+    pub(crate) fn with_approvals(mut self, approvals: mpsc::Sender<crate::engine::Approval>) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
+    /// The gate's decision for one desktop call: `Ok(true)` runs it as approved,
+    /// `Ok(false)` returns the not-executed notice (the classifier reports it as
+    /// sensitive and the host allowed it only in the reflex path), and `Err` refuses.
+    async fn desktop_gate(&self, name: &str, args: &Value) -> crate::Result<bool> {
+        let (action, target) = match name {
+            "desktop_act" | "desktop_action" => (
+                args["action"].as_str().unwrap_or(""),
+                args["target"].as_str().unwrap_or(""),
+            ),
+            "desktop_reflex" => ("", args["command"].as_str().unwrap_or("")),
+            _ => return Ok(false),
+        };
+        let Some((action, target)) =
+            crate::desktop::sensitive_desktop_action(name, action, target)
+        else {
+            return Ok(false);
+        };
+        let Some(approvals) = &self.approvals else {
+            return Err(DESKTOP_NO_REVIEWER.into());
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let class = "desktop";
+        let summary = format!("desktop {action}: {target}");
+        approvals
+            .send(crate::engine::Approval::desktop(tx, name, &args.to_string(), class, summary))
+            .await
+            .map_err(|_| DESKTOP_NO_REVIEWER.to_owned())?;
+        match rx.await {
+            Ok((crate::engine::Decision::Once, _)) => Ok(true),
+            Ok(_) => Err(DESKTOP_DENIED.into()),
+            Err(_) => Err(DESKTOP_CANCELLED.into()),
+        }
     }
 
     /// Names the session the temporary directory below the workspace is for, so the
@@ -453,11 +510,11 @@ impl Tools {
             (
                 "read_file",
                 if self.spill_capture {
-                    "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas), PDF (page_text/page_image), media (frames 1-6), or a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
+                    "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas; formulas read back with their cached value or an explicit uncached marker), PDF (page_text/page_image), media (frames 1-6, bounded start_seconds/end_seconds clipping), or a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
                 } else {
                     "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas), PDF (page_text/page_image), media (frames 1-6), or a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file."
                 },
-                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"},"sheet_index":{"type":"integer","minimum":1},"visible_cells":{"type":"string"},"start_page":{"type":"integer","minimum":1},"end_page":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":6},"content_layers":{"type":"array","items":{"type":"string","enum":["data","formulas","page_text","page_image","frames"]}}}),
+                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"},"sheet_index":{"type":"integer","minimum":1},"visible_cells":{"type":"string"},"start_page":{"type":"integer","minimum":1},"end_page":{"type":"integer","minimum":1},"start_seconds":{"type":"integer","minimum":0,"maximum":21600},"end_seconds":{"type":"integer","minimum":0,"maximum":21600},"frames":{"type":"integer","minimum":1,"maximum":6},"content_layers":{"type":"array","items":{"type":"string","enum":["data","formulas","page_text","page_image","frames"]}}}),
                 json!(["path"]),
             ),
             (
@@ -555,20 +612,18 @@ impl Tools {
             ));
             specs.push((
                 "desktop_act",
-                "Execute a desktop reflex/control action through Lyon AutoSafe risk gate. Safe actions (page_down, page_up, zoom_in, zoom_out, reload, next_tab, prev_tab, back, find, focus, open_app, save_note) run immediately; sensitive actions require confirmed=true.",
+                "Execute a desktop reflex/control action through Lyon AutoSafe risk gate. Safe actions (page_down, page_up, zoom_in, zoom_out, reload, next_tab, prev_tab, back, find, focus, open_app, save_note) run immediately; sensitive actions (click, type, key_raw, unknown) are held for the host approval gate, which decides allow / deny / cancel — the model cannot approve them.",
                 json!({
                     "action": {"type": "string"},
-                    "target": {"type": "string"},
-                    "confirmed": {"type": "boolean", "default": false}
+                    "target": {"type": "string"}
                 }),
                 json!(["action"]),
             ));
             specs.push((
                 "desktop_reflex",
-                "Execute a natural-language desktop reflex command (e.g. '下一页', '切到 Chrome', '记一下 ...', '看看屏幕') through Lyon AutoSafe risk gate.",
+                "Execute a natural-language desktop reflex command (e.g. '下一页', '切到 Chrome', '记一下 ...', '看看屏幕') through Lyon AutoSafe risk gate. Matched safe reflexes run immediately; anything else is held for the host approval gate.",
                 json!({
-                    "command": {"type": "string"},
-                    "confirmed": {"type": "boolean", "default": false}
+                    "command": {"type": "string"}
                 }),
                 json!(["command"]),
             ));
@@ -615,6 +670,10 @@ impl Tools {
         ) {
             let name = name.to_owned();
             let args = args.clone();
+            // The risk is settled by the classifier and, for sensitive actions, by the
+            // host. A `confirmed` argument from the model is not a parameter of either
+            // tool and so never reaches this point.
+            let approved = self.desktop_gate(name.as_str(), &args).await?;
             let out = run_desktop_blocking(move |cancel| -> crate::Result<String> {
                 match name.as_str() {
                     "desktop_windows" => {
@@ -632,17 +691,15 @@ impl Tools {
                     "desktop_act" | "desktop_action" => {
                         let action = args["action"].as_str().unwrap_or("");
                         let target = args["target"].as_str().unwrap_or("");
-                        let confirmed = args["confirmed"].as_bool().unwrap_or(false);
                         let out = crate::desktop::run_tool_action_cancellable(
-                            action, target, confirmed, &cancel,
+                            action, target, approved, &cancel,
                         )?;
                         Ok(serde_json::to_string_pretty(&out)?)
                     }
                     "desktop_reflex" => {
                         let command = args["command"].as_str().unwrap_or("");
-                        let confirmed = args["confirmed"].as_bool().unwrap_or(false);
                         let out = crate::desktop::run_reflex_command_cancellable(
-                            command, confirmed, &cancel,
+                            command, approved, &cancel,
                         )?;
                         Ok(serde_json::to_string_pretty(&out)?)
                     }
@@ -2132,6 +2189,7 @@ enum Kind {
     Text,
     Flag,
     Line,
+    Seconds,
     Timeout,
     Chars,
     Array,
@@ -2145,6 +2203,9 @@ impl Kind {
             Kind::Text => value.is_string(),
             Kind::Flag => value.is_boolean(),
             Kind::Line => value.as_u64().is_some_and(|line| line >= 1),
+            // Clipping bounds are `0 <= start <= end <= 6h`, checked per pair in
+            // `multimodal::read` so each format can name its own limit.
+            Kind::Seconds => value.as_u64().is_some_and(|secs| secs <= MAX_MEDIA_SECONDS),
             Kind::Timeout => value
                 .as_u64()
                 .is_some_and(|secs| (1..=MAX_SHELL_TIMEOUT).contains(&secs)),
@@ -2170,6 +2231,7 @@ impl Kind {
             Kind::Text => "a string".into(),
             Kind::Flag => "a boolean".into(),
             Kind::Line => "a positive integer".into(),
+            Kind::Seconds => format!("an integer from 0 to {MAX_MEDIA_SECONDS}"),
             Kind::Timeout => format!("an integer from 1 to {MAX_SHELL_TIMEOUT}"),
             Kind::Chars => "an integer from 1000 to 32768".into(),
             Kind::Edits => "a non-empty array of {target, replacement} objects".into(),
@@ -2179,6 +2241,13 @@ impl Kind {
 
 fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
     let (required, optional): (&[&str], &[(&str, Kind)]) = match tool {
+        // A `confirmed` flag from the model grants nothing: the risk classifier and
+        // the host decide, so the key is ignored rather than rejected.
+        "desktop_act" | "desktop_reflex" if args.contains_key("confirmed") => {
+            let mut args = args.clone();
+            args.remove("confirmed");
+            return validate(tool, &args);
+        }
         "read_file" => (
             &["path"],
             &[
@@ -2191,6 +2260,8 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("content_layers", Kind::Array),
                 ("start_page", Kind::Line),
                 ("end_page", Kind::Line),
+                ("start_seconds", Kind::Seconds),
+                ("end_seconds", Kind::Seconds),
             ],
         ),
         "list_dir" | "view_image" => (&["path"], &[]),
@@ -2227,11 +2298,8 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
         "desktop_windows" => (&[], &[]),
         "desktop_observe" => (&[], &[("include_image", Kind::Flag)]),
-        "desktop_act" => (
-            &["action"],
-            &[("target", Kind::Text), ("confirmed", Kind::Flag)],
-        ),
-        "desktop_reflex" => (&["command"], &[("confirmed", Kind::Flag)]),
+        "desktop_act" => (&["action"], &[("target", Kind::Text)]),
+        "desktop_reflex" => (&["command"], &[]),
         "apply_patch" => (&["patch"], &[]),
         "load_skill" => (&["name"], &[]),
         "web_search" => (&["query"], &[("max_results", Kind::Line)]),
@@ -3653,6 +3721,15 @@ mod tests {
         assert!(
             call(
                 &root.tools(true, true),
+                "desktop_act",
+                json!({"action":"open_app","target":"calc","confirmed":true})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            call(
+                &root.tools(true, true),
                 "read_file",
                 json!({"path":"file", "extra":true})
             )
@@ -3681,10 +3758,6 @@ mod tests {
                 "desktop_reflex: command must be a string",
             ),
             (
-                json!({"command":"下一页","confirmed":"yes"}),
-                "desktop_reflex: confirmed must be a boolean",
-            ),
-            (
                 json!({"command":"下一页","extra":true}),
                 "desktop_reflex: unknown argument extra",
             ),
@@ -3697,6 +3770,158 @@ mod tests {
                 expected
             );
         }
+        // A model-supplied `confirmed` grants nothing and is not a validation error:
+        // the page-down reflex is Safe, so it runs (or fails on the headless display)
+        // without ever consulting a flag the model controls.
+        let with_flag = call(
+            &tools,
+            "desktop_reflex",
+            json!({"command":"下一页","confirmed":true}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !with_flag.contains("unknown argument"),
+            "{with_flag}"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_gate_routes_sensitive_actions_to_the_host() {
+        let root = Root::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let rx = std::sync::Arc::new(tokio::sync::Mutex::new(rx));
+        let tools = root.tools(false, true).with_approvals(tx);
+        let sensitive = json!({"action":"open_app","target":"calc","confirmed":true});
+        // Allow: the action runs (and on this headless host fails on the missing
+        // display/tool, never on an approval error). The call is awaited in a task so the
+        // host can answer while the tool is parked on the gate.
+        let run = tokio::spawn({
+            let tools = tools.clone();
+            let sensitive = sensitive.clone();
+            async move { call(&tools, "desktop_act", sensitive).await.unwrap_err().to_string() }
+        });
+        let approval = rx.lock().await.recv().await.unwrap();
+        assert_eq!(approval.name, "desktop desktop_act");
+        assert!(approval.once_only);
+        assert!(approval.summary.contains("open_app"), "{}", approval.summary);
+        approval.reply.send(crate::engine::Decision::Once).expect("tool still waiting");
+        let out = run.await.unwrap();
+        assert!(!out.contains("approval"), "{out}");
+        // Deny: refused, not executed, never retried.
+        let host = tokio::spawn({
+            let rx = rx.clone();
+            async move {
+                let approval = rx.lock().await.recv().await.unwrap();
+                approval.reply.send(crate::engine::Decision::Deny).expect("tool still waiting");
+            }
+        });
+        let denied = call(&tools, "desktop_act", sensitive.clone()).await.unwrap_err().to_string();
+        host.await.unwrap();
+        assert!(denied.contains("denied by the host approval gate"), "{denied}");
+        assert!(denied.contains("not executed"), "{denied}");
+        // Cancel (prompt dropped): a refusal, never a silent approval.
+        let host = tokio::spawn({
+            let rx = rx.clone();
+            async move {
+                drop(rx.lock().await.recv().await.unwrap());
+            }
+        });
+        let cancelled = call(&tools, "desktop_act", sensitive.clone()).await.unwrap_err().to_string();
+        host.await.unwrap();
+        assert!(cancelled.contains("approval prompt was cancelled"), "{cancelled}");
+        // Without a gate the sensitive action is refused; the model's flag is irrelevant.
+        let bare = Root::new().tools(false, true);
+        let out = call(&bare, "desktop_act", sensitive).await.unwrap_err().to_string();
+        assert!(out.contains("not attached here"), "{out}");
+    }
+
+    /// The allow leg proven by its side effect: a host-approved sensitive action reaches
+    /// the driver, and a denied one never does. A fake `gnome-calculator` first on PATH
+    /// records its argv; the approval decides which of the two identical calls ran.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn desktop_approved_action_runs_and_denied_never_reaches_the_driver() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        let ran = root.0.join("calculator-ran");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("gnome-calculator");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\nprintf '%s' \"$@\" > '{}'\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in ["PATH", "DISPLAY", "WAYLAND_DISPLAY", "LYONFALL_DESKTOP_SOCKET"] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tools = root.tools(false, true).with_approvals(tx);
+        let open = json!({"command":"open calculator"});
+        // Allowed once: the driver runs and the call succeeds with its own summary.
+        let run = tokio::spawn({
+            let tools = tools.clone();
+            let open = open.clone();
+            async move { call(&tools, "desktop_reflex", open).await.map_err(|e| e.to_string()) }
+        });
+        let approval = rx.recv().await.unwrap();
+        assert!(approval.once_only && approval.summary.contains("open_app"), "{}", approval.summary);
+        approval.reply.send(crate::engine::Decision::Once).expect("tool still waiting");
+        let out = run.await.unwrap().expect("an approved action succeeds");
+        assert!(out.contains("calculator"), "{out}");
+        // The driver is launched asynchronously: poll for its marker instead of racing it.
+        let mut marker = None;
+        for _ in 0..20 {
+            if let Ok(text) = std::fs::read_to_string(&ran) {
+                marker = Some(text);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(marker.as_deref(), Some(""), "the driver was launched with no arguments");
+        // The same call again prompts again: a grant is once-only, so deny it and the
+        // driver is not launched a second time.
+        std::fs::remove_file(&ran).unwrap();
+        let run = tokio::spawn({
+            let tools = tools.clone();
+            let open = open.clone();
+            async move { call(&tools, "desktop_reflex", open).await.map_err(|e| e.to_string()) }
+        });
+        let approval = rx.recv().await.expect("a second identical call prompts again");
+        approval.reply.send(crate::engine::Decision::Deny).expect("tool still waiting");
+        let refused = run.await.unwrap().expect_err("a denied action fails");
+        assert!(refused.contains("denied by the host approval gate") && refused.contains("not executed"), "{refused}");
+        assert!(!ran.exists(), "a denied action reached the driver");
     }
 
     #[cfg(not(target_os = "macos"))]

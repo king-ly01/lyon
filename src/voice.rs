@@ -2574,30 +2574,39 @@ fn runtime_dir_in_for(base: &Path, host: Host) -> Option<PathBuf> {
 /// loader needs from that host's release layout, a non-empty file where the
 /// loader looks (in `bin`, the executable's directory, or in `lib`, which the
 /// launcher puts on `PATH`): a stub, a half-unpacked archive or another
-/// platform's libraries is not installed.
+/// platform's libraries is not installed. `bin` and `lib` themselves must be
+/// real directories: a linked one is never followed, whatever it points at.
 fn runtime_complete_for(dir: &Path, host: Host) -> bool {
-    if !nonempty_file(&dir.join("bin").join(host.exe())) {
+    if !is_real_directory(dir) {
+        return false;
+    }
+    let bin = dir.join("bin");
+    let lib = dir.join("lib");
+    if !is_real_directory(&bin) || !nonempty_file(&bin.join(host.exe())) {
         return false;
     }
     if host == Host::Windows {
         // The loader takes bin/onnxruntime.dll from the executable's own directory
         // before anything on PATH, so a copy that is present but empty shadows a
         // valid lib/onnxruntime.dll: lib is only accepted when bin has no copy.
-        let beside = dir.join("bin").join("onnxruntime.dll");
+        let beside = bin.join("onnxruntime.dll");
         return if std::fs::symlink_metadata(&beside).is_ok() {
             nonempty_file(&beside)
         } else {
-            nonempty_file(&dir.join("lib").join("onnxruntime.dll"))
+            is_real_directory(&lib) && nonempty_file(&lib.join("onnxruntime.dll"))
         };
     }
-    [dir.join("bin"), dir.join("lib")]
+    [bin, lib]
         .iter()
-        .any(|place| host.has_dependencies(place))
+        .any(|place| is_real_directory(place) && host.has_dependencies(place))
 }
 
-/// `path` is a file with bytes in it.
+/// `path` is itself a regular file with bytes in it. The link is never followed:
+/// a symbolic link — even one pointing at a real file — is not a payload file.
 fn nonempty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file() && meta.len() > 0
+    })
 }
 
 /// Whether `dir` directly holds a non-empty file whose lower-case name passes `wanted`.
@@ -2611,8 +2620,10 @@ fn nonempty_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             wanted(&name)
                 && entry
+                    // The link is never followed: only the entry itself counts.
                     .metadata()
                     .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+                && std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.file_type().is_file())
         })
 }
 
@@ -2623,7 +2634,7 @@ pub fn native_model_dir(id: &str) -> Option<PathBuf> {
         models_root.join(spec.id),
         models_root.join(spec.extracted_dir),
     ] {
-        if cand.is_dir() && has_native_model_files(&cand, spec.kind) {
+        if is_real_directory(&cand) && has_native_model_files(&cand, spec.kind) {
             return Some(cand);
         }
     }
@@ -2685,6 +2696,9 @@ pub(crate) fn whisper_model_files(dir: &Path) -> Option<(PathBuf, PathBuf, PathB
 /// non-empty selectors inference uses: a SenseVoice model and its tokens, or a
 /// Whisper encoder, decoder and tokens.
 fn has_native_model_files(dir: &Path, kind: &str) -> bool {
+    if !is_real_directory(dir) {
+        return false;
+    }
     if kind == "sensevoice" {
         sense_voice_model_file(dir).is_some() && sense_voice_tokens_file(dir).is_some()
     } else {
@@ -2702,7 +2716,14 @@ fn model_dir_in(unpacked: &Path, spec: &NativeModelSpec) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|dir| dir.is_dir() && has_native_model_files(dir, spec.kind))
+        .find(|dir| is_real_directory(dir) && has_native_model_files(dir, spec.kind))
+}
+
+/// Whether `path` is a directory and not a link to one: the payload directories
+/// are unpacked by [`unpack`], which never creates links, so a link here is an
+/// archive trying to have its contents recognised somewhere else.
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
 /// The one native model Lyon uses, whatever a legacy config or language says.
@@ -3255,18 +3276,29 @@ fn redact(text: &str) -> String {
     out
 }
 
-/// A directory below `parent` that is removed when the guard is dropped.
+/// A directory below `parent` that is removed when the guard is dropped. It is
+/// created exclusively — `create_dir`, never `create_dir_all`, so an object that
+/// already stands at the chosen name is never accepted and nothing below an
+/// existing one is written into — under an unpredictable name, with mode 0700
+/// so nothing outside this process can read the payload while it is unpacked.
 struct Staging(PathBuf);
 
 impl Staging {
-    fn new(parent: &Path, what: &str) -> Staging {
-        let path = parent.join(format!(
-            ".lyon-voice-{what}-{}-{}",
-            std::process::id(),
-            crate::platform::serial()
-        ));
-        let _ = std::fs::create_dir_all(&path);
-        Staging(path)
+    /// Makes a new staging directory below `parent`. `parent` must exist: a
+    /// missing parent is an error, not something to create on the user's behalf.
+    fn create(parent: &Path, what: &str) -> std::io::Result<Staging> {
+        for _ in 0..8 {
+            let random = crate::voice_daemon::random_bytes::<16>()
+                .ok_or_else(|| std::io::Error::other("OS random source unavailable"))?;
+            let name = format!(".lyon-voice-{what}-{}", hex(&random));
+            let path = parent.join(name);
+            match private_create_dir(&path) {
+                Ok(()) => return Ok(Staging(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::other("could not make a fresh staging directory"))
     }
 
     fn path(&self) -> &Path {
@@ -3276,7 +3308,32 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = remove_path(&self.0);
+    }
+}
+
+/// Lower-case hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Makes `path` as a directory only this user can enter (0700 on Unix). It must
+/// not exist: an existing object is `AlreadyExists`, never replaced.
+fn private_create_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
     }
 }
 
@@ -3334,7 +3391,7 @@ async fn fetch_gitee_within(
     dest: &Path,
     limits: Limits,
 ) -> Attempt<()> {
-    let staging = Staging::new(parent, "gitee");
+    let staging = Staging::create(parent, "gitee").map_err(|e| format!("无法创建临时目录：{e}"))?;
     let stderr = staging.path().join("clone.stderr");
     let mut command = tokio::process::Command::new("git");
     command
@@ -3490,8 +3547,92 @@ fn check_sum(sums: &Path, archive: &str, digest: impl std::fmt::LowerHex) -> Att
     }
 }
 
+/// Runs `tar` with `args`, writing its error output to `stderr`, and returns its
+/// stdout; a run that neither fails nor finishes within `limits.unpack` is cut off.
+async fn tar_output(args: &[&std::ffi::OsStr], stderr: &Path, limits: Limits) -> Attempt<Vec<u8>> {
+    let mut command = tokio::process::Command::new("tar");
+    command.args(args).stdout(std::process::Stdio::piped());
+    crate::platform::own_group(&mut command);
+    let output = tokio::time::timeout(limits.unpack, command.output())
+        .await
+        .map_err(|_| "超时".to_owned())?
+        .map_err(|e| format!("需要系统 tar（{e}）"))?;
+    let _ = std::fs::write(stderr, &output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "解压原生语音包失败：{}",
+            last_stderr(stderr).unwrap_or_else(|| "没有输出".to_owned())
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// The members of the archive, each refused when it is a link or when its name
+/// leaves the directory it is unpacked into. Only fields shared by every tar
+/// layout are used: the type flag is the first character of each verbose (`-tv`)
+/// line — GNU and BSD tar differ in the owner/group and date columns — while the
+/// names come from the plain (`-t`) listing, which prints nothing but one raw
+/// member name per line.
+fn checked_members(names: &[u8], verbose: &[u8]) -> Attempt<Vec<PathBuf>> {
+    let mut typed = 0usize;
+    for line in String::from_utf8_lossy(verbose).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match line.chars().next() {
+            Some('-' | 'd') => {}
+            Some('l') => return Err("压缩包里有符号链接：已拒绝解压".to_owned()),
+            Some('h') => return Err("压缩包里有硬链接：已拒绝解压".to_owned()),
+            _ => return Err("压缩包条目类型不受支持：已拒绝解压".to_owned()),
+        }
+        typed += 1;
+    }
+    let mut members = Vec::new();
+    for line in String::from_utf8_lossy(names).lines() {
+        let name = line.trim_end_matches('\r');
+        if name.is_empty() {
+            continue;
+        }
+        if typed == 0 {
+            return Err("压缩包条目格式无效".to_owned());
+        }
+        typed -= 1;
+        // Only plain files and directories are ever unpacked; a link of either
+        // kind would place something outside the archive's own tree or let a later
+        // entry write through it.
+        let name = name.trim_end_matches('/');
+        check_member_name(name)?;
+        members.push(PathBuf::from(name));
+    }
+    if typed != 0 {
+        return Err("压缩包条目格式无效".to_owned());
+    }
+    Ok(members)
+}
+
+/// A member name that stays inside the unpack directory: relative, without a
+/// `..` component, without control characters, and without a Windows drive or
+/// UNC prefix, whichever platform unpacks it.
+fn check_member_name(name: &str) -> Attempt<()> {
+    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
+        return Err(format!("压缩包里的路径不受信任（{name}）：已拒绝解压"));
+    }
+    if name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+        || name.split('/').any(|part| part.is_empty() && name != part || part == "..")
+    {
+        return Err(format!("压缩包里的路径不受信任（{name}）：已拒绝解压"));
+    }
+    Ok(())
+}
+
 /// Unpacks the tar.bz2 at `archive` into the empty `into` with the system tar,
-/// cut off after `limits.unpack`. Bytes that are not a bzip2 stream are refused first.
+/// cut off after `limits.unpack`. Bytes that are not a bzip2 stream are refused
+/// first. The archive is listed before it is extracted and every member name is
+/// checked; links of either kind are refused. After extraction the directory is
+/// walked without following links, and anything that is not a plain file or a
+/// directory — or a listed member that is missing — fails the attempt.
 async fn unpack(archive: &Path, into: &Path, limits: Limits) -> Attempt<()> {
     let mut head = [0u8; 3];
     let mut file = std::fs::File::open(archive).map_err(|e| format!("无法读取下载的文件：{e}"))?;
@@ -3501,19 +3642,52 @@ async fn unpack(archive: &Path, into: &Path, limits: Limits) -> Attempt<()> {
         return Err("收到的不是 tar.bz2 文件（可能是错误页）".to_owned());
     }
     let stderr = archive.with_extension("tar.stderr");
-    let mut command = tokio::process::Command::new("tar");
-    command.arg("-xjf").arg(archive).arg("-C").arg(into);
-    let status = run_bounded(
-        &mut command,
-        &stderr,
-        limits.unpack,
-        "解压原生语音包失败（需要系统 tar）",
-    )
-    .await
-    .map_err(|reason| format!("解压原生语音包失败：{reason}"))?;
-    if !status.success() {
-        let said = last_stderr(&stderr).unwrap_or_else(|| "没有输出".to_owned());
-        return Err(format!("解压原生语音包失败：{said}"));
+    let archive_name = archive.as_os_str();
+    let names = tar_output(&["-tf".as_ref(), archive_name], &stderr, limits).await?;
+    let verbose = tar_output(&["-tvf".as_ref(), archive_name], &stderr, limits).await?;
+    let members = checked_members(&names, &verbose)?;
+    let extracted = tar_output(&["-xjf".as_ref(), archive_name, "-C".as_ref(), into.as_os_str(), "--no-same-owner".as_ref(), "--no-same-permissions".as_ref()], &stderr, limits).await?;
+    let _ = extracted;
+    verify_unpacked(into, &members)?;
+    Ok(())
+}
+
+/// Walks `root` without following links: every entry is a plain file or a
+/// directory, nothing is a link of either kind, and every `member` of the
+/// listing stands below `root` as what tar said it is.
+fn verify_unpacked(root: &Path, members: &[PathBuf]) -> Attempt<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("无法检查解压结果：{e}"))? {
+            let entry = entry.map_err(|e| format!("无法检查解压结果：{e}"))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("无法检查解压结果：{e}"))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                return Err(format!("解压结果里有符号链接（{}）：已拒绝安装", path.display()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{FileTypeExt, MetadataExt};
+                if kind.is_symlink_dir() || meta.file_attributes() & 0x0400 != 0 {
+                    return Err(format!("解压结果里有链接（{}）：已拒绝安装", path.display()));
+                }
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if !meta.is_file() {
+                return Err(format!("解压结果里有不支持的文件类型（{}）：已拒绝安装", path.display()));
+            }
+        }
+    }
+    for member in members {
+        let path = root.join(member);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return Err(format!("解压结果缺少 {}：已拒绝安装", member.display()));
+        };
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(format!("解压结果里的 {} 不是普通文件：已拒绝安装", member.display()));
+        }
     }
     Ok(())
 }
@@ -3534,72 +3708,6 @@ async fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
-}
-
-/// The same for a guard being dropped, which cannot wait on the runtime.
-fn rename_retry_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last = None;
-    for attempt in 0..RENAME_TRIES {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) => last = Some(error),
-        }
-        if attempt + 1 < RENAME_TRIES {
-            std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
-}
-
-/// What stood at a publication target — a directory, a regular file or a
-/// symlink — moved out of the way. It goes back where it was when the guard is
-/// dropped unless the publication committed, so a publication that fails or is
-/// cancelled while retrying leaves neither the target missing nor the old
-/// target under an `.unusable` name.
-struct Aside {
-    target: PathBuf,
-    path: PathBuf,
-    moved: bool,
-}
-
-impl Aside {
-    /// A new sibling name for the old target, on the same filesystem.
-    fn name_for(target: &Path) -> PathBuf {
-        target.with_extension(format!(
-            "unusable-{}-{}",
-            std::process::id(),
-            crate::platform::serial()
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The old target has been moved to [`Aside::path`]; from here on it must
-    /// be put back or deleted with [`Aside::commit`].
-    fn moved(&mut self) {
-        self.moved = true;
-    }
-
-    /// Puts the old target back where it was.
-    fn restore(&mut self) -> std::io::Result<()> {
-        if !self.moved {
-            return Ok(());
-        }
-        rename_retry_blocking(&self.path, &self.target)?;
-        self.moved = false;
-        Ok(())
-    }
-
-    /// Deletes the old target — regular file, symlink or directory — now that
-    /// the new one is in place. A symlink is removed itself, never followed.
-    fn commit(&mut self) {
-        if self.moved {
-            let _ = remove_path(&self.path);
-            self.moved = false;
-        }
-    }
 }
 
 /// Whether anything stands at `path` — a directory, a regular file or a link,
@@ -3693,45 +3801,46 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-impl Drop for Aside {
-    fn drop(&mut self) {
-        if self.moved {
-            let _ = self.restore();
-        }
+/// Moves `from` onto `to`. When something already stands at `to`, the two names
+/// are exchanged in one step with `renameat2(RENAME_EXCHANGE)`, so the target is
+/// never missing and never holds a half-published tree; the old tree then stands
+/// at `from` and is deleted. Without the exchange there is no way to publish
+/// atomically over an existing target, so the publication fails with the target
+/// untouched rather than moving it aside.
+async fn replace_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !destination_present(to)? {
+        return rename_retry(from, to).await;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd"))]
+    {
+        exchange_paths(from, to)?;
+        // `from` now holds the old tree; its removal is not what makes the
+        // publication visible, so a failure here is only reported.
+        return remove_path(from).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd")))]
+    {
+        let _ = from;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot atomically replace an existing target on this platform",
+        ))
     }
 }
 
-/// Moves `from` onto `to`. What already stands at `to` — a directory, a regular
-/// file or a symlink — is moved aside first; if the move fails or the task is
-/// cancelled before the new directory is in place, the guard puts the old one
-/// back, and once it is in place the old one is deleted, so no `.unusable` name
-/// stays behind either way. The caller only installs what it found unusable.
-async fn replace_directory(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut old = None;
-    if destination_present(to)? {
-        let mut aside = Aside {
-            target: to.to_path_buf(),
-            path: Aside::name_for(to),
-            moved: false,
-        };
-        rename_retry(to, aside.path()).await?;
-        aside.moved();
-        old = Some(aside);
-    }
-    match rename_retry(from, to).await {
-        Ok(()) => {
-            if let Some(old) = &mut old {
-                old.commit();
-            }
-            Ok(())
-        }
-        Err(error) => {
-            if let Some(old) = &mut old {
-                let _ = old.restore();
-            }
-            Err(error)
-        }
-    }
+/// Swaps the two names in one step with `renameat2(RENAME_EXCHANGE)`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd"))]
+fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        a,
+        rustix::fs::CWD,
+        b,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(std::io::Error::from)
 }
 
 /// Fetches, unpacks and installs one source's archive into a staging directory
@@ -3743,7 +3852,8 @@ async fn try_source(
     fetcher: &dyn Fetcher,
     limits: Limits,
 ) -> Attempt<PathBuf> {
-    let staging = Staging::new(&plan.root, "staging");
+    let staging = Staging::create(&plan.root, "staging")
+        .map_err(|e| format!("无法创建临时目录（{}）：{e}", plan.root.display()))?;
     let archive = staging.path().join("download.tar.bz2");
     fetcher.fetch(source, &plan.archive, &archive).await?;
     if let Some(pinned) = &plan.sha256 {
@@ -3755,7 +3865,7 @@ async fn try_source(
         }
     }
     let unpacked = staging.path().join("unpacked");
-    std::fs::create_dir_all(&unpacked).map_err(|e| format!("无法创建临时目录：{e}"))?;
+    std::fs::create_dir(&unpacked).map_err(|e| format!("无法创建临时目录：{e}"))?;
     unpack(&archive, &unpacked, limits).await?;
     let found = plan
         .payload
@@ -5364,6 +5474,78 @@ pub fn diagnose() -> String {
     )
 }
 
+/// How Linux speech is invoked: `--` always precedes the text so a reply that
+/// starts with `-` cannot become an option, Chinese text gets a Chinese voice on
+/// espeak, and `spd-say` is told to wait so that a later cancel interrupts it
+/// (`-C`) instead of only killing the client process. Shared by the daemon's
+/// reply speaker and the tests so both spell the invocation the same way.
+pub(crate) mod tts {
+    #[derive(Debug)]
+    pub(crate) struct TtsCommand {
+        pub program: &'static str,
+        pub args: Vec<std::ffi::OsString>,
+    }
+
+    /// `spd-say -C`: stops whatever the speech daemon is still saying.
+    pub(crate) fn tts_cancel_command() -> Option<TtsCommand> {
+        which_tts("spd-say").then(|| TtsCommand {
+            program: "spd-say",
+            args: vec!["-C".into()],
+        })
+    }
+
+    /// The first Linux synthesizer that is installed, with `text` as its last argument.
+    pub(crate) fn tts_command_for(text: &str) -> Option<TtsCommand> {
+        let program = ["spd-say", "espeak-ng", "espeak"]
+            .into_iter()
+            .find(|bin| which_tts(bin))?;
+        Some(TtsCommand {
+            program,
+            args: tts_args_for(program, text),
+        })
+    }
+
+    /// The arguments for `program` and `text`: `-w` so spd-say waits (and `-C` can
+    /// interrupt it), `-v zh` for Chinese text on espeak, `--`, then the spoken text.
+    pub(crate) fn tts_args_for(program: &str, text: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        if program == "spd-say" {
+            args.push("-w".into());
+        } else if text.chars().any(is_cjk_char) {
+            args.extend(["-v".into(), "zh".into()]);
+        }
+        args.push("--".into());
+        args.push(speech_safe(text).into());
+        args
+    }
+
+    pub(crate) fn which_tts(bin: &str) -> bool {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
+    }
+
+    pub(crate) fn is_cjk_char(c: char) -> bool {
+        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF)
+    }
+
+    /// Spoken text with option-looking and shell-looking tokens removed, so a reply
+    /// quoting a command line is read as words, never as flags for the synthesizer.
+    pub(crate) fn speech_safe(text: &str) -> String {
+        text.split_whitespace()
+            .filter(|word| {
+                let flags_only = word.starts_with('-')
+                    && word.trim_start_matches('-').chars().all(|c| c.is_ascii_alphanumeric());
+                !flags_only
+                    && !word.contains(['$', '`', ';', '&', '|'])
+                    && !word.starts_with('(')
+                    && !word.ends_with(')')
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5858,6 +6040,36 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// Whether an existing target can be exchanged onto `from` in one step here:
+    /// without `renameat2(RENAME_EXCHANGE)` [`replace_directory`] refuses with
+    /// `Unsupported` rather than moving the target aside.
+    const ATOMIC_REPLACE: bool = cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ));
+
+    /// Publishes `from` over `to` and says whether it replaced it. On a platform
+    /// without the exchange the call refuses and `to` stays exactly where it was.
+    async fn replaces_existing(from: &Path, to: &Path) -> bool {
+        let result = replace_directory(from, to).await;
+        if ATOMIC_REPLACE {
+            result.unwrap();
+            return true;
+        }
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported,
+            "a platform without the exchange must refuse rather than move the target aside"
+        );
+        assert!(
+            destination_present(to).unwrap(),
+            "the destination is never left missing"
+        );
+        false
     }
 
     /// Whether the system `tar` can unpack bzip2 archives, as the installer needs.
@@ -6452,7 +6664,22 @@ mod tests {
         std::fs::write(other.join("base-tokens.txt"), b"working-tokens").unwrap();
         let scripted = Scripted::new([Reply::Serve(sense_voice_archive())]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-        let installed = install(&plan, &scripted, quick()).await.unwrap();
+        let installed = install(&plan, &scripted, quick()).await;
+        if !ATOMIC_REPLACE {
+            // Without the exchange primitive the publication is refused outright and
+            // the unusable directory stays exactly where it was, never moved aside.
+            let error = installed.unwrap_err().to_string();
+            assert!(error.contains("无法安装到"), "{error}");
+            assert_eq!(std::fs::read(broken.join("partial.txt")).unwrap(), b"half");
+            assert!(has_native_model_files(&other, "whisper"));
+            assert_eq!(
+                entries(&root.0),
+                vec!["sensevoice-small".to_owned(), "whisper-base".to_owned()],
+                "a refused publication leaves no staging or staging-remnant behind"
+            );
+            return;
+        }
+        let installed = installed.unwrap();
         assert_eq!(installed, broken);
         assert!(has_native_model_files(&installed, NATIVE_MODELS[0].kind));
         assert!(
@@ -6468,6 +6695,257 @@ mod tests {
             entries(&root.0),
             vec!["sensevoice-small".to_owned(), "whisper-base".to_owned()]
         );
+    }
+
+    /// A tar.bz2 holding `files` plus a symbolic link `link -> target`, as a
+    /// hostile or corrupted mirror could serve.
+    fn packed_with_symlink(files: &[(&str, &[u8])], link: (&str, &str)) -> Vec<u8> {
+        let work = scratch("pack-link");
+        let src = work.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for (name, bytes) in files {
+            let path = src.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(link.1, src.join(link.0)).unwrap();
+        let archive = work.0.join("fixture.tar.bz2");
+        let made = std::process::Command::new("tar")
+            .arg("-cjf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "tar -cjf: {}", String::from_utf8_lossy(&made.stderr));
+        std::fs::read(&archive).unwrap()
+    }
+
+    /// A tar.bz2 holding `files` plus a hard link `alias` of `of`.
+    fn packed_with_hardlink(files: &[(&str, &[u8])], alias: &str, of: &str) -> Vec<u8> {
+        let work = scratch("pack-hard");
+        let src = work.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for (name, bytes) in files {
+            let path = src.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        std::fs::hard_link(src.join(of), src.join(alias)).unwrap();
+        let archive = work.0.join("fixture.tar.bz2");
+        let made = std::process::Command::new("tar")
+            .arg("-cjf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "tar -cjf: {}", String::from_utf8_lossy(&made.stderr));
+        std::fs::read(&archive).unwrap()
+    }
+
+    /// A tar.bz2 holding exactly the named entries, including a `..` component
+    /// or an absolute name, which `tar -cjf` would refuse: the archive is
+    /// assembled with Python's `tarfile` so the member names are what a hostile
+    /// mirror could send. Members are read from a JSON file beside the archive.
+    fn packed_raw(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let work = scratch("pack-raw");
+        let listing: Vec<serde_json::Value> = members
+            .iter()
+            .map(|(name, data)| serde_json::json!([name, data]))
+            .collect();
+        std::fs::write(work.0.join("members.json"), serde_json::to_vec(&listing).unwrap()).unwrap();
+        std::fs::write(
+            work.0.join("make.py"),
+            r#"
+import io, json, sys, tarfile
+members = json.load(open(sys.argv[1]))
+with tarfile.open(sys.argv[2], "w:bz2") as t:
+    for name, data in members:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(bytes(data)))
+"#,
+        )
+        .unwrap();
+        let made = std::process::Command::new("python3")
+            .arg(work.0.join("make.py"))
+            .arg(work.0.join("members.json"))
+            .arg(work.0.join("fixture.tar.bz2"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "python3: {}", String::from_utf8_lossy(&made.stderr));
+        std::fs::read(work.0.join("fixture.tar.bz2")).unwrap()
+    }
+
+    /// R-TL-P0-6: an archive carrying a symbolic link is refused before anything
+    /// is unpacked into the install root, and nothing stays behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_symlink_is_refused_and_nothing_is_installed() {
+        if !tar_handles_bzip2() {
+            eprintln!("skipping: no tar with bzip2 support");
+            return;
+        }
+        let root = scratch("refuse-link");
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let bytes = packed_with_symlink(
+            &[
+                (format!("{dir}/model.int8.onnx").as_str(), b"onnx" as &[u8]),
+                (format!("{dir}/tokens.txt").as_str(), b"tokens\n" as &[u8]),
+            ],
+            ("escape", "/etc/passwd"),
+        );
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("a link must be refused");
+        assert!(error.to_string().contains("符号链接"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
+    }
+
+    /// R-TL-P0-6: an archive carrying a hard link is refused the same way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_hardlink_is_refused() {
+        if !tar_handles_bzip2() {
+            eprintln!("skipping: no tar with bzip2 support");
+            return;
+        }
+        let root = scratch("refuse-hard");
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let bytes = packed_with_hardlink(
+            &[
+                (format!("{dir}/model.int8.onnx").as_str(), b"onnx" as &[u8]),
+                (format!("{dir}/tokens.txt").as_str(), b"tokens\n" as &[u8]),
+            ],
+            "alias",
+            &format!("{dir}/tokens.txt"),
+        );
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("a link must be refused");
+        assert!(error.to_string().contains("硬链接"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
+    }
+
+    /// R-TL-P0-6: an archive whose member name leaves the unpack directory —
+    /// `..`, an absolute path, a Windows drive prefix — is refused.
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_escaping_member_name_is_refused() {
+        if !tar_handles_bzip2() {
+            eprintln!("skipping: no tar with bzip2 support");
+            return;
+        }
+        for name in ["../escape", "/etc/escape", "C:\\escape", "a/../../escape"] {
+            let root = scratch("refuse-name");
+            let bytes = packed_raw(&[(name, b"x" as &[u8])]);
+            let scripted = Scripted::new([Reply::Serve(bytes)]);
+            let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+            let error = install(&plan, &scripted, quick()).await.err().expect("an escaping name must be refused");
+            assert!(error.to_string().contains("不受信任"), "{name}: {error}");
+            assert_eq!(entries(&root.0), Vec::<String>::new(), "{name}: nothing stays behind");
+        }
+    }
+
+    /// R-TL-P0-6: a member name that is a plain name inside the tree is accepted
+    /// by the name check itself, and every escaping form is refused.
+    #[test]
+    fn r_tl_p0_6_member_name_check() {
+        for good in ["pkg", "pkg/bin/tool", "./pkg/tool", "pkg/./tool"] {
+            check_member_name(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "",
+            "/abs",
+            "../up",
+            "pkg/../up",
+            "a/../../up",
+            "C:\\drive",
+            "\\\\server\\share",
+            "pkg\\tool",
+            "pkg:stream",
+            "pkg/\u{1}x",
+            "pkg//tool",
+        ] {
+            assert!(check_member_name(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    /// R-TL-P0-6: the staging directory is made exclusively with an unpredictable
+    /// name and private permissions; a missing parent is an error.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_6_staging_is_exclusive_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = scratch("staging");
+        let staging = Staging::create(&parent.0, "unit").unwrap();
+        let name = staging.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".lyon-voice-unit-"), "{name}");
+        assert!(!name.contains(&std::process::id().to_string()), "no pid in {name}");
+        let mode = std::fs::metadata(staging.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // An object at the chosen name is never accepted: the same name cannot be
+        // created again, and a stale object below the parent is left alone.
+        assert!(std::fs::remove_dir(staging.path()).is_ok());
+        std::fs::write(staging.path(), b"stale").unwrap();
+        let second = Staging::create(&parent.0, "unit").unwrap();
+        assert_ne!(second.path(), staging.path());
+        assert_eq!(std::fs::read(staging.path()).unwrap(), b"stale");
+        let missing = parent.0.join("missing");
+        assert!(Staging::create(&missing, "unit").is_err(), "a missing parent is an error");
+    }
+
+    /// R-TL-P0-6: a payload file is recognised only when the entry itself is a
+    /// regular file; a symbolic link to a real model is not a model.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_6_payload_recognition_does_not_follow_links() {
+        let work = scratch("recognise");
+        let real = scratch("recognise-real");
+        let real = real.0.clone();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("model.int8.onnx"), b"onnx").unwrap();
+        std::fs::write(real.join("tokens.txt"), b"tokens\n").unwrap();
+        let linked = work.0.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(real.join("model.int8.onnx"), linked.join("model.int8.onnx")).unwrap();
+        std::os::unix::fs::symlink(real.join("tokens.txt"), linked.join("tokens.txt")).unwrap();
+        assert!(has_native_model_files(&real, "sensevoice"));
+        assert!(!has_native_model_files(&linked, "sensevoice"), "links are not a payload");
+        std::fs::remove_file(linked.join("model.int8.onnx")).unwrap();
+        std::fs::write(linked.join("model.int8.onnx"), b"onnx").unwrap();
+        assert!(!has_native_model_files(&linked, "sensevoice"), "one link still fails");
+        // A directory reached through a link is not a payload directory either.
+        let via_link = work.0.join("via-link");
+        std::os::unix::fs::symlink(&real, &via_link).unwrap();
+        assert!(model_dir_in(&work.0, &NATIVE_MODELS[0]).is_none(), "a linked directory is not recognised");
+        // A real directory holding the model is recognised.
+        let plain = work.0.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("model.int8.onnx"), b"onnx").unwrap();
+        std::fs::write(plain.join("tokens.txt"), b"tokens\n").unwrap();
+        assert_eq!(model_dir_in(&work.0, &NATIVE_MODELS[0]), Some(plain));
+    }
+
+    /// R-TL-P0-6: publication swaps the finished tree in with one rename when the
+    /// target exists, so the target is never missing; the old tree is removed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn r_tl_p0_6_publication_exchanges_and_never_leaves_the_target_missing() {
+        let root = scratch("exchange");
+        let from = root.0.join("new");
+        let to = root.0.join("old");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("payload"), b"new").unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("payload"), b"old").unwrap();
+        replace_directory(&from, &to).await.unwrap();
+        assert_eq!(std::fs::read(to.join("payload")).unwrap(), b"new");
+        assert!(!from.exists(), "the old tree is removed");
+        assert_eq!(entries(&root.0), vec!["old".to_owned()]);
     }
 
     /// One reply of the loopback server.
@@ -7344,6 +7822,72 @@ mod tests {
         ));
     }
 
+    /// R-TL-P0-6: `bin` and `lib` must be real directories. A link standing where
+    /// either belongs is never followed, so pointing at a complete runtime does not
+    /// make a payload recognised.
+    #[cfg(unix)]
+    #[test]
+    fn native_download_runtime_rejects_a_linked_bin_or_lib() {
+        let root = scratch("host-links");
+        let real = root.0.join("real");
+        let lay = |dir: &Path, files: &[(&str, &[u8])]| {
+            for (name, bytes) in files {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+            }
+        };
+        let unix: &[(&str, &[u8])] = &[
+            ("bin/sherpa-onnx-offline", b"binary"),
+            ("lib/libonnxruntime.so.1.17.1", b"ort"),
+            ("lib/libsherpa-onnx-c-api.so", b"api"),
+        ];
+        lay(&real, unix);
+        assert!(runtime_complete_for(&real, Host::Linux), "the real layout is recognised");
+
+        // A real `bin` beside a linked `lib`, then a linked `bin` beside a real `lib`.
+        let linked_lib = root.0.join("linked-lib");
+        lay(&linked_lib, &unix[..1]);
+        std::os::unix::fs::symlink(real.join("lib"), linked_lib.join("lib")).unwrap();
+        assert!(
+            !runtime_complete_for(&linked_lib, Host::Linux),
+            "a linked lib is not a runtime"
+        );
+        let linked_bin = root.0.join("linked-bin");
+        lay(&linked_bin, &unix[1..]);
+        std::os::unix::fs::symlink(real.join("bin"), linked_bin.join("bin")).unwrap();
+        assert!(
+            !runtime_complete_for(&linked_bin, Host::Linux),
+            "a linked bin is not a runtime"
+        );
+
+        // The same on Windows, where a linked `lib` is the only place the loader
+        // would find onnxruntime.dll.
+        let real_win = root.0.join("real-win");
+        lay(
+            &real_win,
+            &[
+                ("bin/sherpa-onnx-offline.exe", b"binary"),
+                ("lib/onnxruntime.dll", b"ort"),
+            ],
+        );
+        assert!(runtime_complete_for(&real_win, Host::Windows));
+        let linked_win = root.0.join("linked-win");
+        lay(&linked_win, &[("bin/sherpa-onnx-offline.exe", b"binary")]);
+        std::os::unix::fs::symlink(real_win.join("lib"), linked_win.join("lib")).unwrap();
+        assert!(
+            !runtime_complete_for(&linked_win, Host::Windows),
+            "a linked lib holding onnxruntime.dll is not a runtime"
+        );
+
+        // Neither linked layout is found as an installed runtime below a base.
+        let base = scratch("host-links-base");
+        std::fs::rename(&linked_lib, base.0.join("linked-lib")).unwrap();
+        std::fs::rename(&linked_bin, base.0.join("linked-bin")).unwrap();
+        assert!(sherpa_bin_in(&base.0).is_none(), "a linked runtime is never installed");
+        assert!(runtime_dir_in(&base.0).is_none(), "no candidate below the base is complete");
+    }
+
     #[test]
     fn native_download_model_selectors_ignore_empty_files() {
         // Fixed INT8 requirement: an empty INT8 file next to a valid FP one never
@@ -7418,37 +7962,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_download_publication_restores_the_old_target_when_cancelled_or_failed() {
-        // The new directory cannot be renamed in, so the publication keeps retrying
-        // with the old target already moved aside; an abort while it retries must put
-        // the old target back and leave no `.unusable` directory.
-        let root = scratch("publish-abort");
-        let target = root.0.join("sensevoice-small");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("old.onnx"), b"old").unwrap();
-        let missing = root.0.join("missing-staging");
-        let aborted = tokio::time::timeout(
-            Duration::from_millis(80),
-            replace_directory(&missing, &target),
-        )
-        .await;
-        assert!(
-            aborted.is_err(),
-            "the failing rename retried past the abort"
-        );
-        assert_eq!(
-            std::fs::read(target.join("old.onnx")).unwrap(),
-            b"old",
-            "the old target was not put back after the abort"
-        );
-        assert_eq!(
-            entries(&root.0),
-            vec!["sensevoice-small".to_owned()],
-            "an .unusable directory stayed behind after the abort"
-        );
-
-        // The same when the retries run out and the publication reports the error.
-        let root = scratch("publish-failed");
+    async fn native_download_publication_leaves_the_old_target_untouched_when_it_fails() {
+        // A staging directory that cannot be exchanged in makes the publication fail
+        // outright: the old target is never moved aside, so it stays in place and no
+        // `.unusable` directory appears.
+        let root = scratch("publish-missing");
         let target = root.0.join("sensevoice-small");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("old.onnx"), b"old").unwrap();
@@ -7457,7 +7975,7 @@ mod tests {
         assert_eq!(
             std::fs::read(target.join("old.onnx")).unwrap(),
             b"old",
-            "the old target was not put back after the failure"
+            "the old target was disturbed by a failed publication"
         );
         assert_eq!(
             entries(&root.0),
@@ -7476,7 +7994,18 @@ mod tests {
         let from = root.0.join("new-model");
         std::fs::create_dir_all(&from).unwrap();
         std::fs::write(from.join("model.onnx"), b"new").unwrap();
-        replace_directory(&from, &target).await.unwrap();
+        if !replaces_existing(&from, &target).await {
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"old file",
+                "the old file stays at the destination"
+            );
+            assert_eq!(
+                entries(&root.0),
+                vec!["new-model".to_owned(), "sensevoice-small".to_owned()]
+            );
+            return;
+        }
         assert!(
             target.is_dir()
                 && !std::fs::symlink_metadata(&target)
@@ -7503,7 +8032,16 @@ mod tests {
             let from = root.0.join("new-model");
             std::fs::create_dir_all(&from).unwrap();
             std::fs::write(from.join("model.onnx"), b"new").unwrap();
-            replace_directory(&from, &target).await.unwrap();
+            if !replaces_existing(&from, &target).await {
+                assert!(
+                    std::fs::symlink_metadata(&target)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "the link stays at the destination"
+                );
+                return;
+            }
             assert_eq!(std::fs::read(target.join("model.onnx")).unwrap(), b"new");
             assert_eq!(
                 std::fs::read(elsewhere.0.join("keep.txt")).unwrap(),
@@ -8373,8 +8911,8 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "victim");
             // RFC 6455 nonces and masks come from the OS CSPRNG: two draws never
             // coincide, never come back all-zero, and the nonce is 16 bytes of base64.
-            let a = crate::voice_daemon::random_bytes_for_test::<32>().expect("OS random source");
-            let b = crate::voice_daemon::random_bytes_for_test::<32>().expect("OS random source");
+            let a = crate::voice_daemon::random_bytes::<32>().expect("OS random source");
+            let b = crate::voice_daemon::random_bytes::<32>().expect("OS random source");
             assert_ne!(a, b, "two draws differ");
             assert!(a.iter().any(|&x| x != 0) && b.iter().any(|&x| x != 0), "not a zero buffer");
             assert!(a.iter().any(|&x| x != 0xFF), "not a constant buffer");
@@ -9344,7 +9882,16 @@ mod tests {
             let from = root.0.join("new-model");
             std::fs::create_dir_all(&from).unwrap();
             std::fs::write(from.join("model.onnx"), b"new").unwrap();
-            replace_directory(&from, &target).await.unwrap();
+            if !replaces_existing(&from, &target).await {
+                assert!(
+                    std::fs::symlink_metadata(&target)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "the dangling link stays at the destination"
+                );
+                return;
+            }
             assert_eq!(
                 std::fs::read(target.join("model.onnx")).unwrap(),
                 b"new",
@@ -9430,73 +9977,7 @@ mod tests {
         }
     }
 
-    /// How Linux speech is invoked: `--` always precedes the text so a reply that
-    /// starts with `-` cannot become an option, Chinese text gets a Chinese voice on
-    /// espeak, and `spd-say` is told to wait so that a later cancel interrupts it
-    /// (`-C`) instead of only killing the client process.
-    #[derive(Debug)]
-    pub(crate) struct TtsCommand {
-        pub program: &'static str,
-        pub args: Vec<std::ffi::OsString>,
-    }
-
-    /// `spd-say -C`: stops whatever the speech daemon is still saying.
-    pub(crate) fn tts_cancel_command() -> Option<TtsCommand> {
-        which_tts("spd-say").then(|| TtsCommand {
-            program: "spd-say",
-            args: vec!["-C".into()],
-        })
-    }
-
-    /// The first Linux synthesizer that is installed, with `text` as its last argument.
-    pub(crate) fn tts_command_for(text: &str) -> Option<TtsCommand> {
-        let program = ["spd-say", "espeak-ng", "espeak"]
-            .into_iter()
-            .find(|bin| which_tts(bin))?;
-        Some(TtsCommand {
-            program,
-            args: tts_args_for(program, text),
-        })
-    }
-
-    /// The arguments for `program` and `text`: `-w` so spd-say waits (and `-C` can
-    /// interrupt it), `-v zh` for Chinese text on espeak, `--`, then the spoken text.
-    pub(crate) fn tts_args_for(program: &str, text: &str) -> Vec<std::ffi::OsString> {
-        let mut args: Vec<std::ffi::OsString> = Vec::new();
-        if program == "spd-say" {
-            args.push("-w".into());
-        } else if text.chars().any(is_cjk_char) {
-            args.extend(["-v".into(), "zh".into()]);
-        }
-        args.push("--".into());
-        args.push(speech_safe(text).into());
-        args
-    }
-
-    fn which_tts(bin: &str) -> bool {
-        std::env::var_os("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
-    }
-
-    fn is_cjk_char(c: char) -> bool {
-        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF)
-    }
-
-    /// Spoken text with option-looking and shell-looking tokens removed, so a reply
-    /// quoting a command line is read as words, never as flags for the synthesizer.
-    pub(crate) fn speech_safe(text: &str) -> String {
-        text.split_whitespace()
-            .filter(|word| {
-                let flags_only = word.starts_with('-')
-                    && word.trim_start_matches('-').chars().all(|c| c.is_ascii_alphanumeric());
-                !flags_only
-                    && !word.contains(['$', '`', ';', '&', '|'])
-                    && !word.starts_with('(')
-                    && !word.ends_with(')')
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
+    use super::tts::{speech_safe, tts_args_for, tts_command_for, tts_cancel_command};
 
     #[test]
     fn lnx_p2_1_rust_tts_safety() {

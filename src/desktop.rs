@@ -53,44 +53,115 @@ impl DesktopCancel {
         }
     }
 
+    /// Starts `command` in a process group of its own, so a cancel or a timeout takes
+    /// down the whole tree (a shell and what it spawned), never only the direct child.
+    /// The group is created by the parent before `exec`, through the standard library,
+    /// so a failure is reported by `spawn` instead of being ignored and leaving the
+    /// helper inside Lyon's own group.
     fn spawn_guarded(&self, command: &mut Command) -> Result<Option<std::process::Child>> {
         if self.is_cancelled() {
             return Ok(None);
         }
-        let mut child = command.spawn()?;
-        if self.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
+        let child = command.spawn()?;
         Ok(Some(child))
+    }
+
+    /// Ends the whole tree `child` leads, then reaps the child. The child must not
+    /// have been reaped yet: a zombie keeps its id reserved, so the group signalled
+    /// here is exactly the one `spawn_guarded` created and never a recycled id.
+    fn kill_child(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            // Negative pid signals the process group created in `spawn_guarded`.
+            // SAFETY: plain signal(2) on the group we own; the child has not been
+            // reaped yet, so the pid is still ours.
+            unsafe {
+                let _ = libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+
+    /// Whether `child` has exited, without reaping it: on Unix `waitid(WNOWAIT |
+    /// WNOHANG)` is used so the child stays a zombie and its id — the name of its
+    /// process group — cannot be reused while the pipes are still being drained.
+    fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            // SAFETY: waitid only writes into `info`; WNOWAIT leaves the child unreaped
+            // and WNOHANG makes the question non-blocking.
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let rc = libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                );
+                if rc == 0 {
+                    #[cfg(target_os = "linux")]
+                    let pid = info.si_pid();
+                    #[cfg(not(target_os = "linux"))]
+                    let pid = info.si_pid;
+                    return Ok(pid != 0);
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(child.try_wait()?.is_some())
+        }
     }
 
     fn wait_child(
         &self,
         mut child: std::process::Child,
-    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+    ) -> Result<Option<std::process::ExitStatus>> {
+        let deadline = Instant::now() + subprocess_timeout();
         loop {
             if self.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
+                Self::kill_child(&mut child);
                 return Ok(None);
             }
-            if let Some(status) = child.try_wait()? {
-                return Ok(Some(status));
+            match Self::exited(&mut child) {
+                Ok(true) => return child.wait().map(Some).map_err(Into::into),
+                Ok(false) => {}
+                Err(err) => {
+                    Self::kill_child(&mut child);
+                    return Err(err.into());
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            if Instant::now() >= deadline {
+                Self::kill_child(&mut child);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "desktop helper timed out",
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
-    fn run_status(
-        &self,
-        command: &mut Command,
-    ) -> Result<Option<std::process::ExitStatus>> {
+    fn run_status(&self, command: &mut Command) -> Result<Option<std::process::ExitStatus>> {
         let Some(child) = self.spawn_guarded(command)? else {
             return Ok(None);
         };
-        Ok(self.wait_child(child)?)
+        self.wait_child(child)
     }
 }
 
@@ -100,33 +171,97 @@ fn command_output_guarded(
 ) -> Result<Option<std::process::Output>> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::mpsc;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let Some(mut child) = cancel.spawn_guarded(command)? else {
         return Ok(None);
     };
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
+    let started = Instant::now();
+    let pipes: Vec<Box<dyn Read + Send>> = vec![
+        Box::new(child.stdout.take().unwrap()),
+        Box::new(child.stderr.take().unwrap()),
+    ];
+    let (tx, rx) = mpsc::channel();
+    let readers: Vec<std::thread::JoinHandle<()>> = pipes
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut pipe)| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                let _ = tx.send((index, buf));
+            })
+        })
+        .collect();
+    drop(tx);
+    // The child is reaped only after its pipes are in, so the group it leads keeps its
+    // name for a timeout that arrives while a descendant still holds the pipes.
+    loop {
+        if cancel.is_cancelled() {
+            DesktopCancel::kill_child(&mut child);
+            return Ok(None);
         }
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
+        match DesktopCancel::exited(&mut child) {
+            // Stay an unreaped zombie until the pipes are in: the leader's id still
+            // reserves the process-group id a timeout must signal.
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(err) => {
+                DesktopCancel::kill_child(&mut child);
+                return Err(err.into());
+            }
         }
-        buf
-    });
-    let status = match cancel.wait_child(child) {
-        Ok(Some(status)) => status,
-        Ok(None) => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+        if started.elapsed() >= subprocess_timeout() {
+            DesktopCancel::kill_child(&mut child);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "desktop helper timed out",
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The same deadline stays active until both pipes close: a descendant that
+    // inherited them cannot hold the caller after the helper itself exited.
+    let mut output = [Vec::new(), Vec::new()];
+    let mut pending = readers.len();
+    while pending > 0 {
+        let remaining = subprocess_timeout().saturating_sub(started.elapsed());
+        let (index, buf) = match rx.recv_timeout(remaining) {
+            Ok(received) => received,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                DesktopCancel::kill_child(&mut child);
+                // With the whole group gone the pipes close at once; a process that
+                // left the group (a new session) and kept them would be the only way
+                // this second wait runs out, and then the readers are left behind
+                // rather than the caller.
+                let mut left = pending;
+                while left > 0 {
+                    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok((index, buf)) => {
+                            output[index] = buf;
+                            left -= 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "desktop helper pipes did not close",
+                )
+                .into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        output[index] = buf;
+        pending -= 1;
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let status = child.wait()?;
+    let [stdout, stderr] = output;
     Ok(Some(std::process::Output {
         status,
         stdout,
@@ -426,6 +561,7 @@ pub fn classify_action_risk(action: &str, target_or_text: &str) -> RiskLevel {
             | "prev_tab"
             | "back"
             | "find"
+            | "stop"
     ) {
         return RiskLevel::Safe;
     }
@@ -455,7 +591,9 @@ pub fn classify_action_risk(action: &str, target_or_text: &str) -> RiskLevel {
         return RiskLevel::Confirm;
     }
 
-    RiskLevel::Safe
+    // Fail closed: an action this classifier does not recognize is not assumed benign,
+    // it waits for the host approval gate like any other sensitive operation.
+    RiskLevel::Confirm
 }
 
 // ============================================================================
@@ -972,6 +1110,26 @@ fn fill_os_random(_buf: &mut [u8]) -> bool {
     false
 }
 
+/// Upper bound for any single desktop helper; a hung screenshot or AppleScript
+/// call is killed (whole process group) instead of pinning the tool forever. The
+/// same bound covers the pipes the helper's descendants may still hold open.
+const SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+thread_local! {
+    static TIMEOUT_OVERRIDE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(SUBPROCESS_TIMEOUT) };
+}
+
+fn subprocess_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        TIMEOUT_OVERRIDE.with(|override_| override_.get())
+    }
+    #[cfg(not(test))]
+    {
+        SUBPROCESS_TIMEOUT
+    }
+}
+
 fn create_private_screenshot_dir() -> Option<PathBuf> {
     for _ in 0..16 {
         let dir = std::env::temp_dir().join(format!("lyon-screen-{}", screenshot_nonce()));
@@ -1114,6 +1272,14 @@ fn capture_screenshot_with_tools(
     }
 }
 
+/// The Windows screenshot script. The destination never appears in the text: it
+/// travels in `LYON_SCREENSHOT_DEST` so a path with a quote or `$` cannot alter the
+/// PowerShell statement.
+#[cfg(any(windows, test))]
+fn windows_screenshot_script() -> &'static str {
+    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save($env:LYON_SCREENSHOT_DEST); $g.Dispose(); $bmp.Dispose()"
+}
+
 fn capture_screenshot(
     dest: &Path,
     cancel: &DesktopCancel,
@@ -1140,13 +1306,10 @@ fn capture_screenshot(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = dest.display().to_string().replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{escaped}'); $g.Dispose(); $bmp.Dispose()"
-        );
         let mut command = Command::new("powershell");
         command
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &windows_screenshot_script()])
+            .env("LYON_SCREENSHOT_DEST", dest)
             .creation_flags(CREATE_NO_WINDOW);
         let status = match cancel.run_status(&mut command) {
             Ok(Some(status)) => status,
@@ -1342,6 +1505,34 @@ fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
     Ok(format!("已打开 {app}"))
 }
 
+/// The Windows focus script. The window query never appears in the text: it
+/// travels in `LYON_FOCUS_QUERY`, which keeps PowerShell 5.1 (a non-UTF-8 console)
+/// from mangling curly quotes and other non-ASCII characters in the title.
+#[cfg(any(windows, test))]
+fn windows_focus_script() -> &'static str {
+    "$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate($env:LYON_FOCUS_QUERY)) { 'OK' } else { exit 1 }"
+}
+
+/// The `osascript` arguments that activate the application named `query`. The name
+/// is passed after `--` as `run` argv, so a quote or backslash in it is never parsed
+/// as AppleScript source.
+#[cfg(any(target_os = "macos", test))]
+fn macos_focus_args(query: &str) -> Vec<std::ffi::OsString> {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "tell application (item 1 of argv) to activate",
+        "-e",
+        "end run",
+        "--",
+        query,
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect()
+}
+
 fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> {
     cancel.check()?;
     let q = query.trim();
@@ -1352,13 +1543,10 @@ fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> 
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = q.replace('\'', "''");
-        let ps = format!(
-            "$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate('{escaped}')) {{ 'OK' }} else {{ exit 1 }}"
-        );
         let mut command = Command::new("powershell");
         command
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &windows_focus_script()])
+            .env("LYON_FOCUS_QUERY", q)
             .creation_flags(CREATE_NO_WINDOW);
         let st = match cancel.run_status(&mut command)? {
             Some(status) => status,
@@ -1371,9 +1559,8 @@ fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> 
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped = q.replace('"', "\\\"");
         let mut command = Command::new("osascript");
-        command.args(["-e", &format!(r#"tell application "{escaped}" to activate"#)]);
+        command.args(macos_focus_args(q));
         let st = match cancel.run_status(&mut command)? {
             Some(status) => status,
             None => return Err(DESKTOP_CANCELLED.into()),
@@ -1517,7 +1704,7 @@ pub(crate) fn run_tool_action_cancellable(
             return Ok(json!({
                 "executed": false,
                 "risk": "confirm_required",
-                "message": format!("操作 `{action}` (`{target}`) 涉及敏感/不可逆修改，请先向用户确认并传 confirmed=true。")
+                "message": format!("操作 `{action}` (`{target}`) 涉及敏感/不可逆修改，需要宿主审批后才会执行。")
             }));
         }
         _ => {}
@@ -1562,6 +1749,25 @@ pub(crate) fn run_reflex_command_cancellable(
     run_reflex_command_inner(command, confirmed, cancel, false)
 }
 
+/// The classifier's action name for a matched reflex intent. Every variant the
+/// matcher can produce maps to an action the classifier knows; an unmatched intent
+/// would be classified as an unknown action and so wait for approval.
+fn reflex_action_name(intent: &ReflexIntent) -> &'static str {
+    match intent {
+        ReflexIntent::PageDown => "page_down",
+        ReflexIntent::PageUp => "page_up",
+        ReflexIntent::ZoomIn => "zoom_in",
+        ReflexIntent::ZoomOut => "zoom_out",
+        ReflexIntent::Shortcut(name) => name,
+        ReflexIntent::OpenApp(_) => "open_app",
+        ReflexIntent::ListWindows => "list_windows",
+        ReflexIntent::FocusWindow(_) => "focus",
+        ReflexIntent::InspectScreen => "inspect",
+        ReflexIntent::SaveNote(_) => "save_note",
+        ReflexIntent::BargeInStop | ReflexIntent::ExitLiveMode | ReflexIntent::RepeatLast => "stop",
+    }
+}
+
 fn run_reflex_command_inner(
     command: &str,
     confirmed: bool,
@@ -1580,8 +1786,8 @@ fn run_reflex_command_inner(
             "summary": format!("no built-in reflex matched: {trimmed}")
         }));
     };
-    let action_name = format!("{intent:?}");
-    let risk = classify_action_risk(&action_name, trimmed);
+    let action_name = reflex_action_name(&intent);
+    let risk = classify_action_risk(action_name, trimmed);
     if risk == RiskLevel::Blocked {
         return Ok(json!({
             "executed": false,
@@ -1594,7 +1800,7 @@ fn run_reflex_command_inner(
             "executed": false,
             "risk": "confirm",
             "needs_confirmation": true,
-            "summary": "Sensitive desktop reflex requires confirmed=true"
+            "summary": "Sensitive desktop reflex requires host approval"
         }));
     }
     let outcome = execute_reflex_inner(&intent, cancel, allow_bridge)?;
@@ -1606,6 +1812,36 @@ fn run_reflex_command_inner(
         "elapsed_ms": outcome.elapsed_ms,
         "risk": format!("{risk:?}").to_ascii_lowercase()
     }))
+}
+
+/// The `(action, target)` pair the gate must put before the host, or `None` when
+/// the call is `Safe` (or already `Blocked`, which never reaches a reviewer).
+pub(crate) fn sensitive_desktop_action<'a>(tool: &str, action: &'a str, target: &'a str) -> Option<(&'a str, &'a str)> {
+    match tool {
+        "desktop_act" | "desktop_action" => {
+            match classify_action_risk(action, target) {
+                RiskLevel::Confirm => Some((action, target)),
+                _ => None,
+            }
+        }
+        "desktop_reflex" => {
+            let t = target.trim();
+            if t.is_empty() {
+                return None;
+            }
+            match match_reflex(t) {
+                Some(intent) => {
+                    let action = reflex_action_name(&intent);
+                    match classify_action_risk(action, t) {
+                        RiskLevel::Confirm => Some((action, t)),
+                        _ => None,
+                    }
+                }
+                None => Some(("unmatched_reflex", t)),
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1724,6 +1960,99 @@ mod tests {
         assert_eq!(classify_action_risk("click", "Pay Now"), RiskLevel::Confirm);
         assert_eq!(classify_action_risk("type", "password123"), RiskLevel::Confirm);
         assert_eq!(classify_action_risk("type", "rm -rf /"), RiskLevel::Blocked);
+    }
+
+    /// An action the classifier does not know waits for approval instead of running
+    /// on the strength of being unrecognized.
+    #[test]
+    fn unknown_actions_fail_closed_to_confirm() {
+        for action in ["", "teleport", "drag_drop", "PageDown", "Shortcut(\"next_tab\")", "OPEN_APP "] {
+            assert_eq!(
+                classify_action_risk(action, ""),
+                RiskLevel::Confirm,
+                "{action:?}"
+            );
+        }
+        assert_eq!(classify_action_risk("teleport", "harmless"), RiskLevel::Confirm);
+        // Every reflex the matcher can produce still classifies as a known action.
+        for command in [
+            "停一下！",
+            "stop",
+            "关闭麦克风",
+            "往下翻一页",
+            "scroll up",
+            "放大",
+            "缩小",
+            "下一个标签页",
+            "打开记事本",
+            "看看屏幕",
+            "列出窗口",
+            "记一下：明天下午三点开会",
+        ] {
+            let intent = match_reflex(command).expect(command);
+            let name = reflex_action_name(&intent);
+            // An `open_app` reflex classifies by the application the matcher resolved
+            // (never the raw phrase); everything else is Safe with an empty target too.
+            let target = match &intent {
+                ReflexIntent::OpenApp(app) => *app,
+                _ => "",
+            };
+            assert_eq!(classify_action_risk(name, target), RiskLevel::Safe, "{command} -> {name}");
+            if target.is_empty() {
+                assert_eq!(classify_action_risk(name, command), RiskLevel::Safe, "{command}");
+            }
+        }
+    }
+
+    /// The destination path and the window title travel as data (an environment
+    /// variable), never inside the PowerShell statement text.
+    #[test]
+    fn windows_scripts_carry_user_data_in_environment_variables() {
+        let shot = windows_screenshot_script();
+        assert!(shot.contains("$bmp.Save($env:LYON_SCREENSHOT_DEST)"), "{shot}");
+        assert!(!shot.contains(".Save('"), "{shot}");
+        let focus = windows_focus_script();
+        assert!(
+            focus.contains("$ws.AppActivate($env:LYON_FOCUS_QUERY)"),
+            "{focus}"
+        );
+        assert!(!focus.contains("AppActivate('"), "{focus}");
+        // Neither script has a non-ASCII character for PowerShell 5.1 to decode.
+        assert!(shot.is_ascii() && focus.is_ascii());
+    }
+
+    /// `osascript` receives the application name as `run` argv after `--`; a quote,
+    /// a backslash or a curly quote in it is never parsed as script source.
+    #[test]
+    fn macos_focus_passes_the_query_as_argv() {
+        let args = macos_focus_args("Safari");
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application (item 1 of argv) to activate",
+                "-e",
+                "end run",
+                "--",
+                "Safari",
+            ]
+        );
+        let hostile = "X\" ; tell application \"Finder\" to delete every file";
+        let args = macos_focus_args(hostile);
+        assert_eq!(args.last().unwrap().to_str().unwrap(), hostile);
+        assert!(
+            args[..7]
+                .iter()
+                .all(|a| !a.to_string_lossy().contains("tell application \"")),
+            "{:?}",
+            args
+        );
+        let curly = macos_focus_args("\u{2018}Notes\u{2019}");
+        assert_eq!(curly.last().unwrap().to_str().unwrap(), "\u{2018}Notes\u{2019}");
+        assert_eq!(args[6].to_str().unwrap(), "--");
     }
 
     #[test]
@@ -2679,5 +3008,88 @@ esac
         assert!(marker.exists(), "bridge path did not fill visible windows locally");
         let _ = std::fs::remove_file(&sock);
         drop(env);
+    }
+
+    /// A helper that exits while a descendant keeps its stdout open: the caller still
+    /// returns by the deadline, the whole group is taken down, and the descendant's
+    /// id is gone afterwards (no leaked process left holding the pipe).
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_4_helper_descendant_holding_the_pipe_ends_by_the_deadline() {
+        TIMEOUT_OVERRIDE.with(|override_| override_.set(std::time::Duration::from_millis(600)));
+        let stamp = format!("{}-{}", std::process::id(), crate::platform::serial());
+        let script = std::env::temp_dir().join(format!("lyon-descendant-{stamp}.sh"));
+        let pidfile = std::env::temp_dir().join(format!("lyon-descendant-{stamp}.pid"));
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho parent-done\nexit 0\n", pidfile.display()),
+        )
+        .unwrap();
+        let mut command = Command::new("sh");
+        command.arg(&script);
+        let cancel = DesktopCancel::new();
+        let started = Instant::now();
+        let error = command_output_guarded(&mut command, &cancel).err().expect("a descendant kept the pipe open");
+        let elapsed = started.elapsed();
+        let desc_pid: u32 = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().parse().expect("descendant pid recorded");
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "returned after {elapsed:?}");
+        // Verify this exact descendant PID (not unrelated shell cmdlines) is gone or zombie.
+        let mut alive = true;
+        for _ in 0..20 {
+            let stat = std::fs::read_to_string(format!("/proc/{desc_pid}/stat")).unwrap_or_default();
+            if stat.is_empty() || stat.contains(") Z ") {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!alive, "descendant pid {desc_pid} survived the group kill");
+    }
+
+    /// A helper that exits normally with a descendant that finished too still hands back
+    /// everything it wrote on both pipes, in order.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_4_helper_output_is_returned_intact_after_the_group_ends() {
+        TIMEOUT_OVERRIDE.with(|override_| override_.set(SUBPROCESS_TIMEOUT));
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo out-1; sh -c 'echo err-1 >&2; echo out-2'"]);
+        let output = command_output_guarded(&mut command, &DesktopCancel::new())
+            .unwrap()
+            .expect("a helper that exits returns its output");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "out-1\nout-2\n");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "err-1\n");
+    }
+
+    /// A helper in its own group that outlives the deadline is killed whole, and the
+    /// caller gets a timeout rather than a wait without end.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_4_helper_past_the_deadline_is_killed_as_a_group() {
+        TIMEOUT_OVERRIDE.with(|override_| override_.set(std::time::Duration::from_millis(400)));
+        let marker = std::env::temp_dir().join(format!("lyon-killed-{}-{}.txt", std::process::id(), crate::platform::serial()));
+        let script = format!(
+            "sh -c 'sleep 2; echo survived > \"{}\"' &\nsleep 30\n",
+            marker.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let cancel = DesktopCancel::new();
+        let started = Instant::now();
+        let error = cancel.run_status(&mut command).err().expect("the helper outlived the deadline");
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        assert!(!marker.exists(), "a descendant of the timed-out helper outlived the group kill");
     }
 }

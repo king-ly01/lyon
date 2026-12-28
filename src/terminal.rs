@@ -2671,6 +2671,7 @@ fn get_or_create_session(chat: &mut crate::Chat, schedule: &mut BoundSchedule, t
     // Only a first turn materializes an anonymous session; explicit switches never inherit timers.
     schedule.materialize(&ScheduleScope::of(chat), &id);
     chat.id = Some(id.clone());
+    chat.start_wakeups();
     Ok(id)
 }
 

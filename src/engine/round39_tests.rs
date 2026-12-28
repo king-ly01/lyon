@@ -328,11 +328,24 @@ async fn r39_delegate_named_agent_caps_the_run_and_supplies_instructions() -> Re
         .iter()
         .find(|definition| definition["function"]["name"] == "manage_task")
     {
-        assert_eq!(
-            manage["function"]["parameters"]["properties"]["action"]["enum"],
-            json!(["subagents"]),
-            "{manage}"
-        );
+        let action = &manage["function"]["parameters"]["properties"]["action"];
+        let actions: Vec<&str> = if let Some(arr) = action["enum"].as_array() {
+            arr.iter().map(|s| s.as_str().unwrap()).collect()
+        } else {
+            action["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v["enum"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()))
+                .collect()
+        };
+        assert!(!actions.is_empty(), "{manage}");
+        for a in actions {
+            assert!(
+                matches!(a, "subagents" | "send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup"),
+                "unexpected manage_task action {a} on read-only child: {manage}"
+            );
+        }
     }
     child.answer(call("read_file", json!({"path": "input.txt"})));
     let child = fixture.request().await;

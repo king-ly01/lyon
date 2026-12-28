@@ -85,6 +85,9 @@ fn export_target(chat: &Chat, name: &str) -> Result<PathBuf> {
         return Err("export denied by file policy".into());
     }
     let target = s.root.join(name);
+    // The root itself must be an ordinary long path before anything is created below it.
+    // It came from our own `canonicalize()`, whose Windows spelling is verbatim.
+    super::boundary::trusted(&s.root)?;
     if !matches!(target.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Err("export conflict: target already exists or inaccessible".into());
     }
@@ -193,6 +196,9 @@ fn run_checked(
     let apply = matches!(mode, Mode::Apply);
     let s = &chat.settings;
     let policy = crate::execution_policy(s.permissions, s.execution);
+    // Every pinned or exported path below is checked in its long form first; the root is
+    // ours (canonicalised at startup, verbatim on Windows), the worker path is input.
+    super::boundary::trusted(&s.root)?;
     let _pins = if apply {
         super::apply::require_write(policy)?;
         pin_workspace(&s.root)?
@@ -210,8 +216,15 @@ fn run_checked(
     if !path.is_absolute() {
         return Err("expected an absolute worker path".into());
     }
+    // A device, verbatim, UNC or short-named spelling of the worker path never reaches
+    // the kernel: only its long, ordinary form is compared against the workspace. The
+    // root's own verbatim head is stripped first, and after canonicalisation both sides
+    // carry the same verbatim prefix again, so the comparison below is on that form.
+    let path = super::boundary::guard(&path)?;
+    let root = super::boundary::trusted(&chat.settings.root)?;
     let path = path.canonicalize()?;
-    if path.starts_with(chat.settings.root.canonicalize()?) {
+    let root = root.canonicalize()?;
+    if path.starts_with(&root) {
         return Err("trial worker must be an absolute path outside the workspace".into());
     }
     let _worker_pins = if apply {

@@ -618,7 +618,7 @@ mod tests {
         assert!(images.is_empty());
         assert_eq!(
             text,
-            "Sheets: 1\nSheet 1: S\nA1: A\rB\nB1: A\r\nB\nC1: A\nB\nD1: <&>\r\n"
+            "Sheets: 1\nSheet 1: S\nA1: A\rB\nB1: A\r\nB\nC1: A\nB\nD1: <&>\r\nRenderer: native_xml\n"
         );
         std::fs::remove_dir_all(&root)?;
         Ok(())

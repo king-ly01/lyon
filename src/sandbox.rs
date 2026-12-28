@@ -18,6 +18,8 @@ pub(crate) mod seccomp;
 pub(crate) mod trial;
 #[cfg(any(windows, test))]
 mod apply;
+#[cfg(any(windows, test))]
+mod boundary;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum SandboxPolicy {

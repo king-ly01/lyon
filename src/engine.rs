@@ -3,6 +3,7 @@ mod background;
 mod delegation;
 pub mod steering;
 pub use steering::{DeliveryMode, LoopSteerTracker, SteeringChannel, SteeringItem, SteeringPriority, SteeringSource};
+mod mailbox;
 mod swarm;
 pub(crate) use swarm::Snapshot;
 mod subagent_record;
@@ -751,9 +752,15 @@ fn looks_like_path(token: &str) -> bool {
     !address
 }
 
+/// The `manage_task` actions that address the session's peer mailbox (AGY-GAP-07). They
+/// touch only the private mailbox file, so they are read-class for every gate.
+fn is_mailbox_action(action: &str) -> bool {
+    matches!(action, "send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup")
+}
+
 /// Read-only tools blocked by the 75% no-write gate.
 fn is_read_only_tool(name: &str, args: &str) -> bool {
-    if name == "manage_task" && Call::parse(args).text("action") == Some("subagents") { return true; }
+    if name == "manage_task" && Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) { return true; }
     if matches!(name, "read_tasks" | "recall_memory" | "web_fetch" | "web_search") {
         return true;
     }
@@ -932,6 +939,26 @@ pub struct Approval {
     pub once_only: bool,
     pub sandbox_choice: SandboxChoice,
     pub reply: ApprovalReply,
+}
+
+impl Approval {
+    /// A sensitive desktop action the host must allow before it runs.
+    pub(crate) fn desktop(
+        tx: oneshot::Sender<(Decision, &'static str)>,
+        tool: &str,
+        arguments: &str,
+        class: &str,
+        summary: String,
+    ) -> Self {
+        Self {
+            name: format!("{class} {tool}"),
+            summary,
+            rule: Some(arguments.to_owned()),
+            once_only: true,
+            sandbox_choice: SandboxChoice::None,
+            reply: ApprovalReply::new(tx),
+        }
+    }
 }
 
 /// A question the model asks the user; the turn waits for the reply.
@@ -1592,6 +1619,15 @@ fn tool_summary(
     (parts.join(" · "), ok, protect(preview, key))
 }
 
+/// What a call's `sandbox_permissions` field asks for, when the tool is not even
+/// advertised in this run.
+#[derive(Clone, Copy)]
+enum Escalation {
+    None,
+    Requested,
+    Malformed(&'static str),
+}
+
 fn shell_request<'a>(name: &str, call: &'a Call) -> std::result::Result<Option<&'a str>, &'static str> {
     if !matches!(name, "shell" | "background_run") {
         return Ok(None);
@@ -1609,6 +1645,80 @@ fn shell_request<'a>(name: &str, call: &'a Call) -> std::result::Result<Option<&
             Ok(Some(why))
         }
         _ => Err("invalid sandbox_permissions or unexpected justification"),
+    }
+}
+
+/// Why a `sandbox_permissions: "require_escalated"` request (GS1) was refused. Each
+/// cause names itself in the refusal the model reads, so it stops asking instead of
+/// re-trying a request no answer can make eligible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EscalationRefusal {
+    /// Plan mode: nothing outside a read may run, escalated or not.
+    PlanMode,
+    /// The call runs inside a delegated subagent or an isolated workspace, where the
+    /// parent's reviewer is not this call's reviewer.
+    Delegated,
+    /// No local terminal is attached (detached run), so nobody can review the request.
+    Detached,
+    /// A terminal is attached but no interactive reviewer answers prompts.
+    NoReviewer,
+    /// The tool is not `shell`/`background_run`, or the session's sandbox is not
+    /// workspace-write: escalation only lifts a workspace-write sandbox.
+    NotApplicable,
+    /// The reviewer saw the request and denied it.
+    Denied,
+    /// The request was refused by policy — AutoSafe, a permission level or the
+    /// session's rules — before or without the user being asked. Not a user denial.
+    Policy,
+    /// The reviewer's decision could not be verified or persisted.
+    Unverifiable,
+}
+
+impl EscalationRefusal {
+    /// The refusal the model reads: the cause by name, then `Not executed; do not retry`.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::PlanMode => "require_escalated refused: plan mode blocks escalation. Not executed; do not retry",
+            Self::Delegated => "require_escalated refused: a subagent or isolated workspace has no local reviewer for escalation. Not executed; do not retry",
+            Self::Detached => "require_escalated refused: no local terminal reviewer is attached in this detached run. Not executed; do not retry",
+            Self::NoReviewer => "require_escalated refused: the attached terminal has no interactive reviewer. Not executed; do not retry",
+            Self::NotApplicable => "require_escalated refused: escalation only applies to shell/background_run under the workspace-write sandbox. Not executed; do not retry",
+            Self::Denied => "require_escalated refused: denied by the user. Not executed; do not retry",
+            Self::Policy => "require_escalated refused: denied by policy (AutoSafe or the permission levels), not by the user. Not executed; do not retry",
+            Self::Unverifiable => "require_escalated refused: the decision could not be verified or saved. Not executed; do not retry",
+        }
+    }
+
+    /// The cause when the request is refused before anyone is asked: `eligible` is
+    /// false for exactly one of these reasons, checked from the outermost context in.
+    pub(crate) fn before_review(plan: bool, delegated: bool, detached: bool, has_reviewer: bool, not_applicable: bool) -> Self {
+        if plan {
+            Self::PlanMode
+        } else if delegated {
+            Self::Delegated
+        } else if detached {
+            Self::Detached
+        } else if not_applicable {
+            Self::NotApplicable
+        } else if has_reviewer {
+            // A reviewer is attached, so this is not a missing-reviewer refusal:
+            // policy kept the request from being offered (e.g. shell denied by a
+            // permission level), which is a policy refusal, not a user denial.
+            Self::Policy
+        } else {
+            Self::NoReviewer
+        }
+    }
+
+    /// The cause when the request was refused after authorization ran.
+    pub(crate) fn after_review(decision: &str, levels_mode_plan: bool) -> Self {
+        match decision {
+            "policy_denied" if levels_mode_plan => Self::PlanMode,
+            "policy_denied" => Self::Policy,
+            "reviewer_unavailable" => Self::NoReviewer,
+            "user_denied" => Self::Denied,
+            _ => Self::Unverifiable,
+        }
     }
 }
 
@@ -1761,6 +1871,12 @@ pub struct Engine {
     steering: SteeringChannel,
     running_agents: Option<Arc<std::sync::Mutex<RunningAgents>>>,
     running_id: Option<u64>,
+    /// This engine's peer name in the session mailbox: the parent's default, or the
+    /// subagent run ID (`sub-N`) for a delegated child.
+    peer: Option<String>,
+    /// The session whose mailbox a delegated child addresses: its parent's track, since
+    /// the child has no stored conversation of its own.
+    peer_session: Option<String>,
     /// Where a child's worker publishes the model it actually finished on (after any
     /// runtime fallback) so the completion audit names the real model.
     active_model: Option<Arc<std::sync::Mutex<Option<String>>>>,
@@ -1837,7 +1953,29 @@ struct Inner {
     /// Per-session frozen system prompt so multi-turn sessions keep a byte-identical
     /// KV cache prefix across turns even when files are created or edited.
     system_prompts: std::sync::Mutex<HashMap<String, String>>,
+    /// The one wakeup ticker this engine runs, bound to the session it was started
+    /// for (AGY-GAP-07).
+    wakeup_loop: std::sync::Mutex<Option<WakeupLoop>>,
 }
+
+/// A session's running wakeup ticker (AGY-GAP-07): dropping it halts the loop, so the
+/// last engine handle going away or a switch to another session stops it for good.
+struct WakeupLoop {
+    session: String,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WakeupLoop {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.task.abort();
+    }
+}
+
+/// How often the wakeup ticker asks the mailbox for due alarms (AGY-GAP-07): a wakeup
+/// fires within a tick of its time without polling the file in a tight loop.
+const WAKEUP_TICK_MS: u64 = 100;
 
 impl Engine {
     pub fn new(model: Model, store: Store, tools: Option<Tools>, jobs: usize) -> Result<Self> {
@@ -1874,6 +2012,8 @@ impl Engine {
             steering: SteeringChannel::from_env(),
             running_agents: None,
             running_id: None,
+            peer: None,
+            peer_session: None,
             active_model: None,
             swarm_role: None,
             status: None,
@@ -1908,6 +2048,7 @@ impl Engine {
                 touched: Mutex::default(),
                 checkpoints: std::sync::Mutex::default(),
                 system_prompts: std::sync::Mutex::default(),
+                wakeup_loop: std::sync::Mutex::default(),
             }),
         })
     }
@@ -1949,6 +2090,7 @@ impl Engine {
 
     pub(crate) fn clear_session_access(&self, session: &str) {
         self.clear_grants(session);
+        self.stop_wakeup_loop(session);
         let mut policy = self.inner.session_policy.lock().unwrap();
         if let Some(SessionPolicy::Active {
             session: bound,
@@ -1960,6 +2102,64 @@ impl Engine {
             *policy = Some(SessionPolicy::Cleared {
                 base_permissions: *base_permissions,
             });
+        }
+    }
+
+    /// Starts the wakeup ticker for `session` (AGY-GAP-07): the dispatcher fires due
+    /// alarms on its own and announces each fired batch on the status channel, so a
+    /// scheduled wakeup never waits for an explicit `read_messages`. Starting it for a
+    /// different session halts the ticker bound to the previous one; asking again for
+    /// the same session leaves the running ticker alone.
+    pub(crate) fn start_wakeup_loop(&self, session: &str) -> Result<()> {
+        let session = self.peer_session.as_deref().unwrap_or(session);
+        let mut current = self.inner.wakeup_loop.lock().unwrap();
+        if current.as_ref().is_some_and(|running| running.session == session) {
+            return Ok(());
+        }
+        *current = None;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| "the wakeup loop needs a tokio runtime")?;
+        let store = mailbox::Store::open(self.inner.store.directory(), session)?;
+        let dispatcher = mailbox::WakeupDispatcher::new(store, WAKEUP_TICK_MS);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let status = self.status.clone();
+        let bound = session.to_owned();
+        let label = bound.clone();
+        let task = handle.spawn(async move {
+            let _ = dispatcher
+                .run(stop_rx, crate::log::now_ms, move |fired| {
+                    for (peer, wakeups) in fired {
+                        let reasons: Vec<&str> = wakeups
+                            .iter()
+                            .map(|wakeup| wakeup.reason.as_str())
+                            .filter(|reason| !reason.is_empty())
+                            .collect();
+                        crate::log::record(
+                            "info",
+                            "wakeup_fired",
+                            serde_json::json!({"session": label, "peer": peer, "reasons": reasons}),
+                        );
+                        if let Some(tx) = &status {
+                            let line = format!("wakeup {peer} {}", reasons.join("; "));
+                            let safe: String =
+                                line.trim_end().chars().filter(|c| !c.is_control()).take(240).collect();
+                            let _ = tx.try_send(safe);
+                        }
+                    }
+                })
+                .await;
+        });
+        *current = Some(WakeupLoop { session: bound, stop, task });
+        Ok(())
+    }
+
+    /// Halts the wakeup ticker only when it is bound to `session`, so ending access
+    /// to one session never silences the ticker of the session that replaced it.
+    pub(crate) fn stop_wakeup_loop(&self, session: &str) {
+        let session = self.peer_session.as_deref().unwrap_or(session);
+        let mut current = self.inner.wakeup_loop.lock().unwrap();
+        if current.as_ref().is_some_and(|running| running.session == session) {
+            *current = None;
         }
     }
 
@@ -2288,7 +2488,7 @@ impl Engine {
                 (permissions.write, "write")
             }
             "delegate" | "orchestrate" => (permissions.read, "read"),
-            "manage_task" if Call::parse(args).text("action") == Some("subagents") => (permissions.read, "read"),
+            "manage_task" if Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) => (permissions.read, "read"),
             "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => (permissions.shell, "shell"),
             "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
             _ if name.starts_with("mcp__") => (permissions.mcp, name),
@@ -3106,6 +3306,12 @@ impl Engine {
                 tools.clone()
             };
             let tools = tools.with_sandbox(levels.effective_sandbox());
+            // Sensitive desktop actions reach the host only from the interactive main
+            // session; a subagent or a detached run has no reviewer, so none may run.
+            let tools = match self.approvals.clone() {
+                Some(tx) if ask && parent.is_none() => tools.with_approvals(tx),
+                _ => tools,
+            };
             match session {
                 Some(id) if parent.is_none() => tools.with_session(id),
                 _ => tools,
@@ -3135,6 +3341,12 @@ impl Engine {
                                 || (shell && name == "shell")))
                 })
             });
+        }
+        // A delegated child has no session of its own; it still reaches the session
+        // mailbox through the same `manage_task` name, with only the mailbox actions, so
+        // the parent and the child share one tool contract.
+        if detached && parent.is_some() && self.peer.is_some() && permits(levels.read, ask) {
+            definitions.push(delegation::mailbox_definition());
         }
         if !detached {
             if shell && !plan {
@@ -4065,8 +4277,36 @@ impl Engine {
                 } else if name == "lyon_invalid_arguments" {
                     Some("tool error: invalid tool arguments; not executed. Retry with a JSON object.".to_owned())
                 } else if !definitions.iter().any(|definition| definition["function"]["name"] == name)
-                    || (name == "manage_task" && (!shell || plan) && Call::parse(args).text("action") != Some("subagents"))
+                    || (name == "manage_task" && (!shell || plan) && !Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)))
                 {
+                    // A `require_escalated` request that reached the tool although the tool
+                    // is not advertised here (plan mode, detached run, delegated run) gets
+                    // the explicit escalation refusal, so the model stops asking for
+                    // something no answer can make eligible instead of learning that
+                    // the tool does not exist. A malformed request names what is wrong.
+                    let escalation = match name {
+                        "shell" | "background_run" if Call::parse(args).args.get("sandbox_permissions").is_some() => {
+                            let call = Call::parse(args);
+                            match shell_request(&name, &call) {
+                                Ok(Some(_)) => Escalation::Requested,
+                                Err(reason) => Escalation::Malformed(reason),
+                                Ok(None) => Escalation::None,
+                            }
+                        }
+                        _ => Escalation::None,
+                    };
+                    match escalation {
+                        Escalation::Requested => Some(EscalationRefusal::before_review(
+                            plan,
+                            parent.is_some() || self.isolated_workspace,
+                            detached,
+                            ask,
+                            levels.effective_sandbox() != crate::sandbox::SandboxPolicy::WorkspaceWrite,
+                        )
+                        .message()
+                        .to_owned()),
+                        Escalation::Malformed(reason) => Some(format!("tool error: {reason}; not executed.")),
+                        Escalation::None => {
                     // An unavailable permission class is not an unknown tool typo.
                     if READ_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name) || name.starts_with("mcp__")
                         || matches!(name, "shell" | "background_run" | "manage_task" | "remember" | "recall_memory"
@@ -4077,6 +4317,8 @@ impl Engine {
                     }
                     let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
                     Some(format!("tool error: tool `{name}` is not available in this turn; not executed. Available tools: {}", available.join(", ")))
+                        }
+                    }
                 } else {
                     None
                 };
@@ -4139,7 +4381,7 @@ impl Engine {
                 let read = is_read_only_tool(name, args);
                 let verifying = check.as_ref().is_some_and(|g| g.verification_call(name, args));
                 let control = name == "read_tasks"
-                    || (name == "manage_task" && Call::parse(args).text("action") == Some("subagents"));
+                    || (name == "manage_task" && Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)));
                 let left = tool_limit - charged;
                 let refusal = if !free && read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
                     Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请基于已有证据总结并说明限制。"))
@@ -4400,7 +4642,14 @@ impl Engine {
                 let refusal = if let Err(error) = request {
                     Some(error)
                 } else if escalated && !eligible {
-                    Some("Single-command escalation unavailable. Not executed; do not retry.")
+                    Some(EscalationRefusal::before_review(
+                        plan,
+                        parent.is_some() || self.isolated_workspace,
+                        detached,
+                        ask,
+                        !shell_call || levels.effective_sandbox() != crate::sandbox::SandboxPolicy::WorkspaceWrite,
+                    )
+                    .message())
                 } else if let Some(reason) = preflight {
                     shell_blocked.store(true, Ordering::Relaxed);
                     let message = format!("tool error ({name}): {reason}");
@@ -4524,6 +4773,13 @@ impl Engine {
                     "permission denied: unable to verify or save approval; tool not executed".to_owned()
                 });
                 let denial = refused_path.map_or(denial, |reason| format!("{reason}; not executed"));
+                // An escalated request that authorization did not grant names why (plan
+                // mode, no reviewer, the user's denial), never a generic permission error.
+                let denial = if escalated && !allowed {
+                    EscalationRefusal::after_review(decision, levels.mode == Mode::Plan).message().to_owned()
+                } else {
+                    denial
+                };
                 let mut pending = PendingAudit((allowed && audit_id.is_some()).then_some(|| {
                     let _ = self.inner.store.audit(&execution_event("result".into(), "interrupted".into(), source.map(str::to_owned)));
                 }));
@@ -5286,6 +5542,80 @@ impl Engine {
         Ok(())
     }
 
+    /// `manage_task` actions that address the session's peer mailbox (AGY-GAP-07): a
+    /// persistent async subagent and its parent leave messages for each other and
+    /// schedule wakeups. The state is file-backed per session, so a restart reads back
+    /// exactly what was last committed and a retried send is deduplicated by ID.
+    async fn peer_mailbox(&self, call: &Call, session: &str) -> Result<String> {
+        let me = self.peer.as_deref().unwrap_or(mailbox::PARENT);
+        let session = self.peer_session.as_deref().unwrap_or(session);
+        let store = mailbox::Store::open(self.inner.store.directory(), session)?;
+        let reply = match call.text("action") {
+            Some("send_message") => {
+                let to = call.text("to").unwrap_or_default();
+                let body = call.text("body").unwrap_or("");
+                store.update(|box_| {
+                    let known = box_.peers();
+                    let sent = box_.send(me, to, body, call.text("message_id"))?;
+                    let mut reply = json!({"action":"send_message","from":me,"to":to,"result":sent});
+                    if let mailbox::Sent::Fresh { id } = &sent {
+                        reply["message_id"] = json!(id);
+                    }
+                    // The mailbox knows the peers that ever appeared in it, not the live
+                    // subagent registry: an address it has never seen is still accepted
+                    // (the peer may be about to start) but flagged, so a typo is visible.
+                    if !known.iter().any(|p| p == to) {
+                        reply["unknown_recipient"] = json!(true);
+                        reply["known_peers"] = json!(known);
+                    }
+                    Ok(reply)
+                })?
+            }
+            Some("read_messages") => {
+                // Only this peer's wakeups fire on its own read; every other peer's alarm
+                // stays armed for that peer, under the same lock as the delivery.
+                let (messages, fired, peers, armed) = store.update(|box_| {
+                    let fired = box_.due(me, crate::log::now_ms());
+                    let peers = box_.peers();
+                    let armed = box_.wakeups.iter().filter(|w| w.enabled && w.peer == me).cloned().collect::<Vec<_>>();
+                    Ok((box_.take_for(me), fired, peers, armed))
+                })?;
+                let mut reply = json!({"action":"read_messages","peer":me,"messages":messages});
+                if !fired.is_empty() {
+                    reply["wakeups_fired"] = json!(fired);
+                }
+                reply["peers"] = json!(peers);
+                reply["wakeups"] = json!(armed);
+                reply
+            }
+            Some("schedule_wakeup") => {
+                // The schema types these as integers; a model that sends the digits as a
+                // string is still read, anything else is refused by name.
+                let at_ms = match (call.number("at_ms").or_else(|| call.text("at_ms").and_then(|v| v.parse().ok())), call.number("delay_ms").or_else(|| call.text("delay_ms").and_then(|v| v.parse().ok()))) {
+                    (Some(at), _) => at,
+                    (None, Some(delay)) => crate::log::now_ms().saturating_add(delay),
+                    (None, None) => return Err("schedule_wakeup requires at_ms or delay_ms as a non-negative integer".into()),
+                };
+                let every_ms = call.number("every_ms").or_else(|| call.text("every_ms").and_then(|v| v.parse().ok()));
+                let reason = call.text("reason").unwrap_or("").to_owned();
+                let id = store.update(|box_| box_.schedule(me, at_ms, every_ms, &reason))?;
+                json!({"action":"schedule_wakeup","peer":me,"wakeup_id":id,"at_ms":at_ms,"every_ms":every_ms})
+            }
+            Some("cancel_wakeup") => match call.text("wakeup_id") {
+                Some(id) => {
+                    let cancelled = store.update(|box_| Ok(box_.cancel(me, id)))?;
+                    json!({"action":"cancel_wakeup","wakeup_id":id,"cancelled":cancelled})
+            }
+                None => {
+                    let cancelled = store.update(|box_| Ok(box_.cancel_all(me)))?;
+                    json!({"action":"cancel_wakeup","peer":me,"cancelled":cancelled})
+                }
+            },
+            _ => return Err("unknown mailbox action".into()),
+        };
+        Ok(reply.to_string())
+    }
+
     async fn call_tool(
         &self,
         name: &str,
@@ -5314,6 +5644,9 @@ impl Engine {
                 let mut reply = json!({"subagents": entries});
                 if !audit_written { reply["audit_written"] = json!(false); }
                 Ok(reply.to_string())
+            }
+            "manage_task" if matches!(call.text("action"), Some("send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup")) => {
+                self.peer_mailbox(&call, session).await
             }
             "manage_task" if call.text("action") == Some("verify") && delegation::has_checks(&call) => {
                 let tools = tools.ok_or("no workspace")?;
@@ -5938,6 +6271,8 @@ impl Engine {
                 let subagent_call_id = Some(format!("subagent-{number}"));
                 let started = Instant::now();
                 delegated.running_id = running.as_ref().map(|agent| agent.id);
+                delegated.peer = run.as_ref().map(|run| run.id.clone());
+                delegated.peer_session = track.filter(|_| delegated.peer.is_some()).map(str::to_owned);
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
                     call_id: subagent_call_id.clone(),
@@ -6827,7 +7162,7 @@ fn fallback_chain(primary: &crate::model::Model) -> Vec<crate::model::Model> {
 fn bookkeeping_call(name: &str, args: &str) -> bool {
     match name {
         "update_tasks" | "read_tasks" => true,
-        "manage_task" => matches!(Call::parse(args).text("action"), Some("list" | "status" | "wait" | "subagents")),
+        "manage_task" => matches!(Call::parse(args).text("action"), Some("list" | "status" | "wait" | "subagents")) || Call::parse(args).text("action").is_some_and(is_mailbox_action),
         _ => false,
     }
 }
@@ -13536,8 +13871,25 @@ mod tests {
                     "list_dir",
                     "find_files",
                     "grep_search",
-                    "load_skill"
+                    "load_skill",
+                    "manage_task"
                 ]
+            );
+            let manage = request.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["function"]["name"] == "manage_task")
+                .unwrap();
+            let actions: Vec<&str> = manage["function"]["parameters"]["properties"]["action"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v["enum"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                actions,
+                ["send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"]
             );
         }
         a.answer(answer("research A"));
