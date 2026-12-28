@@ -81,6 +81,18 @@ impl DagSessionStore {
         })
     }
 
+    /// Opens an existing `dag.db` in strict SQLite read-only mode (zero writes, fails if missing).
+    pub fn open_read_only(db_path: &Path) -> io::Result<Self> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     pub fn open_in_memory() -> io::Result<Self> {
         let conn = Connection::open_in_memory().map_err(sql_err)?;
         conn.execute_batch(DAG_SCHEMA).map_err(sql_err)?;
@@ -112,6 +124,12 @@ impl DagSessionStore {
         workspace_id: &str,
         root_snapshot_ref: &str,
     ) -> io::Result<DagNode> {
+        if workspace_id.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace_id must be non-empty",
+            ));
+        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -124,20 +142,14 @@ impl DagSessionStore {
                     |r| r.get(0),
                 )
                 .map_err(sql_err)?;
-            if !bound_ws.is_empty() && !workspace_id.is_empty() && bound_ws != workspace_id {
+            if bound_ws.trim().is_empty() || bound_ws != workspace_id {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "cross-workspace session access refused: session {session_id} belongs to workspace {bound_ws}, not {workspace_id}"
+                        "cross-workspace session access refused: session {session_id} bound to {:?}, requested {:?}",
+                        bound_ws, workspace_id
                     ),
                 ));
-            }
-            if bound_ws.is_empty() && !workspace_id.is_empty() {
-                tx.execute(
-                    "UPDATE dag_session_state SET workspace_id = ?2 WHERE session_id = ?1",
-                    params![session_id, workspace_id],
-                )
-                .map_err(sql_err)?;
             }
             tx.commit().map_err(sql_err)?;
             return Ok(existing);
@@ -175,7 +187,8 @@ impl DagSessionStore {
     }
 
     pub fn ensure_session(&self, session_id: &str, root_snapshot_ref: &str) -> io::Result<DagNode> {
-        self.ensure_session_for_workspace(session_id, "", root_snapshot_ref)
+        let synthetic_ws = sha256_hex(format!("inmem:{session_id}").as_bytes())[..16].to_owned();
+        self.ensure_session_for_workspace(session_id, &synthetic_ws, root_snapshot_ref)
     }
 
     /// Losslessly migrates a legacy linear `lyon-rust` SQLite session (`sessions` + `messages`)
@@ -184,6 +197,15 @@ impl DagSessionStore {
     pub fn migrate_legacy_linear_session(
         &self,
         session_id: &str,
+        initial_snapshot_ref: &str,
+    ) -> io::Result<usize> {
+        self.migrate_legacy_linear_session_for_workspace(session_id, None, initial_snapshot_ref)
+    }
+
+    pub fn migrate_legacy_linear_session_for_workspace(
+        &self,
+        session_id: &str,
+        explicit_workspace_id: Option<&str>,
         initial_snapshot_ref: &str,
     ) -> io::Result<usize> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -262,9 +284,38 @@ impl DagSessionStore {
                 params![session_id, rid, ts as i64],
             )
             .map_err(sql_err)?;
+            let derived_ws: String = if let Some(w) = explicit_workspace_id {
+                if w.trim().is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "explicit workspace_id must be non-empty",
+                    ));
+                }
+                w.to_owned()
+            } else {
+                let cwd_opt: Option<String> = tx
+                    .query_row(
+                        "SELECT cwd FROM sessions WHERE id = ?1",
+                        [session_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                match cwd_opt {
+                    Some(cwd_s) if !cwd_s.trim().is_empty() => {
+                        workspace_id_for_root(Path::new(&cwd_s))?
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "cannot migrate legacy session without verifiable workspace_id or sessions.cwd",
+                        ));
+                    }
+                }
+            };
             tx.execute(
-                "INSERT INTO dag_session_state (session_id, workspace_id, active_branch, current_node, active_tasks_json, migrated_from_legacy) VALUES (?1, '', 'b_main', ?2, '[]', 1)",
-                params![session_id, rid],
+                "INSERT INTO dag_session_state (session_id, workspace_id, active_branch, current_node, active_tasks_json, migrated_from_legacy) VALUES (?1, ?2, 'b_main', ?3, '[]', 1)",
+                params![session_id, derived_ws, rid],
             )
             .map_err(sql_err)?;
             rid
@@ -332,14 +383,66 @@ impl DagSessionStore {
     ) -> io::Result<usize> {
         let _ = self.ensure_session_for_workspace(session_id, workspace_id, snapshot_ref)?;
         let existing_lineage = self.active_lineage_raw_messages(session_id)?;
-        if messages.len() <= existing_lineage.len() {
+        let common_prefix = existing_lineage
+            .iter()
+            .zip(messages.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common_prefix == existing_lineage.len() && messages.len() == existing_lineage.len() {
+            // Even when messages are identical, keep active_tasks_json synced if provided
+            if let Some(tj) = tasks_json {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = conn.execute(
+                    "UPDATE dag_session_state SET active_tasks_json = ?2 WHERE session_id = ?1",
+                    params![session_id, tj],
+                );
+            }
             return Ok(0);
+        }
+        if common_prefix < existing_lineage.len() {
+            // External linear store diverged from active DAG prefix (e.g. edited or truncated):
+            // find the matching ancestor node at `common_prefix` and branch/append cleanly from it!
+            let lineage_nodes = self.active_lineage(session_id)?;
+            let anchor_node = lineage_nodes
+                .get(common_prefix)
+                .map(|n| n.node_id.clone());
+            if let Some(anchor) = anchor_node {
+                let mut appended = 0usize;
+                let mut parent = Some(anchor);
+                let mut running_tasks = tasks_json.map(str::to_owned).unwrap_or_else(|| "[]".into());
+                for msg in &messages[common_prefix..] {
+                    let raw_str = serde_json::to_string(msg)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let role = normalize_dag_role(
+                        msg.get("role").and_then(|v| v.as_str()).unwrap_or("user"),
+                    );
+                    let content = summarize_message_content(msg, &raw_str);
+                    if let Some(t) = extract_tasks_from_message(msg) {
+                        if let Ok(ts) = serde_json::to_string(&t) {
+                            running_tasks = ts;
+                        }
+                    }
+                    let node = self.append_node_with_raw(
+                        session_id,
+                        parent.as_deref(),
+                        role,
+                        &content,
+                        snapshot_ref,
+                        None,
+                        Some(&running_tasks),
+                        Some(&raw_str),
+                    )?;
+                    parent = Some(node.node_id);
+                    appended += 1;
+                }
+                return Ok(appended);
+            }
         }
         let mut appended = 0usize;
         let mut running_tasks = tasks_json
             .map(str::to_owned)
             .unwrap_or_else(|| self.active_tasks_json(session_id).unwrap_or_else(|_| "[]".into()));
-        for msg in &messages[existing_lineage.len()..] {
+        for msg in &messages[common_prefix..] {
             let raw_str = serde_json::to_string(msg)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let role = normalize_dag_role(msg.get("role").and_then(|v| v.as_str()).unwrap_or("user"));
@@ -673,11 +776,29 @@ impl DagSessionStore {
         cas: &CasStore,
         workspace_root: &Path,
     ) -> io::Result<DagNode> {
+        let canon_ws = cas.ensure_outside_workspace(workspace_root)?;
+        let lock = cas.lock_workspace(&canon_ws)?;
+        self.merge_branch_with_cas_locked(&lock, session_id, req, cas, &canon_ws)
+    }
+
+    pub fn merge_branch_with_cas_locked(
+        &self,
+        lock: &crate::cas::WorkspaceLock,
+        session_id: &str,
+        req: &MergeBranchRequest,
+        cas: &CasStore,
+        workspace_root: &Path,
+    ) -> io::Result<DagNode> {
         validate_md::merge(req)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let canon_ws = cas.ensure_outside_workspace(workspace_root)?;
         let ws_id = workspace_id_for_root(&canon_ws)?;
-        let _lock = cas.lock_workspace(&canon_ws)?;
+        if lock.workspace_id() != ws_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WorkspaceLock does not match merge workspace",
+            ));
+        }
 
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
@@ -691,7 +812,7 @@ impl DagSessionStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(sql_err)?;
-        if !bound_ws.is_empty() && bound_ws != ws_id {
+        if bound_ws.trim().is_empty() || bound_ws != ws_id {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("cross-workspace merge refused: session belongs to {bound_ws}, not {ws_id}"),
@@ -1081,7 +1202,9 @@ impl DagSessionStore {
         cas: &CasStore,
         workspace_root: &Path,
     ) -> io::Result<RewindReceipt> {
-        self.atomic_rewind_full(req, cas, workspace_root, None, false, None::<fn(&[Value], &str) -> io::Result<()>>)
+        let canon_ws = cas.ensure_outside_workspace(workspace_root)?;
+        let lock = cas.lock_workspace(&canon_ws)?;
+        self.atomic_rewind_with_lock(lock, req, cas, &canon_ws, None, false, None)
     }
 
     /// Same as `atomic_rewind`, allowing deterministic file-restore fault injection for tests.
@@ -1092,43 +1215,54 @@ impl DagSessionStore {
         workspace_root: &Path,
         inject_file_fault_after: Option<usize>,
     ) -> io::Result<RewindReceipt> {
-        self.atomic_rewind_full(
+        let canon_ws = cas.ensure_outside_workspace(workspace_root)?;
+        let lock = cas.lock_workspace(&canon_ws)?;
+        self.atomic_rewind_with_lock(
+            lock,
             req,
             cas,
-            workspace_root,
+            &canon_ws,
             inject_file_fault_after,
             false,
-            None::<fn(&[Value], &str) -> io::Result<()>>,
+            None,
         )
     }
 
-    /// Full two-phase atomic rewind with optional file fault injection, optional DB commit fault
-    /// injection, and optional external session-store sync callback executed BEFORE `tx.commit()`.
-    pub fn atomic_rewind_full<F>(
+    /// Full two-phase atomic rewind taking ownership of an ALREADY-HELD `WorkspaceLock`
+    /// (zero unlocked gap across recovery -> snapshot -> file apply -> SQLite commit -> rollback).
+    /// When `external_store_db` is `Some(path)`, `ATTACH`es the external Lyon `sessions.db` and
+    /// commits DAG state + `active_tasks_json` + `ext_store.messages` (which carries `/tasks`
+    /// `update_tasks` tool calls) + `dag_rewind_commits(tx_id)` in ONE SINGLE atomic SQLite tx!
+    pub fn atomic_rewind_with_lock(
         &self,
+        lock: crate::cas::WorkspaceLock,
         req: &RewindRequest,
         cas: &CasStore,
         workspace_root: &Path,
         inject_file_fault_after: Option<usize>,
         inject_db_fault: bool,
-        external_sync: Option<F>,
-    ) -> io::Result<RewindReceipt>
-    where
-        F: FnOnce(&[Value], &str) -> io::Result<()>,
-    {
+        external_store_db: Option<&Path>,
+    ) -> io::Result<RewindReceipt> {
         let started = Instant::now();
         validate_md::rewind_request(req)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
         let canon_ws = cas.ensure_outside_workspace(workspace_root)?;
         let ws_id = workspace_id_for_root(&canon_ws)?;
+        if lock.workspace_id() != ws_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WorkspaceLock does not match rewind workspace",
+            ));
+        }
         let tx_id = format!(
             "rw_{}_{}",
             now_ms(),
             REWIND_TX_SEQ.fetch_add(1, Ordering::Relaxed)
         );
 
-        // Phase 0: Pre-read & validate session ownership, target node, and expected snapshot ref.
+        // Phase 0: Pre-read & validate session ownership (NEVER allow empty workspace_id bypass!),
+        // target node, and expected_current_node CAS guard under the held WorkspaceLock.
         let (current_node, target_node_obj, messages_to_rewind, tasks_to_rewind, target_tasks, target_lineage) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let (bound_ws, cur_id): (String, String) = conn
@@ -1146,12 +1280,13 @@ impl DagSessionStore {
                     )
                 })?;
 
-            if !bound_ws.is_empty() && bound_ws != ws_id {
+            if bound_ws.trim().is_empty() || bound_ws != ws_id {
                 return validated_failed_rewind(
                     &req.target_node,
                     started,
                     format!(
-                        "cross-workspace rewind refused: session belongs to {bound_ws}, not {ws_id}"
+                        "cross-workspace rewind refused: session bound to {:?}, requested {:?}",
+                        bound_ws, ws_id
                     ),
                 );
             }
@@ -1217,11 +1352,12 @@ impl DagSessionStore {
             (cur_id, target_obj, msgs_rewound, tasks_rewound, tgt_tasks, lineage)
         };
 
-        // Phase 1: Acquire exclusive per-workspace lock & apply files while keeping journal intact!
+        // Phase 1: Apply files under the SAME continuous WorkspaceLock while keeping journal intact!
         let mut prepared_opt = None;
         let mut metadata_only_lock = None;
         let files_restored = if req.restore_files {
-            match cas.begin_rewind_tx(
+            match cas.begin_rewind_tx_with_lock(
+                lock,
                 &canon_ws,
                 &target_node_obj.snapshot_ref,
                 &tx_id,
@@ -1241,88 +1377,150 @@ impl DagSessionStore {
                 }
             }
         } else {
-            metadata_only_lock = Some(cas.lock_workspace(&canon_ws)?);
+            metadata_only_lock = Some(lock);
             0
         };
 
-        // Phase 2: Commit SQLite DAG state + co-located legacy messages + active tasks + tx_id marker.
+        // Phase 2: Commit DAG + active_tasks_json + co-located/ATTACHed external `sessions.db`
+        // messages + `dag_rewind_commits(tx_id)` in ONE SINGLE atomic SQLite IMMEDIATE transaction!
         let db_res = (|| -> io::Result<()> {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            let actual_cur: String = tx
-                .query_row(
-                    "SELECT current_node FROM dag_session_state WHERE session_id = ?1",
-                    [&req.session_id],
-                    |r| r.get(0),
-                )
-                .map_err(sql_err)?;
-            if actual_cur != current_node {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "concurrent session mutation detected during atomic rewind",
-                ));
+            let mut attached = false;
+            if let Some(ext_path) = external_store_db {
+                let ext_str = ext_path.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 external store DB path")
+                })?;
+                conn.execute("ATTACH DATABASE ?1 AS ext_store", [ext_str])
+                    .map_err(sql_err)?;
+                attached = true;
             }
-            if req.restore_messages != Some(false) {
-                tx.execute(
-                    "UPDATE dag_branches SET active = CASE WHEN branch_id = ?2 THEN 1 ELSE 0 END, head_node = CASE WHEN branch_id = ?2 THEN ?3 ELSE head_node END WHERE session_id = ?1",
-                    params![&req.session_id, &target_node_obj.branch_id, &req.target_node],
-                )
-                .map_err(sql_err)?;
-                tx.execute(
-                    "UPDATE dag_session_state SET active_branch = ?2, current_node = ?3 WHERE session_id = ?1",
-                    params![&req.session_id, &target_node_obj.branch_id, &req.target_node],
-                )
-                .map_err(sql_err)?;
 
-                // Sync co-located legacy `messages` table if present in this DB.
-                let has_messages: i64 = tx
+            let tx_res = (|| -> io::Result<()> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sql_err)?;
+                let actual_cur: String = tx
                     .query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'",
-                        [],
+                        "SELECT current_node FROM dag_session_state WHERE session_id = ?1",
+                        [&req.session_id],
                         |r| r.get(0),
                     )
                     .map_err(sql_err)?;
-                if has_messages > 0 {
-                    tx.execute("DELETE FROM messages WHERE session_id = ?1", [&req.session_id])
+                if actual_cur != current_node {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "concurrent session mutation detected during atomic rewind",
+                    ));
+                }
+                if req.restore_messages != Some(false) {
+                    tx.execute(
+                        "UPDATE dag_branches SET active = CASE WHEN branch_id = ?2 THEN 1 ELSE 0 END, head_node = CASE WHEN branch_id = ?2 THEN ?3 ELSE head_node END WHERE session_id = ?1",
+                        params![&req.session_id, &target_node_obj.branch_id, &req.target_node],
+                    )
+                    .map_err(sql_err)?;
+                    tx.execute(
+                        "UPDATE dag_session_state SET active_branch = ?2, current_node = ?3 WHERE session_id = ?1",
+                        params![&req.session_id, &target_node_obj.branch_id, &req.target_node],
+                    )
+                    .map_err(sql_err)?;
+
+                    // Sync co-located `main.messages` if present
+                    let has_main_messages: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' AND name='messages'",
+                            [],
+                            |r| r.get(0),
+                        )
                         .map_err(sql_err)?;
-                    for (seq, val) in target_lineage.iter().enumerate() {
-                        let raw = serde_json::to_string(val)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    if has_main_messages > 0 {
                         tx.execute(
-                            "INSERT INTO messages (session_id, seq, data) VALUES (?1, ?2, ?3)",
-                            params![&req.session_id, seq as i64, raw],
+                            "DELETE FROM main.messages WHERE session_id = ?1",
+                            [&req.session_id],
+                        )
+                        .map_err(sql_err)?;
+                        for (seq, val) in target_lineage.iter().enumerate() {
+                            let raw = serde_json::to_string(val)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            tx.execute(
+                                "INSERT INTO main.messages (session_id, seq, data) VALUES (?1, ?2, ?3)",
+                                params![&req.session_id, seq as i64, raw],
+                            )
+                            .map_err(sql_err)?;
+                        }
+                    }
+
+                    // Sync ATTACHed external Lyon `sessions.db` in the SAME atomic transaction!
+                    if attached {
+                        let has_wal: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM ext_store.sqlite_master WHERE type='table' AND name='tool_wal'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .map_err(sql_err)?;
+                        if has_wal > 0 {
+                            let pending_wal: i64 = tx
+                                .query_row(
+                                    "SELECT COUNT(*) FROM ext_store.tool_wal WHERE session_id = ?1",
+                                    [&req.session_id],
+                                    |r| r.get(0),
+                                )
+                                .map_err(sql_err)?;
+                            if pending_wal > 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "external store has pending tool_wal writes; refusing rewind",
+                                ));
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM ext_store.messages WHERE session_id = ?1",
+                            [&req.session_id],
+                        )
+                        .map_err(sql_err)?;
+                        for (seq, val) in target_lineage.iter().enumerate() {
+                            let raw = serde_json::to_string(val)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            tx.execute(
+                                "INSERT INTO ext_store.messages (session_id, seq, data) VALUES (?1, ?2, ?3)",
+                                params![&req.session_id, seq as i64, raw],
+                            )
+                            .map_err(sql_err)?;
+                        }
+                        let updated_secs = (now_ms() / 1000) as i64;
+                        tx.execute(
+                            "UPDATE ext_store.sessions SET updated = ?2 WHERE id = ?1",
+                            params![&req.session_id, updated_secs],
                         )
                         .map_err(sql_err)?;
                     }
                 }
-            }
-            if req.restore_tasks != Some(false) {
+                if req.restore_tasks != Some(false) {
+                    tx.execute(
+                        "UPDATE dag_session_state SET active_tasks_json = ?2 WHERE session_id = ?1",
+                        params![&req.session_id, &target_tasks],
+                    )
+                    .map_err(sql_err)?;
+                }
                 tx.execute(
-                    "UPDATE dag_session_state SET active_tasks_json = ?2 WHERE session_id = ?1",
-                    params![&req.session_id, &target_tasks],
+                    "INSERT INTO dag_rewind_commits (tx_id, session_id, target_node, committed_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![&tx_id, &req.session_id, &req.target_node, now_ms() as i64],
                 )
                 .map_err(sql_err)?;
-            }
-            if let Some(hook) = external_sync {
-                if req.restore_messages != Some(false) {
-                    hook(&target_lineage, &target_tasks)?;
+                if inject_db_fault {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected SQLite commit failure before tx.commit()",
+                    ));
                 }
+                tx.commit().map_err(sql_err)?;
+                Ok(())
+            })();
+
+            if attached {
+                let _ = conn.execute("DETACH DATABASE ext_store", []);
             }
-            tx.execute(
-                "INSERT INTO dag_rewind_commits (tx_id, session_id, target_node, committed_at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![&tx_id, &req.session_id, &req.target_node, now_ms() as i64],
-            )
-            .map_err(sql_err)?;
-            if inject_db_fault {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "injected SQLite commit failure before tx.commit()",
-                ));
-            }
-            tx.commit().map_err(sql_err)?;
-            Ok(())
+            tx_res
         })();
 
         if let Err(db_err) = db_res {
@@ -1341,7 +1539,7 @@ impl DagSessionStore {
             return validated_failed_rewind(
                 &req.target_node,
                 started,
-                format!("atomic rewind DB commit failed (files cleanly rolled back): {db_err}"),
+                format!("atomic rewind DB commit failed (files + DB cleanly rolled back): {db_err}"),
             );
         }
 
@@ -1367,7 +1565,6 @@ impl DagSessionStore {
         Ok(receipt)
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileEntryState {
     deleted: bool,

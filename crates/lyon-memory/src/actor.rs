@@ -186,31 +186,6 @@ impl LocalActorPool {
         let steering = Arc::new(ActorSteering::new());
         let (tx, rx) = oneshot::channel();
 
-        // Atomically reserve actor_id and verify pool is NOT closed BEFORE spawning!
-        {
-            let mut reg = self.registry.lock().await;
-            if reg.closed {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "actor pool is shut down; refusing new spawn",
-                ));
-            }
-            if reg.actors.contains_key(&actor_id) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("actor {actor_id} already exists"),
-                ));
-            }
-            reg.actors.insert(
-                actor_id.clone(),
-                RunningActor {
-                    steering: Arc::clone(&steering),
-                    handle: None,
-                    result_rx: Some(rx),
-                },
-            );
-        }
-
         let handle_arg = ActorHandle {
             actor_id: actor_id.clone(),
             workspace_dir: workspace_dir.clone(),
@@ -218,6 +193,22 @@ impl LocalActorPool {
         };
         let slots = Arc::clone(&self.slots);
         let task_handle_arg = handle_arg.clone();
+
+        // Hold registry mutex continuously across closed check, ID check, tokio::spawn (O(1) non-blocking),
+        // and JoinHandle installation so shutdown() can NEVER observe a live task without its JoinHandle!
+        let mut reg = self.registry.lock().await;
+        if reg.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "actor pool is shut down; refusing new spawn",
+            ));
+        }
+        if reg.actors.contains_key(&actor_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("actor {actor_id} already exists"),
+            ));
+        }
 
         let join = tokio::spawn(async move {
             let permit = match slots.acquire_owned().await {
@@ -235,22 +226,15 @@ impl LocalActorPool {
             let _ = tx.send(res);
         });
 
-        // Install JoinHandle while still holding/checking closed state.
-        {
-            let mut reg = self.registry.lock().await;
-            if reg.closed {
-                steering.request_cancel();
-                join.abort();
-                reg.actors.remove(&actor_id);
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "actor pool shut down during spawn",
-                ));
-            }
-            if let Some(entry) = reg.actors.get_mut(&actor_id) {
-                entry.handle = Some(join);
-            }
-        }
+        reg.actors.insert(
+            actor_id,
+            RunningActor {
+                steering,
+                handle: Some(join),
+                result_rx: Some(rx),
+            },
+        );
+        drop(reg);
 
         Ok(handle_arg)
     }

@@ -4,16 +4,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use lyon_compiler::{compile_skill, LocalSkillStore, RecordedToolCall, TrajectoryTrace};
 use lyon_contracts::memory_dag::{MergeBranchRequest, RewindRequest};
-use lyon_memory::{workspace_id_for_root, CasStore, DagSessionStore, LocalActorPool};
+use lyon_memory::{
+    ensure_path_outside_workspace_before_create, workspace_id_for_root, CasStore, DagSessionStore,
+    LocalActorPool,
+};
 use serde_json::Value;
 
 static ACTOR_POOL: OnceLock<Mutex<Option<(String, Arc<LocalActorPool>)>>> = OnceLock::new();
 
-/// Resolves a trusted per-user data directory strictly OUTSIDE `cwd`, isolated per canonical
-/// workspace identity (`<data_dir>/lyon/p4/workspaces/<ws_id>`).
-/// NEVER falls back to `cwd/.lyon-state`; fails closed if no user data directory is available
-/// or if the resolved directory is inside `cwd`.
-pub fn p4_workspace_state_dir(cwd: &Path) -> io::Result<(String, PathBuf)> {
+/// Computes the canonical per-workspace external state path strictly OUTSIDE `cwd`
+/// WITHOUT creating any directories on disk (validates boundary BEFORE any filesystem write!).
+pub fn resolve_p4_workspace_state_dir(cwd: &Path) -> io::Result<(String, PathBuf)> {
     let canon_ws = std::fs::canonicalize(cwd)?;
     let ws_id = workspace_id_for_root(&canon_ws)?;
     let base = std::env::var_os("XDG_DATA_HOME")
@@ -41,6 +42,15 @@ pub fn p4_workspace_state_dir(cwd: &Path) -> io::Result<(String, PathBuf)> {
             )
         })?;
     let state = base.join("lyon").join("p4").join("workspaces").join(&ws_id);
+    // Validate strictly BEFORE creating any directory so rejected paths never pollute workspace!
+    let _ = ensure_path_outside_workspace_before_create(&state, &canon_ws)?;
+    Ok((ws_id, state))
+}
+
+/// Validates and creates the per-workspace external state directory strictly OUTSIDE `cwd`.
+pub fn p4_workspace_state_dir(cwd: &Path) -> io::Result<(String, PathBuf)> {
+    let (ws_id, state) = resolve_p4_workspace_state_dir(cwd)?;
+    let canon_ws = std::fs::canonicalize(cwd)?;
     std::fs::create_dir_all(&state)?;
     let canon_state = std::fs::canonicalize(&state)?;
     if canon_state == canon_ws || canon_state.starts_with(&canon_ws) {
@@ -66,7 +76,6 @@ pub fn get_or_init_actor_pool(cwd: &Path) -> io::Result<Arc<LocalActorPool>> {
         if existing_ws == &ws_id {
             return Ok(Arc::clone(pool));
         }
-        // Workspace changed: cleanly shut down previous pool before replacing.
         let prev = Arc::clone(pool);
         *guard = None;
         drop(guard);
@@ -81,9 +90,25 @@ pub fn get_or_init_actor_pool(cwd: &Path) -> io::Result<Arc<LocalActorPool>> {
     Ok(pool)
 }
 
+/// Shuts down a `LocalActorPool` safely from ANY runtime context — including synchronous code,
+/// multi-threaded Tokio runtimes, AND current-thread Tokio runtimes (never panics on `block_in_place`!).
 fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
     match tokio::runtime::Handle::try_current() {
-        Ok(h) => tokio::task::block_in_place(|| h.block_on(pool.shutdown())),
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| h.block_on(pool.shutdown()));
+        }
+        Ok(_) => {
+            // Current-thread Tokio runtime: offload to a dedicated OS thread with its own runtime!
+            let _ = std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(pool.shutdown());
+                }
+            })
+            .join();
+        }
         Err(_) => {
             if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -140,9 +165,9 @@ fn load_recorded_trajectories(state: &Path) -> io::Result<Vec<TrajectoryTrace>> 
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(trace) = serde_json::from_str::<TrajectoryTrace>(trimmed) {
-            out.push(trace);
-        }
+        let trace: TrajectoryTrace = serde_json::from_str(trimmed)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        out.push(trace);
     }
     Ok(out)
 }
@@ -225,11 +250,11 @@ fn extract_session_trajectories(session_id: &str, messages: &[Value]) -> Vec<Tra
 }
 
 /// Full Phase 4 slash command handler enforcing:
-/// - Strict workspace isolation (per canonical `workspace_id`, outside `cwd`)
-/// - Strict read-only enforcement (`/tree` NEVER mutates files or journals; `/rewind` requires `allow_write`)
-/// - Real session message/task migration & unified atomic rewind sync with `chat.store`
-/// - Real authoritative branch heads & 3-way file-level CAS merge for `/merge-branch`
-/// - Real trajectory compilation + CAS persistence for `/compile-skill`
+/// - Strict workspace boundary check BEFORE creating any directory
+/// - Strict read-only enforcement (zero writes in read-only mode across ALL commands!)
+/// - Continuous `WorkspaceLock` spanning recovery -> snapshot -> sync -> file apply -> unified SQLite commit
+/// - Single atomic SQLite `ATTACH` commit spanning `dag.db` + `sessions.db` messages & tasks
+/// - Safe CAS persistence on `/compile-skill` (`Some(0)` on explicit `NotFound`, `Some(prev)` on update)
 pub fn handle_slash_command_with_store(
     name: &str,
     arg: &str,
@@ -238,14 +263,21 @@ pub fn handle_slash_command_with_store(
     allow_write: bool,
     store: Option<&crate::store::Store>,
 ) -> crate::Result<String> {
-    let (ws_id, state) = p4_workspace_state_dir(cwd)?;
     let sid = session_id.filter(|s| !s.is_empty()).unwrap_or("default");
 
     match name {
         "/compile-skill" => {
-            let skill_store = LocalSkillStore::open(state.join("skills"))?;
             let trimmed = arg.trim();
             if trimmed.is_empty() || trimmed == "list" {
+                let (_ws_id, state) = resolve_p4_workspace_state_dir(cwd)?;
+                let skills_dir = state.join("skills");
+                if !skills_dir.exists() {
+                    return Ok(
+                        "尚无已编译 0-Token 本地技能（使用 `/compile-skill <name>` 从重复成功轨迹编译）。"
+                            .into(),
+                    );
+                }
+                let skill_store = LocalSkillStore::open(&skills_dir)?;
                 let skills = skill_store.list()?;
                 if skills.is_empty() {
                     return Ok(
@@ -271,6 +303,9 @@ pub fn handle_slash_command_with_store(
             if !allow_write {
                 return Err("当前权限或模式禁止编译并写入本地技能".into());
             }
+            let (_ws_id, state) = p4_workspace_state_dir(cwd)?;
+            let skill_store = LocalSkillStore::open(state.join("skills"))?;
+
             if let Some(json_arg) = trimmed.strip_prefix("record ") {
                 let trace: TrajectoryTrace = serde_json::from_str(json_arg.trim())?;
                 record_trajectory(cwd, &trace)?;
@@ -282,26 +317,28 @@ pub fn handle_slash_command_with_store(
             }
             let skill_name = trimmed.strip_prefix("compile ").unwrap_or(trimmed).trim();
             if skill_name.is_empty() {
-                return Err("用法：/compile-skill [list | <skill_name>]".into());
+                return Err("用法：/compile-skill [list | record <json> | <skill_name>]".into());
             }
 
             let mut traces = load_recorded_trajectories(&state)?;
             if let (Some(st), Some(real_sid)) = (store, session_id) {
-                if let Ok(msgs) = st.snapshot_session_messages(real_sid) {
-                    traces.extend(extract_session_trajectories(real_sid, &msgs));
-                }
+                // Propagate store read errors fail-closed (never silently swallow!)
+                let msgs = st.snapshot_session_messages(real_sid)?;
+                traces.extend(extract_session_trajectories(real_sid, &msgs));
             }
             let compiled = compile_skill(skill_name, &traces, 2, "n_fallback")?;
-            let existing_ver = skill_store
-                .load(&compiled.skill_id)
-                .ok()
-                .map(|s| s.version.unwrap_or(1));
             let mut to_save = compiled.clone();
-            if let Some(prev) = existing_ver {
-                to_save.version = Some(prev.saturating_add(1));
-                skill_store.save_cas(&to_save, Some(prev))?;
-            } else {
-                skill_store.save_cas(&to_save, None)?;
+            match skill_store.load(&compiled.skill_id) {
+                Ok(existing) => {
+                    let prev = existing.version.unwrap_or(1);
+                    to_save.version = Some(prev.saturating_add(1));
+                    skill_store.save_cas(&to_save, Some(prev))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Fail closed on concurrent creation (`expected_prev_version = Some(0)`!)
+                    skill_store.save_cas(&to_save, Some(0))?;
+                }
+                Err(e) => return Err(e.into()),
             }
             Ok(format!(
                 "已编译并持久化 0-Token 本地技能：{} ({}, v{}, {} steps, token_cost=0)",
@@ -311,50 +348,87 @@ pub fn handle_slash_command_with_store(
                 to_save.steps.len()
             ))
         }
-        "/tree" | "/branch" | "/merge-branch" | "/rewind" => {
-            let cas = CasStore::open(state.join("cas"))?;
-            cas.ensure_outside_workspace(cwd)?;
-            let dag = DagSessionStore::open(&state.join("dag.db"))?;
-
-            // P0 #3: Read-only commands NEVER mutate workspace files or run recovery!
-            let pending_journal = cas.pending_journal_for_workspace(cwd)?;
-            if name == "/tree" {
-                let snap = cas.capture_snapshot(cwd, None)?;
-                let _ = dag.ensure_session_for_workspace(sid, &ws_id, &snap.snapshot_ref)?;
-                if let (Some(st), Some(real_sid)) = (store, session_id) {
-                    if let Ok(msgs) = st.snapshot_session_messages(real_sid) {
-                        let tasks_json = crate::engine::latest_tasks(&msgs)
-                            .and_then(|v| serde_json::to_string(&v).ok());
-                        let _ = dag.sync_external_messages(
-                            sid,
-                            &ws_id,
-                            &snap.snapshot_ref,
-                            &msgs,
-                            tasks_json.as_deref(),
-                        )?;
+        "/tree" => {
+            // Pure read-only path when `!allow_write` (NEVER creates dirs, DBs, or snapshots!).
+            let (ws_id, state_path) = resolve_p4_workspace_state_dir(cwd)?;
+            if !allow_write {
+                let cas_dir = state_path.join("cas");
+                let pending_warning = if cas_dir.exists() {
+                    let jpath = cas_dir.join("journals").join(format!("{ws_id}.journal.json"));
+                    if jpath.exists() {
+                        let raw = std::fs::read(&jpath)?;
+                        let j: lyon_memory::RewindJournal = serde_json::from_slice(&raw)?;
+                        format!(
+                            "\n[WARNING] 检测到未完成的原子回溯日志 (tx_id={}, phase={})；只读模式未修改任何文件，请在可写模式下执行 `/rewind recover`。",
+                            j.tx_id, j.phase
+                        )
+                    } else {
+                        String::new()
                     }
-                }
-                let (_nodes, branches, current, rendered) = dag.tree(sid)?;
-                let warning = if let Some(j) = pending_journal {
-                    format!(
-                        "\n[WARNING] 检测到未完成的原子回溯日志 (tx_id={}, phase={})；只读模式未修改工作区文件，请在可写模式下执行 `/rewind recover`。",
-                        j.tx_id, j.phase
-                    )
                 } else {
                     String::new()
                 };
+                let db_path = state_path.join("dag.db");
+                if !db_path.exists() {
+                    return Ok(format!(
+                        "DAG 会话树 (ws={ws_id}, session={sid})：尚未初始化（只读模式未写入磁盘）。{pending_warning}"
+                    ));
+                }
+                let dag = DagSessionStore::open_read_only(&db_path)?;
+                let (_nodes, branches, current, rendered) = dag.tree(sid)?;
                 return Ok(format!(
-                    "DAG 会话树 (ws={ws_id}, session={sid}, current={current}, branches={}):\n{rendered}{warning}",
+                    "DAG 会话树 (ws={ws_id}, session={sid}, current={current}, branches={}):\n{rendered}{pending_warning}",
                     branches.len()
                 ));
             }
 
+            // Writable `/tree`: still NEVER mutates workspace files or runs recovery!
+            let (ws_id, state) = p4_workspace_state_dir(cwd)?;
+            let cas = CasStore::open_for_workspace(state.join("cas"), cwd)?;
+            let pending_journal = cas.pending_journal_for_workspace(cwd)?;
+            let dag = DagSessionStore::open(&state.join("dag.db"))?;
+            let snap = cas.capture_snapshot(cwd, None)?;
+            let _ = dag.ensure_session_for_workspace(sid, &ws_id, &snap.snapshot_ref)?;
+            if let (Some(st), Some(real_sid)) = (store, session_id) {
+                let msgs = st.snapshot_session_messages(real_sid)?;
+                let tasks_json = crate::engine::latest_tasks(&msgs)
+                    .and_then(|v| serde_json::to_string(&v).ok());
+                let _ = dag.sync_external_messages(
+                    sid,
+                    &ws_id,
+                    &snap.snapshot_ref,
+                    &msgs,
+                    tasks_json.as_deref(),
+                )?;
+            }
+            let (_nodes, branches, current, rendered) = dag.tree(sid)?;
+            let warning = if let Some(j) = pending_journal {
+                format!(
+                    "\n[WARNING] 检测到未完成的原子回溯日志 (tx_id={}, phase={})；未自动修改工作区文件，请执行 `/rewind recover`。",
+                    j.tx_id, j.phase
+                )
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "DAG 会话树 (ws={ws_id}, session={sid}, current={current}, branches={}):\n{rendered}{warning}",
+                branches.len()
+            ))
+        }
+        "/branch" | "/merge-branch" | "/rewind" => {
+            if !allow_write {
+                return Err(format!("当前权限或模式禁止执行写操作命令 {name}").into());
+            }
+            let (ws_id, state) = p4_workspace_state_dir(cwd)?;
+            let cas = CasStore::open_for_workspace(state.join("cas"), cwd)?;
+            let dag = DagSessionStore::open(&state.join("dag.db"))?;
+
+            // Acquire ONE continuous per-workspace exclusive lock spanning recovery, snapshot capture,
+            // DAG sync, file apply, unified SQLite commit, and rollback (zero unlocked gap!).
+            let lock = cas.lock_workspace(cwd)?;
+
             if name == "/rewind" {
-                if !allow_write {
-                    return Err("当前权限或模式禁止原子回溯或恢复工作区文件".into());
-                }
-                // Fail-closed recovery BEFORE any new rewind (never swallow recovery errors!).
-                let recovered = cas.recover_interrupted_rewind(cwd, |tx_id| {
+                let recovered = cas.recover_interrupted_rewind_with_lock(&lock, cwd, |tx_id| {
                     dag.is_rewind_tx_committed(tx_id)
                 })?;
                 if arg.trim() == "recover" {
@@ -364,10 +438,9 @@ pub fn handle_slash_command_with_store(
                         "当前工作区无待恢复的中断回溯日志。".into()
                     });
                 }
-            } else if let Some(j) = pending_journal {
-                // `/branch` & `/merge-branch` refuse to silently mutate workspace via recovery.
+            } else if let Some(j) = cas.pending_journal_for_workspace(cwd)? {
                 return Err(format!(
-                    "检测到未完成的原子回溯日志 (tx_id={})；请先在可写模式下执行 `/rewind recover`。",
+                    "检测到未完成的原子回溯日志 (tx_id={})；请先执行 `/rewind recover`。",
                     j.tx_id
                 )
                 .into());
@@ -376,23 +449,23 @@ pub fn handle_slash_command_with_store(
             let snap = cas.capture_snapshot(cwd, None)?;
             let _ = dag.ensure_session_for_workspace(sid, &ws_id, &snap.snapshot_ref)?;
             if let (Some(st), Some(real_sid)) = (store, session_id) {
-                if let Ok(msgs) = st.snapshot_session_messages(real_sid) {
-                    let tasks_json = crate::engine::latest_tasks(&msgs)
-                        .and_then(|v| serde_json::to_string(&v).ok());
-                    let _ = dag.sync_external_messages(
-                        sid,
-                        &ws_id,
-                        &snap.snapshot_ref,
-                        &msgs,
-                        tasks_json.as_deref(),
-                    )?;
-                }
+                let msgs = st.snapshot_session_messages(real_sid)?;
+                let tasks_json = crate::engine::latest_tasks(&msgs)
+                    .and_then(|v| serde_json::to_string(&v).ok());
+                let _ = dag.sync_external_messages(
+                    sid,
+                    &ws_id,
+                    &snap.snapshot_ref,
+                    &msgs,
+                    tasks_json.as_deref(),
+                )?;
             }
 
             match name {
                 "/branch" => {
                     let bname = if arg.trim().is_empty() { "explore" } else { arg.trim() };
                     let br = dag.create_branch(sid, None, bname)?;
+                    drop(lock);
                     Ok(format!("已创建并切换分支：{} (from {})", br.branch_id, br.from_node))
                 }
                 "/merge-branch" => {
@@ -419,7 +492,8 @@ pub fn handle_slash_command_with_store(
                         .iter()
                         .find(|n| n.node_id == target_head)
                         .map(|n| n.snapshot_ref.clone());
-                    let merged = dag.merge_branch_with_cas(
+                    let merged = dag.merge_branch_with_cas_locked(
+                        &lock,
                         sid,
                         &MergeBranchRequest {
                             source_branch_id: source_branch.to_owned(),
@@ -431,6 +505,7 @@ pub fn handle_slash_command_with_store(
                         &cas,
                         cwd,
                     )?;
+                    drop(lock);
                     Ok(format!(
                         "已合并分支 {source_branch} -> {} (node={}, strategy={strategy})",
                         merged.branch_id, merged.node_id
@@ -449,16 +524,22 @@ pub fn handle_slash_command_with_store(
                         restore_tasks: Some(true),
                         expected_current_node: None,
                     };
-                    let external_sync = store.and_then(|st| {
-                        session_id.map(|real_sid| {
-                            move |lineage: &[Value], _tasks: &str| -> io::Result<()> {
-                                st.replace_session_messages(real_sid, lineage)
-                                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
-                            }
-                        })
-                    });
-                    let receipt =
-                        dag.atomic_rewind_full(&req, &cas, cwd, None, false, external_sync)?;
+                    let receipt = if let (Some(st), Some(real_sid)) = (store, session_id) {
+                        st.with_locked_db_path(real_sid, |ext_db| {
+                            dag.atomic_rewind_with_lock(
+                                lock,
+                                &req,
+                                &cas,
+                                cwd,
+                                None,
+                                false,
+                                Some(ext_db),
+                            )
+                            .map_err(Into::into)
+                        })?
+                    } else {
+                        dag.atomic_rewind_with_lock(lock, &req, &cas, cwd, None, false, None)?
+                    };
                     if !receipt.ok {
                         return Err(receipt
                             .error
@@ -478,11 +559,15 @@ pub fn handle_slash_command_with_store(
             }
         }
         "/actors" => {
+            if !allow_write {
+                return Err("当前权限或模式禁止管理本地 Actor 池".into());
+            }
             let sub = arg.trim();
             if sub == "shutdown" {
                 shutdown_p4_runtime();
                 return Ok("本地 Actor 池已优雅关闭。".into());
             }
+            let (ws_id, _) = resolve_p4_workspace_state_dir(cwd)?;
             let pool = get_or_init_actor_pool(cwd)?;
             Ok(format!(
                 "本地 Actor 池就绪 (ws={ws_id}, max_concurrency={})",
@@ -499,7 +584,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn p4_runtime_slash_commands_and_r2_hardening() {
+    fn p4_runtime_slash_commands_and_r3_hardening() {
         let base = std::env::temp_dir().join(format!("lyon_p4_rt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = base.join("ws");
@@ -507,23 +592,34 @@ mod tests {
         std::fs::write(ws.join("hello.rs"), "fn main() {}\n").unwrap();
 
         let sid = format!("s_p4_slash_{}", std::process::id());
-        // 1. Read-only /tree works without mutating files
-        let tree_out =
+        // 1. Pure read-only /tree does NOT create state dir when uninitialized
+        let tree_ro =
             handle_slash_command_with_store("/tree", "", &ws, Some(&sid), false, None).unwrap();
+        assert!(tree_ro.contains("只读模式"));
+
+        // 2. Read-only mode MUST refuse ALL mutating commands (/rewind, /branch, /merge-branch, /compile-skill <name>, /actors)
+        for (cmd, arg) in [
+            ("/rewind", "n_0000000000"),
+            ("/branch", "alt"),
+            ("/merge-branch", "b_alt"),
+            ("/compile-skill", "my_skill"),
+            ("/actors", ""),
+        ] {
+            assert!(
+                handle_slash_command_with_store(cmd, arg, &ws, Some(&sid), false, None).is_err(),
+                "read-only mode must refuse mutating command {cmd}"
+            );
+        }
+
+        // 3. Writable /tree + /branch succeed
+        let tree_out =
+            handle_slash_command_with_store("/tree", "", &ws, Some(&sid), true, None).unwrap();
         assert!(tree_out.contains("b_main"));
-
-        // 2. Read-only /rewind is refused fail-closed
-        let deny_err =
-            handle_slash_command_with_store("/rewind", "n_0000000000", &ws, Some(&sid), false, None)
-                .unwrap_err();
-        assert!(deny_err.to_string().contains("禁止"));
-
-        // 3. /branch creates branch
         let br_out =
             handle_slash_command_with_store("/branch", "alt", &ws, Some(&sid), true, None).unwrap();
         assert!(br_out.contains("b_alt"));
 
-        // 4. Real /compile-skill compiles repeated trajectories & persists 0-Token skill
+        // 4. Real /compile-skill compiles repeated trajectories & persists with CAS (Some(0) -> v1, Some(1) -> v2)
         let t1 = TrajectoryTrace {
             trace_id: "t1".into(),
             name: "echo_test".into(),
@@ -542,7 +638,7 @@ mod tests {
         record_trajectory(&ws, &t1).unwrap();
         record_trajectory(&ws, &t2).unwrap();
 
-        let compiled_out = handle_slash_command_with_store(
+        let compiled_v1 = handle_slash_command_with_store(
             "/compile-skill",
             "read_hello",
             &ws,
@@ -551,18 +647,32 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(compiled_out.contains("已编译并持久化 0-Token 本地技能"));
-        assert!(compiled_out.contains("token_cost=0"));
+        assert!(compiled_v1.contains("v1"));
+        let compiled_v2 = handle_slash_command_with_store(
+            "/compile-skill",
+            "read_hello",
+            &ws,
+            Some(&sid),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(compiled_v2.contains("v2"));
 
         let list_out =
             handle_slash_command_with_store("/compile-skill", "", &ws, Some(&sid), false, None)
                 .unwrap();
         assert!(list_out.contains("read_hello"));
 
-        // 5. Lazy ACTOR_POOL initialization & clean shutdown
-        let pool = get_or_init_actor_pool(&ws).unwrap();
-        assert_eq!(pool.max_concurrency(), 4);
-        shutdown_p4_runtime();
+        // 5. Current-thread Tokio runtime MUST NOT panic when calling shutdown_p4_runtime()!
+        let _pool = get_or_init_actor_pool(&ws).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            shutdown_p4_runtime();
+        });
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -576,12 +686,11 @@ mod tests {
         std::fs::write(ws.join("a.txt"), "state_before").unwrap();
 
         let (_ws_id, state) = p4_workspace_state_dir(&ws).unwrap();
-        let cas = CasStore::open(state.join("cas")).unwrap();
+        let cas = CasStore::open_for_workspace(state.join("cas"), &ws).unwrap();
         let snap1 = cas.capture_snapshot(&ws, None).unwrap();
         std::fs::write(ws.join("a.txt"), "state_after").unwrap();
         let snap2 = cas.capture_snapshot(&ws, None).unwrap();
 
-        // Plant a simulated interrupted rewind journal for this workspace
         let jpath = cas.journal_path_for_workspace(&ws).unwrap();
         let journal = lyon_memory::RewindJournal {
             tx_id: "rw_interrupted_ro_test".into(),
@@ -608,9 +717,9 @@ mod tests {
             "read-only /tree must NOT mutate workspace files"
         );
 
-        // /branch must refuse while journal is pending instead of mutating files
+        // /branch in writable mode still refuses while journal is pending instead of mutating files
         assert!(
-            handle_slash_command_with_store("/branch", "b2", &ws, Some("s_ro"), false, None)
+            handle_slash_command_with_store("/branch", "b2", &ws, Some("s_ro"), true, None)
                 .is_err()
         );
         assert!(jpath.exists());

@@ -111,6 +111,7 @@ pub struct Store {
     /// project memory are reached: by name below this directory, never through a link.
     dirfd: Arc<Dir>,
     directory: Arc<PathBuf>,
+    db_path: Arc<PathBuf>,
     memory_name: Arc<std::ffi::OsString>,
 }
 
@@ -265,8 +266,8 @@ impl Store {
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
         let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
         memory_name.push(".lyon-memory.json");
-        let directory = path
-            .canonicalize()?
+        let canon_path = path.canonicalize()?;
+        let directory = canon_path
             .parent()
             .ok_or("missing store directory")?
             .to_path_buf();
@@ -274,6 +275,7 @@ impl Store {
             memory_name: Arc::new(memory_name),
             dirfd: Arc::new(Dir::open_absolute(&directory)?),
             directory: Arc::new(directory),
+            db_path: Arc::new(canon_path),
             db: Arc::new(Mutex::new(db)),
             audit: Arc::default(),
             completions: Arc::default(),
@@ -829,30 +831,20 @@ impl Store {
         Ok(out)
     }
 
-    /// Atomically replaces all raw JSON message rows for `id` inside an IMMEDIATE SQLite tx
-    /// (used by Phase 4 unified atomic `/rewind` to keep legacy session messages & tasks synced).
-    pub(crate) fn replace_session_messages(&self, id: &str, messages: &[Value]) -> Result<()> {
-        let mut db = self.db.lock().map_err(|_| "store mutex poisoned")?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_session(&tx, id, &self.cwd)?;
-        if pending(&tx, id)? {
-            return Err("session has pending tool writes; cannot rewind".into());
-        }
-        tx.execute("DELETE FROM messages WHERE session_id = ?1", [id])?;
-        for (seq, msg) in messages.iter().enumerate() {
-            let raw = serde_json::to_string(msg)?;
-            tx.execute(
-                "INSERT INTO messages (session_id, seq, data) VALUES (?1, ?2, ?3)",
-                params![id, seq as i64, raw],
-            )?;
-        }
-        tx.execute("DELETE FROM redo WHERE id = ?1", [id])?;
-        tx.execute(
-            "UPDATE sessions SET updated = ?2 WHERE id = ?1",
-            params![id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)],
-        )?;
-        tx.commit()?;
-        Ok(())
+    /// Executes `f(&db_path)` while holding this `Store`'s DB mutex so an external
+    /// `ATTACH DATABASE` transaction (e.g. Phase 4 unified atomic `/rewind`) commits
+    /// DAG + `sessions.db` messages/tasks atomically with zero concurrent Store writer races.
+    /// Clears stale temp `redo` rows for `session_id` only if `f` succeeds.
+    pub(crate) fn with_locked_db_path<T>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let db = self.db.lock().map_err(|_| "store mutex poisoned")?;
+        require_session(&db, session_id, &self.cwd)?;
+        let out = f(&self.db_path)?;
+        let _ = db.execute("DELETE FROM redo WHERE id = ?1", [session_id]);
+        Ok(out)
     }
 
     /// Atomically rewinds a session's persisted SQLite message log to exactly `keep_count` messages

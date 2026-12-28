@@ -303,7 +303,7 @@ impl LocalSkillStore {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        sync_dir(&self.root);
+        sync_dir(&self.root)?;
         Ok(())
     }
 
@@ -341,11 +341,13 @@ impl LocalSkillStore {
     }
 }
 
-fn sync_dir(dir: &Path) {
+fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
+    {
+        let f = File::open(dir)?;
+        f.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = dir;
+    Ok(())
 }

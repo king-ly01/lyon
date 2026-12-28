@@ -39,6 +39,59 @@ pub fn workspace_id_for_root(workspace_root: &Path) -> io::Result<String> {
     Ok(full[..16].to_owned())
 }
 
+/// Validates that `candidate` does NOT resolve inside `workspace_root` BEFORE creating any
+/// directories on disk, by canonicalizing the nearest existing ancestor of `candidate` and
+/// projecting any non-existent trailing segments (rejecting `..` segments).
+pub fn ensure_path_outside_workspace_before_create(
+    candidate: &Path,
+    workspace_root: &Path,
+) -> io::Result<PathBuf> {
+    let canon_ws = std::fs::canonicalize(workspace_root)?;
+    let abs_cand = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(candidate)
+    };
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs_cand.as_path();
+    while !cur.exists() {
+        let name = cur.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cannot resolve existing ancestor for {}", candidate.display()),
+            )
+        })?;
+        if name == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "parent traversal forbidden in external state path",
+            ));
+        }
+        missing_tail.push(name.to_os_string());
+        cur = cur.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("no existing ancestor for {}", candidate.display()),
+            )
+        })?;
+    }
+    let mut projected = std::fs::canonicalize(cur)?;
+    for seg in missing_tail.into_iter().rev() {
+        projected.push(seg);
+    }
+    if projected == canon_ws || projected.starts_with(&canon_ws) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing state/CAS path inside workspace before create: path={} workspace={}",
+                projected.display(),
+                canon_ws.display()
+            ),
+        ));
+    }
+    Ok(canon_ws)
+}
+
 fn validate_rel_path(rel: &str) -> io::Result<Vec<String>> {
     if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
         return Err(io::Error::new(
@@ -87,7 +140,7 @@ fn validate_rel_path(rel: &str) -> io::Result<Vec<String>> {
 }
 
 fn validate_mode(mode: u32) -> io::Result<u32> {
-    if mode == 0 || mode > 0o777 {
+    if mode > 0o777 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid CAS file permission mode: 0o{mode:o}"),
@@ -210,7 +263,7 @@ impl PreparedRewindTx {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        sync_parent_dir(&self.journal_path);
+        sync_parent_dir(&self.journal_path)?;
         self.finished = true;
         Ok(())
     }
@@ -247,7 +300,7 @@ impl PreparedRewindTx {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        sync_parent_dir(&self.journal_path);
+        sync_parent_dir(&self.journal_path)?;
         self.finished = true;
         Ok(())
     }
@@ -263,6 +316,17 @@ pub struct CasStore {
 }
 
 impl CasStore {
+    /// Opens (creating if needed) a CAS store AFTER verifying `cas_root` lies strictly outside
+    /// `workspace_root` — so rejected paths NEVER create directories inside the workspace!
+    pub fn open_for_workspace(
+        cas_root: impl Into<PathBuf>,
+        workspace_root: &Path,
+    ) -> io::Result<Self> {
+        let root = cas_root.into();
+        let _ = ensure_path_outside_workspace_before_create(&root, workspace_root)?;
+        Self::open(root)
+    }
+
     pub fn open(cas_root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = cas_root.into();
         std::fs::create_dir_all(root.join("blobs"))?;
@@ -434,10 +498,7 @@ impl CasStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            let mode = {
-                let m = raw_mode & 0o777;
-                if m == 0 { DEFAULT_FILE_MODE } else { m }
-            };
+            let mode = raw_mode & 0o777;
             let sha = self.put_blob(&bytes)?;
             file_modes.insert(rel.clone(), mode);
             files.push(CasFile {
@@ -607,9 +668,7 @@ impl CasStore {
         Ok(blobs)
     }
 
-    /// Begins a two-phase File+SQLite rewind transaction under an exclusive per-workspace lock.
-    /// Applies target snapshot files while keeping the durable journal on disk until the caller
-    /// commits SQLite and invokes `PreparedRewindTx::commit()` (or rolls back on DB failure).
+    /// Begins a two-phase File+SQLite rewind transaction, acquiring a per-workspace exclusive lock.
     pub fn begin_rewind_tx(
         &self,
         workspace_root: &Path,
@@ -619,7 +678,29 @@ impl CasStore {
     ) -> io::Result<PreparedRewindTx> {
         let canon_root = self.ensure_outside_workspace(workspace_root)?;
         let lock = self.lock_workspace(&canon_root)?;
-        let ws_id = lock.workspace_id().to_owned();
+        self.begin_rewind_tx_with_lock(lock, &canon_root, target_snapshot_ref, tx_id, fail_after_n)
+    }
+
+    /// Begins a two-phase File+SQLite rewind transaction taking ownership of an ALREADY-HELD
+    /// `WorkspaceLock` so recovery, snapshot capture, file restore, SQLite commit, and rollback
+    /// execute under ONE continuous lock with zero unlocked gap.
+    pub fn begin_rewind_tx_with_lock(
+        &self,
+        lock: WorkspaceLock,
+        workspace_root: &Path,
+        target_snapshot_ref: &str,
+        tx_id: &str,
+        fail_after_n: Option<usize>,
+    ) -> io::Result<PreparedRewindTx> {
+        let canon_root = self.ensure_outside_workspace(workspace_root)?;
+        let expected_ws_id = workspace_id_for_root(&canon_root)?;
+        if lock.workspace_id() != expected_ws_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WorkspaceLock does not match target workspace",
+            ));
+        }
+        let ws_id = expected_ws_id;
         let jpath = self.journal_path_for_workspace(&canon_root)?;
 
         // Fail closed if an unresolved journal already exists for this workspace.
@@ -704,7 +785,7 @@ impl CasStore {
                 match rb_res {
                     Ok(_) => {
                         let _ = std::fs::remove_file(&jpath);
-                        sync_parent_dir(&jpath);
+                        let _ = sync_parent_dir(&jpath);
                         Err(apply_err)
                     }
                     Err(rb_err) => {
@@ -757,8 +838,28 @@ impl CasStore {
         F: FnOnce(&str) -> io::Result<bool>,
     {
         let canon_root = self.ensure_outside_workspace(workspace_root)?;
-        let _lock = self.lock_workspace(&canon_root)?;
+        let lock = self.lock_workspace(&canon_root)?;
+        self.recover_interrupted_rewind_with_lock(&lock, &canon_root, is_tx_committed)
+    }
+
+    /// Same as `recover_interrupted_rewind`, executing under an already-held continuous `WorkspaceLock`.
+    pub fn recover_interrupted_rewind_with_lock<F>(
+        &self,
+        lock: &WorkspaceLock,
+        workspace_root: &Path,
+        is_tx_committed: F,
+    ) -> io::Result<bool>
+    where
+        F: FnOnce(&str) -> io::Result<bool>,
+    {
+        let canon_root = self.ensure_outside_workspace(workspace_root)?;
         let expected_ws_id = workspace_id_for_root(&canon_root)?;
+        if lock.workspace_id() != expected_ws_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WorkspaceLock does not match recovery workspace",
+            ));
+        }
         let jpath = self.journal_path_for_workspace(&canon_root)?;
         if !jpath.exists() {
             return Ok(false);
@@ -807,7 +908,7 @@ impl CasStore {
         }
         self.apply_manifest_files(&canon_root, &manifest, &blobs, &all_paths, None)?;
         std::fs::remove_file(&jpath)?;
-        sync_parent_dir(&jpath);
+        sync_parent_dir(&jpath)?;
         Ok(true)
     }
 
@@ -886,15 +987,15 @@ impl CasStore {
     }
 }
 
-fn sync_parent_dir(path: &Path) {
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        if let Ok(d) = File::open(parent) {
-            let _ = d.sync_all();
-        }
+        let d = File::open(parent)?;
+        d.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
 fn atomic_write_local(dest: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -922,7 +1023,7 @@ fn atomic_write_local(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    sync_parent_dir(dest);
+    sync_parent_dir(dest)?;
     Ok(())
 }
 

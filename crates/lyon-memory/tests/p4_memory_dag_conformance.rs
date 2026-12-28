@@ -365,7 +365,9 @@ fn p4_local_l0_l3_memory_staleness_invalidation_and_kv_cache_prefix_invariance()
     mem.put(&e_l3, None, &[]).unwrap();
 
     // Recall active entries & verify personal RemeRecord export
-    let recalled = mem.recall(None, Some("demo"), None, false, 10).unwrap();
+    let ws_id_mem = lyon_memory::workspace_id_for_root(&ws).unwrap();
+    let mem_scope = lyon_memory::MemoryScope { session_id: None, workspace_id: Some(ws_id_mem), project_id: Some("demo".into()) };
+    let recalled = mem.recall_scoped(None, &mem_scope, None, false, 10).unwrap();
     assert_eq!(recalled.len(), 2);
     let reme = mem.to_personal_reme_record("mem_proj_1").unwrap().unwrap();
     assert!(!reme.dirty);
@@ -393,7 +395,7 @@ fn p4_local_l0_l3_memory_staleness_invalidation_and_kv_cache_prefix_invariance()
     std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo-v2\"\n").unwrap();
     let stale_ids = mem.invalidate_stale_for_workspace(&ws).unwrap();
     assert_eq!(stale_ids, vec!["mem_proj_1".to_owned()]);
-    let clean = mem.recall(None, Some("demo"), None, false, 10).unwrap();
+    let clean = mem.recall_scoped(None, &mem_scope, None, false, 10).unwrap();
     assert_eq!(clean.len(), 1);
     assert_eq!(clean[0].0.entry_id, "mem_user_1");
     let dirty_reme = mem.to_personal_reme_record("mem_proj_1").unwrap().unwrap();
@@ -751,8 +753,10 @@ fn p4_r2_unified_two_phase_db_fault_rollback_crash_recovery_and_3way_merge() {
     let _ = cas.restore_snapshot_atomic(&ws, &merged.snapshot_ref, None).unwrap();
 
     // P0 #2: Inject SQLite commit failure -> workspace files MUST roll back cleanly to merged state!
+    let lock_fault = cas.lock_workspace(&ws).unwrap();
     let fault_receipt = dag
-        .atomic_rewind_full(
+        .atomic_rewind_with_lock(
+            lock_fault,
             &RewindRequest {
                 session_id: "s_r2".into(),
                 target_node: base_node.clone(),
@@ -765,7 +769,7 @@ fn p4_r2_unified_two_phase_db_fault_rollback_crash_recovery_and_3way_merge() {
             &ws,
             None,
             true, // inject DB failure!
-            None::<fn(&[serde_json::Value], &str) -> std::io::Result<()>>,
+            None,
         )
         .unwrap();
     assert!(!fault_receipt.ok);
@@ -1023,6 +1027,237 @@ async fn p4_r2_actor_wal_replay_and_shutdown_lifecycle_plus_memory_scoping() {
         .unwrap()
         .len(),
         0
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn p4_r3_empty_ws_rejection_precreate_boundary_mode_0000_attach_2pc_and_non_wildcard_tiers() {
+    let base = test_dir("r3_hardening");
+    let ws = base.join("ws");
+    let state = base.join("state");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("f.txt"), "v1\n").unwrap();
+
+    // 1. #6: CasStore::open_for_workspace MUST validate BEFORE creating any dirs inside workspace!
+    let inside_cas = ws.join("never_create_me/cas");
+    assert!(CasStore::open_for_workspace(&inside_cas, &ws).is_err());
+    assert!(
+        !ws.join("never_create_me").exists(),
+        "rejected CAS path inside workspace must NEVER create any directories"
+    );
+
+    let cas = CasStore::open_for_workspace(state.join("cas"), &ws).unwrap();
+    let ws_id = lyon_memory::workspace_id_for_root(&ws).unwrap();
+
+    // 2. #8: Preserve legal Unix mode 0o000 (not coerced to 0o644 or rejected!)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Create readable file, capture 0o755, then construct verified manifest with legal 0o000 mode
+        // and verify compute_canonical_snapshot_ref + load_verified_manifest + restore_snapshot_atomic
+        // preserve exact 0o000 permissions!
+        let zero_sha = cas.put_blob(b"locked\n").unwrap();
+        let mut modes = std::collections::BTreeMap::new();
+        modes.insert("locked.txt".into(), 0o000u32);
+        let snap_zero = cas
+            .store_constructed_snapshot(
+                &ws,
+                vec![lyon_contracts::memory_dag::CasFile {
+                    path: "locked.txt".into(),
+                    sha256: zero_sha,
+                    size: 7,
+                    deleted: Some(false),
+                }],
+                modes,
+            )
+            .unwrap();
+        let loaded = cas.load_verified_manifest(&snap_zero.snapshot_ref, &ws).unwrap();
+        assert_eq!(loaded.file_modes.get("locked.txt").copied(), Some(0o000));
+        let _ = cas.restore_snapshot_atomic(&ws, &snap_zero.snapshot_ref, None).unwrap();
+        let actual_mode = std::fs::metadata(ws.join("locked.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(actual_mode, 0o000, "exact legal Unix mode 0o000 must be restored");
+        // Restore permissions so cleanup succeeds cleanly
+        std::fs::set_permissions(ws.join("locked.txt"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let _ = std::fs::remove_file(ws.join("locked.txt"));
+        std::fs::write(ws.join("f.txt"), "v1\n").unwrap();
+    }
+
+    // 3. #1: Empty workspace_id MUST be rejected in ensure_session_for_workspace AND never bypass rewind ownership!
+    let dag = DagSessionStore::open(&state.join("dag.db")).unwrap();
+    let snap1 = cas.capture_snapshot(&ws, None).unwrap();
+    assert!(dag.ensure_session_for_workspace("s_empty", "", &snap1.snapshot_ref).is_err());
+
+    // 4. #2 + #9: Single atomic SQLite ATTACH DATABASE tx spanning `dag.db` + external `sessions.db`!
+    let ext_db_path = state.join("sessions.db");
+    {
+        let conn = rusqlite::Connection::open(&ext_db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL);
+             CREATE TABLE messages (session_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, seq));
+             CREATE TABLE tool_wal (session_id TEXT NOT NULL, call_id TEXT NOT NULL, tool_name TEXT NOT NULL, args_summary TEXT NOT NULL, status TEXT NOT NULL, result_summary TEXT NOT NULL, PRIMARY KEY(session_id, call_id));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions VALUES ('s_ext', ?1, 'ext', 1)",
+            [ws.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('s_ext', 0, ?1)",
+            [json!({"role":"user","content":"turn1"}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('s_ext', 1, ?1)",
+            [json!({"role":"assistant","content":"turn2"}).to_string()],
+        )
+        .unwrap();
+    }
+
+    let _ = dag.ensure_session_for_workspace("s_ext", &ws_id, &snap1.snapshot_ref).unwrap();
+    let n1 = dag
+        .append_node_with_raw(
+            "s_ext",
+            None,
+            "user",
+            "turn1",
+            &snap1.snapshot_ref,
+            None,
+            Some(r#"[{"id":"t1","status":"pending"}]"#),
+            Some(&json!({"role":"user","content":"turn1"}).to_string()),
+        )
+        .unwrap();
+    std::fs::write(ws.join("f.txt"), "v2\n").unwrap();
+    let snap2 = cas.capture_snapshot(&ws, None).unwrap();
+    let n2 = dag
+        .append_node_with_raw(
+            "s_ext",
+            None,
+            "assistant",
+            "turn2",
+            &snap2.snapshot_ref,
+            None,
+            Some(r#"[{"id":"t1","status":"completed"}]"#),
+            Some(&json!({"role":"assistant","content":"turn2"}).to_string()),
+        )
+        .unwrap();
+
+    // Inject DB commit fault: BOTH `ext_store.messages` (still 2 rows!) AND `f.txt` (still v2!) MUST stay untouched!
+    let lock1 = cas.lock_workspace(&ws).unwrap();
+    let fault_res = dag
+        .atomic_rewind_with_lock(
+            lock1,
+            &RewindRequest {
+                session_id: "s_ext".into(),
+                target_node: n1.node_id.clone(),
+                restore_files: true,
+                restore_messages: Some(true),
+                restore_tasks: Some(true),
+                expected_current_node: Some(n2.node_id.clone()),
+            },
+            &cas,
+            &ws,
+            None,
+            true,
+            Some(&ext_db_path),
+        )
+        .unwrap();
+    assert!(!fault_res.ok);
+    assert_eq!(std::fs::read_to_string(ws.join("f.txt")).unwrap(), "v2\n");
+    {
+        let conn = rusqlite::Connection::open(&ext_db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_ext'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 2, "ATTACH tx rollback must keep external sessions.db messages untouched");
+    }
+
+    // Real unified rewind commits files + dag.db + ext_store.messages + active_tasks_json atomically!
+    let lock2 = cas.lock_workspace(&ws).unwrap();
+    let ok_res = dag
+        .atomic_rewind_with_lock(
+            lock2,
+            &RewindRequest {
+                session_id: "s_ext".into(),
+                target_node: n1.node_id.clone(),
+                restore_files: true,
+                restore_messages: Some(true),
+                restore_tasks: Some(true),
+                expected_current_node: Some(n2.node_id.clone()),
+            },
+            &cas,
+            &ws,
+            None,
+            false,
+            Some(&ext_db_path),
+        )
+        .unwrap();
+    assert!(ok_res.ok);
+    assert_eq!(std::fs::read_to_string(ws.join("f.txt")).unwrap(), "v1\n");
+    assert!(dag.active_tasks_json("s_ext").unwrap().contains("pending"));
+    {
+        let conn = rusqlite::Connection::open(&ext_db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_ext'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1, "ATTACH tx commit must rewind external sessions.db to 1 message");
+    }
+
+    // 5. #13: Non-wildcard L2 scope MUST reject recall without workspace_id (no project-only bypass!)
+    let mem = LocalMemoryStore::open(&state.join("mem_r3.db")).unwrap();
+    let l2 = MemoryEntry {
+        entry_id: "mem_r3_l2".into(),
+        tier: MemoryTier::L2Project,
+        key: "k".into(),
+        content: "v".into(),
+        node_id: None,
+        project_id: Some("proj_x".into()),
+        embedding: None,
+        updated_at_ms: Some(1),
+    };
+    mem.put_scoped(
+        &l2,
+        &lyon_memory::MemoryScope {
+            session_id: None,
+            workspace_id: Some(ws_id.clone()),
+            project_id: Some("proj_x".into()),
+        },
+        Some(&ws),
+        &[],
+    )
+    .unwrap();
+    // Recall with project_id ONLY (workspace_id = None) MUST return 0!
+    assert_eq!(
+        mem.recall(Some(MemoryTier::L2Project), Some("proj_x"), None, false, 10)
+            .unwrap()
+            .len(),
+        0,
+        "L2 recall without workspace_id must never bypass workspace isolation"
+    );
+    // Recall with matching workspace_id returns 1!
+    assert_eq!(
+        mem.recall_scoped(
+            Some(MemoryTier::L2Project),
+            &lyon_memory::MemoryScope {
+                session_id: None,
+                workspace_id: Some(ws_id),
+                project_id: Some("proj_x".into()),
+            },
+            None,
+            false,
+            10,
+        )
+        .unwrap()
+        .len(),
+        1
     );
 
     let _ = std::fs::remove_dir_all(&base);

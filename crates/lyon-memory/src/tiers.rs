@@ -157,7 +157,7 @@ impl LocalMemoryStore {
         let rows: Vec<(String, String, String)> = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = conn
-                .prepare("SELECT entry_id, source_files_json, source_hashes_json FROM memory_entries WHERE dirty = 0 AND (workspace_id = ?1 OR workspace_id = '') AND (source_files_json != '[]' OR source_hashes_json != '{}')")
+                .prepare("SELECT entry_id, source_files_json, source_hashes_json FROM memory_entries WHERE dirty = 0 AND workspace_id = ?1 AND (source_files_json != '[]' OR source_hashes_json != '{}')")
                 .map_err(sql_err)?;
             let mapped = stmt
                 .query_map([ws_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -261,33 +261,27 @@ impl LocalMemoryStore {
                 }
             }
 
-            // Enforce strict isolation per tier:
+            // Enforce strict non-wildcard isolation per tier (empty stored scope NEVER matches as wildcard!):
             match parsed_tier {
                 MemoryTier::L0Working | MemoryTier::L1Session => {
-                    if let Some(req_sid) = scope.session_id.as_deref() {
-                        if !row_sid.is_empty() && row_sid != req_sid {
-                            continue;
-                        }
-                    } else if !row_sid.is_empty() {
+                    let Some(req_sid) = scope.session_id.as_deref().filter(|s| !s.is_empty()) else {
                         continue;
-                    }
-                    if let Some(req_ws) = scope.workspace_id.as_deref() {
-                        if !row_ws.is_empty() && row_ws != req_ws {
-                            continue;
-                        }
-                    } else if !row_ws.is_empty() {
+                    };
+                    let Some(req_ws) = scope.workspace_id.as_deref().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if row_sid.is_empty() || row_sid != req_sid || row_ws.is_empty() || row_ws != req_ws {
                         continue;
                     }
                 }
                 MemoryTier::L2Project => {
-                    if let Some(req_ws) = scope.workspace_id.as_deref() {
-                        if !row_ws.is_empty() && row_ws != req_ws {
-                            continue;
-                        }
-                    } else if scope.project_id.is_none() && !row_ws.is_empty() {
+                    let Some(req_ws) = scope.workspace_id.as_deref().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if row_ws.is_empty() || row_ws != req_ws {
                         continue;
                     }
-                    if let Some(req_proj) = scope.project_id.as_deref() {
+                    if let Some(req_proj) = scope.project_id.as_deref().filter(|s| !s.is_empty()) {
                         if project_id.as_deref() != Some(req_proj) {
                             continue;
                         }

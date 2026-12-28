@@ -5,7 +5,7 @@ pub mod tiers;
 
 pub use actor::{ActorCheckpoint, ActorHandle, ActorSteering, LocalActorPool};
 pub use cas::{
-    compute_canonical_snapshot_ref, now_ms, sha256_hex, workspace_id_for_root, CasStore,
+    compute_canonical_snapshot_ref, ensure_path_outside_workspace_before_create, now_ms, sha256_hex, workspace_id_for_root, CasStore,
     PreparedRewindTx, RewindJournal, StoredManifest, WorkspaceLock,
 };
 pub use dag::DagSessionStore;
