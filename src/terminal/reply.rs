@@ -762,7 +762,14 @@ impl Reply {
         event: Update,
         status: &mut String,
     ) -> io::Result<()> {
-        if matches!(event, Update::Delta(_) | Update::Thinking(_) | Update::Thought(_) | Update::Retry { .. }) {
+        if matches!(
+            event,
+            Update::Delta(_)
+                | Update::Thinking(_)
+                | Update::Thought(_)
+                | Update::Retry { .. }
+                | Update::Steered { .. }
+        ) {
             self.flush_tools(out)?;
         }
         match event {
@@ -852,6 +859,23 @@ impl Reply {
             }
             crate::progress::Event::TasksUpdated { .. } => Ok(()),
             crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
+            Update::Steered { text, mode, skipped_tools } => {
+                self.finish(out)?;
+                *status = crate::t!("转向思考中").to_owned();
+                let preview = headline(&text);
+                let label = if crate::i18n::current() == crate::i18n::Lang::En {
+                    if skipped_tools > 0 {
+                        format!("↪ Steered ({mode} · skipped {skipped_tools} tools): {preview}")
+                    } else {
+                        format!("↪ Steered ({mode}): {preview}")
+                    }
+                } else if skipped_tools > 0 {
+                    format!("↪ 已转向（{mode} · 跳过 {skipped_tools} 个未执行工具）：{preview}")
+                } else {
+                    format!("↪ 已转向（{mode}）：{preview}")
+                };
+                progress(out, &label)
+            }
         }
     }
 }

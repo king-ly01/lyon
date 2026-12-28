@@ -203,8 +203,13 @@ impl Input {
                     {
                         '\r'
                     }
-                    KeyCode::Enter | KeyCode::Char('j' | 'm')
-                        if key.modifiers == KeyModifiers::CONTROL =>
+                    KeyCode::Char('j' | 'm') if key.modifiers == KeyModifiers::CONTROL => '\n',
+                    // Only fold Ctrl+Enter into a newline when it arrives inside an active
+                    // paste chunk; standalone or typed Ctrl+Enter is preserved as a modified
+                    // Enter key so the terminal can route it to follow-up queueing.
+                    KeyCode::Enter
+                        if key.modifiers == KeyModifiers::CONTROL
+                            && (run.pasted || run.continuing) =>
                     {
                         '\n'
                     }
@@ -772,5 +777,43 @@ mod tests {
             replay(false, events.into_iter().map(|e| (0, e))),
             [Event::Paste("甲\r乙\r\n\t\t\n\n\n\r".into())]
         );
+    }
+
+    #[test]
+    fn steering_windows_conpty_preserves_alt_ctrl_shift_enter_and_guards_multiline_paste() {
+        let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        let ctrl_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        let shift_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+
+        // Standalone modified Enter keys must pass through untouched for follow-up / newline.
+        assert_eq!(replay(false, [(0, alt_enter.clone())]), [alt_enter.clone()]);
+        assert_eq!(replay(false, [(0, ctrl_enter.clone())]), [ctrl_enter.clone()]);
+        assert_eq!(replay(false, [(0, shift_enter.clone())]), [shift_enter.clone()]);
+
+        // Typed text followed immediately by Ctrl+Enter or Alt+Enter preserves the modified Enter.
+        let out_ctrl = replay(
+            false,
+            [
+                (0, key(KeyCode::Char('h'))),
+                (50, key(KeyCode::Char('i'))),
+                (100, ctrl_enter.clone()),
+            ],
+        );
+        assert_eq!(out_ctrl.last(), Some(&ctrl_enter));
+
+        let out_alt = replay(
+            false,
+            [
+                (0, key(KeyCode::Char('g'))),
+                (50, key(KeyCode::Char('o'))),
+                (100, alt_enter.clone()),
+            ],
+        );
+        assert_eq!(out_alt.last(), Some(&alt_enter));
+
+        // ConPTY markerless multi-line paste with \r must fold into Event::Paste and NEVER emit Enter.
+        let paste = replay(false, keys("line one\rline two\r").map(|e| (0, e)));
+        assert_eq!(paste, [Event::Paste("line one\rline two\r".into())]);
+        assert!(paste.iter().all(|e| !matches!(e, Event::Key(k) if k.code == KeyCode::Enter)));
     }
 }

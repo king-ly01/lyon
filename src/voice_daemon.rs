@@ -1035,6 +1035,37 @@ fn speaker_slot() -> &'static Mutex<Option<Child>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+static LAST_TTS_STOP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TTS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter incremented each time native TTS playback starts.
+/// Voice live captures snapshot this at start and compare on completion so any capture
+/// that overlapped reply TTS playback is invalidated even if it finishes after the 450ms guard.
+pub fn tts_epoch() -> u64 {
+    TTS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Records the wall-clock timestamp (ms) when native TTS playback stopped, used by
+/// WSL2 / hands-free voice steering to filter immediate acoustic echo tails.
+pub fn record_tts_stop_now() {
+    LAST_TTS_STOP_MS.store(crate::log::now_ms(), std::sync::atomic::Ordering::Release);
+}
+
+/// Returns milliseconds elapsed since the most recent TTS stop/completion, if any.
+pub fn ms_since_tts_stop() -> Option<u64> {
+    let ts = LAST_TTS_STOP_MS.load(std::sync::atomic::Ordering::Acquire);
+    if ts == 0 {
+        None
+    } else {
+        Some(crate::log::now_ms().saturating_sub(ts))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_last_tts_stop_ms_for_test(ts: u64) {
+    LAST_TTS_STOP_MS.store(ts, std::sync::atomic::Ordering::Release);
+}
+
 /// Strips markdown, code blocks, URLs, and ANSI sequences, returning a crisp 1–2 sentence
 /// spoken summary (<=160 chars) so TTS sounds natural and never drones through logs.
 pub fn summarize_for_speech(markdown: &str) -> String {
@@ -1113,6 +1144,7 @@ pub fn stop_speaking() {
     {
         let _ = child.kill();
         let _ = child.wait();
+        record_tts_stop_now();
     }
 }
 
@@ -1124,6 +1156,7 @@ pub fn is_speaking() -> bool {
             return true;
         }
         *guard = None;
+        record_tts_stop_now();
     }
     false
 }
@@ -1135,6 +1168,7 @@ pub fn speak_async(text: &str) {
     if summary.is_empty() {
         return;
     }
+    TTS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     stop_speaking();
 
     #[cfg(target_os = "macos")]

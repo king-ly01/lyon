@@ -88,10 +88,19 @@ pub enum WireEvent {
 #[derive(Debug, PartialEq)]
 pub enum RemoteCommand {
     Submit { prompt: String },
+    Steer { prompt: String },
     Approve { id: u64, decision: Decision },
     AnswerQuestion { id: u64, answer: Option<String> },
     SetEffort { effort: crate::Effort },
     Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerPostResult {
+    Accepted,
+    Unsupported,
+    Rejected,
+    Disconnected,
 }
 
 impl WireEvent {
@@ -141,6 +150,12 @@ impl WireEvent {
                     "preview": preview,
                 }),
                 Event::Usage { usage, prefix_hash } => json!({"type": "usage", "usage": usage.to_json(), "prefix_hash": prefix_hash}),
+                Event::Steered { text, mode, skipped_tools } => json!({
+                    "type": "steered",
+                    "text": text,
+                    "mode": mode,
+                    "skipped_tools": skipped_tools,
+                }),
             },
             Self::Subagents { snapshots, queued } => json!({
                 "type": "subagents",
@@ -199,6 +214,18 @@ impl WireEvent {
                     usage, prefix_hash: value["prefix_hash"].as_str().unwrap_or_default().to_owned(),
                 }))
             }
+            "steered" => Some(Self::Progress(Event::Steered {
+                text: value.get("text")?.as_str()?.to_owned(),
+                mode: value
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("one")
+                    .to_owned(),
+                skipped_tools: value
+                    .get("skipped_tools")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+            })),
             "delta" => Some(Self::Progress(Event::Delta(
                 value.get("text")?.as_str()?.to_owned(),
             ))),
@@ -382,6 +409,7 @@ impl SessionHost {
             .route("/health", get(health_handler))
             .route("/events", get(events_handler))
             .route("/prompt", post(prompt_handler))
+            .route("/steer", post(steer_handler))
             .route("/approve", post(approve_handler))
             .route("/question", post(question_handler))
             .route("/v1/question", post(question_handler))
@@ -681,6 +709,38 @@ impl SessionClient {
         })
     }
 
+    pub fn steer(&self, prompt: String) -> SteerPostResult {
+        let client = self.client.clone();
+        let url = format!("{}/steer", self.base_url);
+        let token = self.token.clone();
+        let closed = self.closed.clone();
+        self.runtime.block_on(async move {
+            match client
+                .post(url)
+                .bearer_auth(token)
+                .timeout(CMD_TIMEOUT)
+                .json(&json!({ "text": prompt }))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => SteerPostResult::Accepted,
+                Ok(resp)
+                    if matches!(
+                        resp.status(),
+                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    ) =>
+                {
+                    SteerPostResult::Unsupported
+                }
+                Ok(_) => SteerPostResult::Rejected,
+                Err(_) => {
+                    closed.store(true, Ordering::Release);
+                    SteerPostResult::Disconnected
+                }
+            }
+        })
+    }
+
     pub fn approve(&self, id: u64, decision: Decision) {
         let label = match decision {
             Decision::UnsandboxedOnce | Decision::UnsandboxedSession => return,
@@ -941,6 +1001,23 @@ async fn prompt_handler(State(state): State<Arc<BrokerState>>, request: Request)
         return StatusCode::TOO_MANY_REQUESTS;
     }
     let _ = state.cmd_tx.send(RemoteCommand::Submit {
+        prompt: text.to_owned(),
+    });
+    StatusCode::ACCEPTED
+}
+
+async fn steer_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    let body = match json_body(&state, request).await {
+        Ok(body) => body,
+        Err(status) => return status,
+    };
+    let Some(text) = body.get("text").and_then(Value::as_str) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if text.trim().is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    let _ = state.cmd_tx.send(RemoteCommand::Steer {
         prompt: text.to_owned(),
     });
     StatusCode::ACCEPTED
@@ -1745,5 +1822,106 @@ fn poll_warning_uses_local_text_and_requires_system_source() {
     assert_ne!(parsed.to_json()["text"], v["text"]);
     v["source"] = json!("assistant");
     assert!(WireEvent::from_json(&v).is_none());
+}
 
+#[test]
+fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
+    let ev = WireEvent::Progress(Event::Steered {
+        text: "focus on tests".into(),
+        mode: "one".into(),
+        skipped_tools: 2,
+    });
+    let encoded = ev.to_json();
+    assert_eq!(encoded["type"], "steered");
+    assert_eq!(encoded["skipped_tools"], 2);
+    assert_eq!(WireEvent::from_json(&encoded), Some(ev));
+
+    let pub_json = Event::Steered {
+        text: "focus on tests".into(),
+        mode: "all".into(),
+        skipped_tools: 1,
+    }
+    .json("sess-1");
+    assert_eq!(pub_json["type"], "steered");
+    assert_eq!(pub_json["mode"], "all");
+    assert_eq!(pub_json["skipped_tools"], 1);
+    assert_eq!(pub_json["session"], "sess-1");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sid = format!("test-steer-broker-{}", std::process::id());
+    let mut host = SessionHost::start(&sid, rt.handle()).unwrap();
+    let desc_path = descriptor_path(&sid).unwrap();
+    let client = SessionClient::try_attach(&sid, rt.handle()).unwrap();
+
+    assert_eq!(client.steer("switch to rust".into()), SteerPostResult::Accepted);
+    assert_eq!(client.steer("   ".into()), SteerPostResult::Rejected);
+    assert!(!client.is_closed());
+
+    let mut received = None;
+    for _ in 0..40 {
+        if let Some(cmd) = host.try_recv() {
+            received = Some(cmd);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        received,
+        Some(RemoteCommand::Steer {
+            prompt: "switch to rust".into()
+        })
+    );
+    drop(client);
+    drop(host);
+    let _ = std::fs::remove_file(&desc_path);
+
+    // Legacy host without POST /steer returns HTTP 404 -> graceful Unsupported, NOT closed.
+    let legacy_listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let legacy_addr = legacy_listener.local_addr().unwrap();
+    let legacy_router = Router::new()
+        .route("/health", get(|| async { axum::Json(json!({"session_id": "legacy", "pid": std::process::id(), "version": "0.37.0"})) }))
+        .route(
+            "/events",
+            get(|| async {
+                Sse::new(futures_util::stream::pending::<
+                    std::result::Result<SseEvent, std::convert::Infallible>,
+                >())
+            }),
+        );
+    let legacy_srv = rt.spawn(async move {
+        let _ = axum::serve(legacy_listener, legacy_router).await;
+    });
+    let legacy_dir = std::env::temp_dir().join(format!("lyon-legacy-steer-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&legacy_dir);
+    let legacy_desc = legacy_dir.join("legacy.json");
+    write_descriptor(
+        &legacy_desc,
+        &json!({
+            "pid": std::process::id(),
+            "version": "0.37.0",
+            "addr": legacy_addr.to_string(),
+            "token": "legacy-tok",
+            "session_id": "legacy",
+            "started_at": now_secs(),
+        }),
+    )
+    .unwrap();
+    let legacy_client = SessionClient::try_attach_at("legacy", &legacy_desc, rt.handle()).unwrap();
+    assert_eq!(
+        legacy_client.steer("mid-turn steer".into()),
+        SteerPostResult::Unsupported
+    );
+    assert!(
+        !legacy_client.is_closed(),
+        "HTTP 404 from an older host must degrade gracefully without closing the session"
+    );
+    drop(legacy_client);
+    legacy_srv.abort();
+    let _ = std::fs::remove_dir_all(&legacy_dir);
 }

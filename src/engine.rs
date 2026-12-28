@@ -1,12 +1,14 @@
 mod assertions;
 mod background;
 mod delegation;
+pub mod steering;
+pub use steering::{DeliveryMode, LoopSteerTracker, SteeringChannel, SteeringItem, SteeringPriority, SteeringSource};
 mod swarm;
 pub(crate) use swarm::Snapshot;
 mod subagent_record;
 mod verification;
 mod turn_feedback;
-use turn_feedback::{FailureStreak, FALLBACK_HEADERS, command_handoff, fallback_sections, read_output_definition, summarize_result};
+use turn_feedback::{FALLBACK_HEADERS, command_handoff, fallback_sections, read_output_definition, summarize_result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -279,7 +281,7 @@ impl HistoryBudget {
             for (k, v) in obj {
                 if matches!(
                     k.as_str(),
-                    "lyon_thinking" | "lyon_thinking_ms" | "lyon_elapsed_ms" | "lyon_interruption" | "lyon_native"
+                    "lyon_thinking" | "lyon_thinking_ms" | "lyon_elapsed_ms" | "lyon_interruption" | "lyon_native" | "lyon_steering"
                 ) {
                     continue;
                 }
@@ -1756,6 +1758,7 @@ pub struct Engine {
     tools: Option<Tools>,
     commit: Option<Arc<AtomicU8>>,
     cancel: Arc<Notify>,
+    steering: SteeringChannel,
     running_agents: Option<Arc<std::sync::Mutex<RunningAgents>>>,
     running_id: Option<u64>,
     /// Where a child's worker publishes the model it actually finished on (after any
@@ -1868,6 +1871,7 @@ impl Engine {
             tools,
             commit: None,
             cancel: Arc::new(Notify::new()),
+            steering: SteeringChannel::from_env(),
             running_agents: None,
             running_id: None,
             active_model: None,
@@ -2616,9 +2620,26 @@ impl Engine {
         Self {
             commit: Some(Arc::new(AtomicU8::new(RUNNING))),
             cancel: Arc::new(Notify::new()),
+            steering: self.steering.new_inheriting(),
             running_agents: Some(Arc::default()),
             ..self.clone()
         }
+    }
+
+    pub fn steering(&self) -> &SteeringChannel {
+        &self.steering
+    }
+
+    pub fn steer(
+        &self,
+        text: impl Into<String>,
+        source: SteeringSource,
+    ) -> std::result::Result<SteeringItem, &'static str> {
+        self.steering.push_steer(text, source)
+    }
+
+    pub fn set_steer_mode(&self, mode: DeliveryMode) {
+        self.steering.set_mode(mode);
     }
 
     /// Keep the live swarm row and the completion audit on the model a worker is really on.
@@ -3343,13 +3364,11 @@ impl Engine {
         let mut spill_checked = 0;
         let mut latest = user + 1;
         let mut fallback_summary_index = None;
-        let mut call_repeats: HashMap<(String, String), usize> = HashMap::new();
-        let mut stall_window: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
-        let mut stall_count = 0usize;
+        let mut loop_steer = LoopSteerTracker::new();
+        let can_steer = parent.is_none();
         let primary_model = model.clone();
         let mut fallback_queue: Option<Vec<crate::model::Model>> = None;
         let mut quota_waited = Duration::ZERO;
-        let mut consecutive_errors: usize = 0;
         let mut tasks_incomplete = false;
         let mut wrote_code = false;
         let mut reviewed_edits = false;
@@ -3364,7 +3383,6 @@ impl Engine {
         let mut verified_runs = 0usize;
         let mut verified_since_edit = false;
         let shell_blocked = std::sync::atomic::AtomicBool::new(false);
-        let mut failures = FailureStreak::default();
         let turn_effort = model.effort;
         let mut think_retry = false;
         let think_limit = Duration::from_secs(max_think_secs());
@@ -3379,9 +3397,23 @@ impl Engine {
         let elastic = !detached && parent.is_none() && self.elastic_parent();
         let mut evidence = TurnProgress::default();
         let mut tool_limit = self.child_budget.as_ref().map_or(self.max_tool_calls, |b| b.session_limit).max(1);
-        let max_steps = if elastic { ELASTIC_STEPS } else { turn_steps(self.max_tool_calls) };
+        let mut max_steps = if elastic { ELASTIC_STEPS } else { turn_steps(self.max_tool_calls) };
+        let mut steer_extensions = 0usize;
+        struct CloseSteeringGuard<'a>(&'a SteeringChannel);
+        impl Drop for CloseSteeringGuard<'_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let _close_steering_guard = can_steer.then(|| CloseSteeringGuard(&self.steering));
         let mut stalled = false;
-        for step in 0..max_steps {
+        let mut step_index = 0usize;
+        loop {
+            if step_index >= max_steps {
+                break;
+            }
+            let step = step_index;
+            step_index += 1;
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
@@ -3499,6 +3531,7 @@ impl Engine {
                 let history = window.as_deref().unwrap_or(messages);
                 let mut attached;
                 let has_images = !attachments.is_empty() || !inspected.is_empty();
+                let saved_attachments = (!attachments.is_empty()).then(|| attachments.clone());
                 let history = if !has_images {
                     history
                 } else {
@@ -3519,6 +3552,11 @@ impl Engine {
                     }
                     &attached
                 };
+                const STREAM_OPEN: u8 = 0;
+                const STREAM_BODY_COMMITTED: u8 = 1;
+                const STREAM_SOFT_CANCELLED: u8 = 2;
+                let stream_gate = Arc::new(AtomicU8::new(STREAM_OPEN));
+                let gate_task = stream_gate.clone();
                 let (tee_tx, mut tee_rx) = mpsc::channel::<Event>(32);
                 let forward_tx = tx.clone();
                 let tally = Arc::new(StreamTally::default());
@@ -3528,6 +3566,9 @@ impl Engine {
                     let mut thought_ms: u64 = 0;
                     const THINKING_LIMIT: usize = 16 * 1024;
                     while let Some(ev) = tee_rx.recv().await {
+                        if gate_task.load(Ordering::Acquire) == STREAM_SOFT_CANCELLED {
+                            break;
+                        }
                         match &ev {
                             Event::Thinking(text) => {
                                 tally_task
@@ -3552,11 +3593,27 @@ impl Engine {
                                 if defer_body {
                                     continue;
                                 }
+                                if !text.is_empty() {
+                                    // Atomically commit visible body streaming before forwarding any delta.
+                                    // If CP1 soft-cancel already won, drop this and all remaining deltas.
+                                    match gate_task.compare_exchange(
+                                        STREAM_OPEN,
+                                        STREAM_BODY_COMMITTED,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    ) {
+                                        Ok(_) | Err(STREAM_BODY_COMMITTED) => {}
+                                        Err(_) => break,
+                                    }
+                                }
                             }
                             Event::Thought(dur) => {
                                 thought_ms = thought_ms.saturating_add(dur.as_millis() as u64);
                             }
                             _ => {}
+                        }
+                        if gate_task.load(Ordering::Acquire) == STREAM_SOFT_CANCELLED {
+                            break;
                         }
                         if forward_tx.send(ev).await.is_err() {
                             break;
@@ -3591,26 +3648,76 @@ impl Engine {
                     &tee_tx,
                     hint,
                 ));
-                // A step that only reasons for longer than LYON_MAX_THINK_SECS is
-                // cancelled; once body text has started it is left alone.
+                // CP1: During model wait / thinking (body_chars == 0), a user steer immediately
+                // soft-cancels the in-flight request without writing a dirty assistant message.
+                // Once visible body streaming starts (body_chars > 0), never truncate mid-reply.
+                // A step that only reasons for longer than LYON_MAX_THINK_SECS is also cancelled.
+                const STEER_CANCEL: &str = "lyon_steer_soft_cancel";
                 let started = Instant::now();
-                let result = if think_limit.is_zero() || think_retry {
-                    request.as_mut().await
-                } else {
-                    match tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(started + think_limit),
-                        request.as_mut(),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) if think_too_long(
-                            think_limit,
-                            started.elapsed(),
-                            tally.reasoning_chars.load(Ordering::Relaxed),
-                            tally.body_chars.load(Ordering::Relaxed),
-                        ) => Err(THINK_TIMEOUT.to_owned().into()),
-                        Err(_) => request.as_mut().await,
+                let mut deadline = (!think_limit.is_zero() && !think_retry)
+                    .then(|| tokio::time::Instant::from_std(started + think_limit));
+                let mut cp1_claimed: Option<Vec<SteeringItem>> = None;
+                let cp1_can_continue = can_steer
+                    && (step + 1 < max_steps || steer_extensions < steering::STEER_CAPACITY);
+                let try_claim_cp1 = || -> Option<Vec<SteeringItem>> {
+                    if !cp1_can_continue || stream_gate.load(Ordering::Acquire) != STREAM_OPEN {
+                        return None;
+                    }
+                    let items = self.steering.drain_steer();
+                    if items.is_empty() {
+                        return None;
+                    }
+                    match stream_gate.compare_exchange(
+                        STREAM_OPEN,
+                        STREAM_SOFT_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => Some(items),
+                        Err(_) => {
+                            // Body streaming already committed a visible delta; return the
+                            // claimed steer items to the head of the queue for CP3.
+                            self.steering.requeue_front(items);
+                            None
+                        }
+                    }
+                };
+                let result = loop {
+                    let steer_notified = self.steering.notified();
+                    tokio::pin!(steer_notified);
+                    if let Some(items) = try_claim_cp1() {
+                        cp1_claimed = Some(items);
+                        break Err(STEER_CANCEL.to_owned().into());
+                    }
+                    let gate_open = stream_gate.load(Ordering::Acquire) == STREAM_OPEN;
+                    tokio::select! {
+                        biased;
+                        res = request.as_mut() => {
+                            break res;
+                        }
+                        _ = &mut steer_notified, if cp1_can_continue && gate_open => {
+                            if let Some(items) = try_claim_cp1() {
+                                cp1_claimed = Some(items);
+                                break Err(STEER_CANCEL.to_owned().into());
+                            }
+                        }
+                        _ = async {
+                            if let Some(dl) = deadline {
+                                tokio::time::sleep_until(dl).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if deadline.is_some() => {
+                            if think_too_long(
+                                think_limit,
+                                started.elapsed(),
+                                tally.reasoning_chars.load(Ordering::Relaxed),
+                                tally.body_chars.load(Ordering::Relaxed),
+                            ) {
+                                break Err(THINK_TIMEOUT.to_owned().into());
+                            }
+                            deadline = None;
+                        }
                     }
                 };
                 drop(request);
@@ -3619,6 +3726,44 @@ impl Engine {
                     thinking_task.await.unwrap_or_default();
                 let (mut assistant, used) = match result {
                     Ok(pair) => pair,
+                    Err(error) if error.to_string() == STEER_CANCEL => {
+                        if let Some(saved) = saved_attachments {
+                            attachments = saved;
+                        }
+                        let items = cp1_claimed.take().unwrap_or_default();
+                        if !items.is_empty() {
+                            if step + 1 >= max_steps && steer_extensions < steering::STEER_CAPACITY {
+                                max_steps += 1;
+                                steer_extensions += 1;
+                            }
+                            let steer_msg = steering::steering_user_message(&items);
+                            let steer_idx = messages.len();
+                            messages.push(steer_msg.clone());
+                            if let Some(window) = &mut window {
+                                window.push(steer_msg);
+                            }
+                            latest = steer_idx;
+                            if let Some((id, write)) = turn.as_mut() {
+                                self.checkpoint(id, write, messages).await?;
+                            }
+                            loop_steer.reset_on_user_steer();
+                            reminded.clear();
+                            failed_checks.clear();
+                            tasks_incomplete = false;
+                            seen_read_calls.clear();
+                            consecutive_read_calls = 0;
+                            budget_hint = None;
+                            think_retry = false;
+                            model.effort = turn_effort;
+                            tx.send(Event::Steered {
+                                text: steering::steering_summary_text(&items),
+                                mode: self.steering.mode().as_str().to_owned(),
+                                skipped_tools: 0,
+                            })
+                            .await?;
+                        }
+                        continue;
+                    }
                     Err(error) if error.to_string() == THINK_TIMEOUT => {
                         // Keep what the step reasoned, tell it to act, and run this
                         // step once more with one level less effort.
@@ -3724,6 +3869,55 @@ impl Engine {
                     .unwrap_or("")
                     .trim()
                     .is_empty();
+                // CP3: Before finalizing or firing old self-reminders/checklist nudges,
+                // atomically claim pending user steering (even on the final step, granting a
+                // bounded steer continuation step up to STEER_CAPACITY).
+                if can_steer {
+                    let items = self.steering.drain_steer();
+                    if !items.is_empty() {
+                        if step + 1 >= max_steps && steer_extensions < steering::STEER_CAPACITY {
+                            max_steps += 1;
+                            steer_extensions += 1;
+                        }
+                        if step + 1 < max_steps {
+                            let tail_start = messages.len();
+                            if !empty_reply {
+                                if defer_body {
+                                    filter_verification_body(&mut assistant, false);
+                                }
+                                messages.push(assistant.clone());
+                                if let Some(window) = &mut window {
+                                    window.push(assistant);
+                                }
+                            }
+                            let steer_msg = steering::steering_user_message(&items);
+                            messages.push(steer_msg.clone());
+                            if let Some(window) = &mut window {
+                                window.push(steer_msg);
+                            }
+                            latest = tail_start;
+                            if let Some((id, write)) = turn.as_mut() {
+                                self.checkpoint(id, write, messages).await?;
+                            }
+                            loop_steer.reset_on_user_steer();
+                            reminded.clear();
+                            failed_checks.clear();
+                            tasks_incomplete = false;
+                            seen_read_calls.clear();
+                            consecutive_read_calls = 0;
+                            budget_hint = None;
+                            tx.send(Event::Steered {
+                                text: steering::steering_summary_text(&items),
+                                mode: self.steering.mode().as_str().to_owned(),
+                                skipped_tools: 0,
+                            })
+                            .await?;
+                            continue;
+                        } else {
+                            self.steering.requeue_and_close(items);
+                        }
+                    }
+                }
                 if empty_reply && (!ran_tool || plan || !reminded.insert("empty")) {
                     return Err("empty model response".into());
                 }
@@ -3800,6 +3994,51 @@ impl Engine {
                         write.verdict = "FAILED";
                     }
                     append_report(&mut assistant, &[format!("[lyon verification] FAILED · delegate | unresolved_failed_delegates={unresolved}")]);
+                }
+                if can_steer
+                    && let Some(items) = self.steering.try_close_or_drain()
+                {
+                    if step + 1 >= max_steps && steer_extensions < steering::STEER_CAPACITY {
+                        max_steps += 1;
+                        steer_extensions += 1;
+                    }
+                    if step + 1 < max_steps {
+                        let tail_start = messages.len();
+                        if !empty_reply {
+                            if defer_body {
+                                filter_verification_body(&mut assistant, false);
+                            }
+                            messages.push(assistant.clone());
+                            if let Some(window) = &mut window {
+                                window.push(assistant);
+                            }
+                        }
+                        let steer_msg = steering::steering_user_message(&items);
+                        messages.push(steer_msg.clone());
+                        if let Some(window) = &mut window {
+                            window.push(steer_msg);
+                        }
+                        latest = tail_start;
+                        if let Some((id, write)) = turn.as_mut() {
+                            self.checkpoint(id, write, messages).await?;
+                        }
+                        loop_steer.reset_on_user_steer();
+                        reminded.clear();
+                        failed_checks.clear();
+                        tasks_incomplete = false;
+                        seen_read_calls.clear();
+                        consecutive_read_calls = 0;
+                        budget_hint = None;
+                        tx.send(Event::Steered {
+                            text: steering::steering_summary_text(&items),
+                            mode: self.steering.mode().as_str().to_owned(),
+                            skipped_tools: 0,
+                        })
+                        .await?;
+                        continue;
+                    } else {
+                        self.steering.requeue_and_close(items);
+                    }
                 }
                 if budget_blocked && let Some((_, write)) = &mut turn {
                     write.stop_reason = Some("budget_guard");
@@ -4668,8 +4907,59 @@ impl Engine {
                 }
                 batch_images.push(CallImages::append(&mut attachments, imgs));
             };
+            let mut batch_skipped = vec![false; batch_signatures.len()];
+            let mut skipped_tools = 0usize;
+            let mut cp2_claimed: Option<Vec<SteeringItem>> = None;
+            let cp2_can_continue = can_steer
+                && (step + 1 < max_steps || steer_extensions < steering::STEER_CAPACITY);
             let mut pending_iter = pending.into_iter().peekable();
             while let Some(first) = pending_iter.next() {
+                // CP2: Between tool waves, atomically claim steering FIRST; only skip remaining
+                // unexecuted calls if a steering batch was actually claimed, so a concurrent
+                // `/steer clear` can never leave tools skipped without delivering a steer.
+                if cp2_can_continue {
+                    let claimed = self.steering.drain_steer();
+                    if !claimed.is_empty() {
+                        cp2_claimed = Some(claimed);
+                        for (id, name, args) in std::iter::once(first).chain(pending_iter.by_ref()) {
+                        let idx = messages.len().saturating_sub(latest + 1);
+                        messages.push(steering::skipped_tool_result(&id));
+                        if let Some(slot) = batch_skipped.get_mut(idx) {
+                            *slot = true;
+                        }
+                        skipped_tools += 1;
+                        if !admitted_free.get(idx).copied().unwrap_or(true)
+                            && refusals.get(idx).is_none_or(Option::is_none)
+                        {
+                            charged = charged.saturating_sub(1);
+                            let was_read = is_read_only_tool(&name, &args);
+                            if was_read {
+                                read_calls = read_calls.saturating_sub(1);
+                            }
+                            if let Some(budget) = &self.budget {
+                                let mut spend = budget.1.lock().unwrap();
+                                spend.tools = spend.tools.saturating_sub(1);
+                                if was_read {
+                                    spend.reads = spend.reads.saturating_sub(1);
+                                }
+                            }
+                        }
+                        progress
+                            .send(Event::ToolEnd {
+                                call_id: Some(id),
+                                status: ToolStatus::Blocked,
+                                name: name.clone(),
+                                summary: format!("{name} · skipped (steered)"),
+                                ok: false,
+                                elapsed: Duration::ZERO,
+                                preview: Vec::new(),
+                            })
+                            .await?;
+                        record(None);
+                        }
+                        break;
+                    }
+                }
                 if is_parallel_read(&first.1)
                     && pending_iter
                         .peek()
@@ -4731,10 +5021,11 @@ impl Engine {
             }
             // The batch's tool results follow its assistant message in order.
             let results_at = latest + 1;
-            let mut batch_counted: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
             if let Some(gate) = &mut check {
                 for (i, ((name, args), ok)) in batch_signatures.iter().zip(&batch_ok).enumerate() {
+                    if batch_skipped[i] {
+                        continue;
+                    }
                     let message = &messages[results_at + i];
                     let original = shell_evidence.lock().unwrap().remove(message["tool_call_id"].as_str().unwrap_or_default());
                     let output = original.as_deref().or_else(|| message["content"].as_str()).unwrap_or_default();
@@ -4766,14 +5057,15 @@ impl Engine {
                 if let Some(gate) = &mut check { gate.vision_note(&note); }
                 messages.push(synthetic_prompt(&note));
             }
-            let mut max_failed_repeat = 0usize;
-            let mut steered = 0usize;
             let mut batch_wrote = false;
             for (index, (sig, ok)) in batch_signatures
-                .into_iter()
+                .iter()
                 .zip(batch_ok.iter().copied())
                 .enumerate()
             {
+                if batch_skipped[index] {
+                    continue;
+                }
                 let content = &mut messages[results_at + index]["content"];
                 let raw = content.as_str().unwrap_or_default();
                 if let Some((_, write)) = &mut turn {
@@ -4789,7 +5081,7 @@ impl Engine {
                         None => {}
                     }
                 }
-                let repeated = failures.observe(&sig.0, &sig.1, ok, raw);
+                let repeated = loop_steer.observe_failure_streak(&sig.0, &sig.1, ok, raw);
                 if repeated {
                     *content = json!(format!("{}\n[self-heal hint] Identical failure repeated twice; do not retry the same call—inspect full context or switch strategy.", content.as_str().unwrap_or_default()));
                 }
@@ -4840,22 +5132,6 @@ impl Engine {
                     wrote_code = true;
                     verified_since_edit = false;
                 }
-                if !ok {
-                    if steered_call || preset[index].is_some() {
-                        steered += 1;
-                    } else {
-                        // Identical failed calls in one batch count once: five copies of the
-                        // same failure in one step are one repeat, not five.
-                        let count = call_repeats.entry(sig.clone()).or_insert(0);
-                        if !batch_counted.contains(&sig) {
-                            *count += 1;
-                            batch_counted.insert(sig.clone());
-                        }
-                        max_failed_repeat = max_failed_repeat.max(*count);
-                    }
-                } else {
-                    call_repeats.remove(&sig);
-                }
             }
             // One model request only, never a user turn in the checkpoint or summary.
             budget_hint = read_thrash_note.map(str::to_owned);
@@ -4868,39 +5144,60 @@ impl Engine {
                     format!("[lyon reserve] {remaining} calls left. Verify authorized changes only. {} {}", gate.report(), gate.guide())
                 }));
             }
-            let all_errors = batch_ok.len() > steered && batch_ok.iter().all(|&ok| !ok);
-            if all_errors {
-                consecutive_errors += 1;
+            let loop_outcome = loop_steer.evaluate_batch(
+                &batch_signatures,
+                &batch_ok,
+                &batch_refused,
+                &batch_skipped,
+                &preset,
+                &batch_print,
+                batch_wrote,
+                relaxed,
+            );
+            // CP2: Inject the atomically claimed steering batch (or claim one that arrived
+            // during the final tool wave), taking precedence over stale loop/stall aborts.
+            let cp2_items = if let Some(items) = cp2_claimed.take() {
+                items
+            } else if cp2_can_continue {
+                self.steering.drain_steer()
             } else {
-                consecutive_errors = 0;
-            }
-            if batch_wrote {
-                // Re-running the same failing test after an edit is iteration, not a loop.
-                call_repeats.clear();
-                max_failed_repeat = 0;
-            }
-            // Success-side stall: the same calls returning the same results, batch after batch.
-            let print = (!batch_wrote && !batch_print.is_empty() && batch_print.iter().all(Option::is_some))
-                .then(|| {
-                    let mut prints: Vec<u64> = batch_print.iter().flatten().copied().collect();
-                    prints.sort_unstable();
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    std::hash::Hash::hash(&prints, &mut hasher);
-                    std::hash::Hasher::finish(&hasher)
-                });
-            match print {
-                Some(print) if stall_window.contains(&print) => stall_count += 1,
-                Some(print) => {
-                    stall_count = 1;
-                    if stall_window.len() == 8 { stall_window.pop_front(); }
-                    stall_window.push_back(print);
+                Vec::new()
+            };
+            if !cp2_items.is_empty() {
+                if step + 1 >= max_steps && steer_extensions < steering::STEER_CAPACITY {
+                    max_steps += 1;
+                    steer_extensions += 1;
                 }
-                None => {
-                    stall_count = 0;
-                    if batch_wrote { stall_window.clear(); }
+                if step + 1 < max_steps {
+                    let steer_msg = steering::steering_user_message(&cp2_items);
+                    messages.push(steer_msg);
+                    if let Some(window) = &mut window {
+                        window.extend_from_slice(&messages[latest..]);
+                    }
+                    if let Some((id, write)) = turn.as_mut() {
+                        self.checkpoint(id, write, messages).await?;
+                    }
+                    loop_steer.reset_on_user_steer();
+                    reminded.clear();
+                    failed_checks.clear();
+                    tasks_incomplete = false;
+                    seen_read_calls.clear();
+                    consecutive_read_calls = 0;
+                    budget_hint = None;
+                    think_retry = false;
+                    model.effort = turn_effort;
+                    tx.send(Event::Steered {
+                        text: steering::steering_summary_text(&cp2_items),
+                        mode: self.steering.mode().as_str().to_owned(),
+                        skipped_tools,
+                    })
+                    .await?;
+                    continue;
+                } else {
+                    self.steering.requeue_and_close(cp2_items);
                 }
             }
-            if stall_count >= STALL_STOP {
+            if loop_outcome.stall_stop {
                 if let Some(window) = &mut window {
                     window.extend_from_slice(&messages[latest..]);
                 }
@@ -4916,10 +5213,10 @@ impl Engine {
                 }
                 return Ok(());
             }
-            if stall_count == STALL_HINT && parent.is_none() {
+            if loop_outcome.stall_hint && parent.is_none() {
                 tx.send(Event::PollWarning).await?;
             }
-            if stall_count == STALL_HINT
+            if loop_outcome.stall_hint
                 && let Some(last_tool) = messages.last_mut()
                 && let Some(content) = last_tool["content"].as_str()
             {
@@ -4927,17 +5224,15 @@ impl Engine {
                     "{content}\n[lyon hint] 最近 {STALL_HINT} 批调用没有新结果，没有新进展。若在等后台任务，请用 manage_task wait（不带 task_id 即等任一任务完成）而不是反复查询；否则请换一种方法。"
                 ));
             }
-            let (abort_repeat, abort_errors): (usize, usize) = if relaxed { (10, 16) } else { (5, 8) };
-            if (relaxed && (max_failed_repeat == 6 || consecutive_errors == 10))
+            if let Some(left) = loop_outcome.relaxed_hint_remaining
                 && let Some(last_tool) = messages.last_mut()
                 && let Some(content) = last_tool["content"].as_str()
             {
                 last_tool["content"] = json!(format!(
-                    "{content}\n[lyon hint] 同一操作已连续失败多次。请先定位根因（读完整报错、检查环境/依赖/路径），换一种方案；再重复 {} 次相同失败将停止本回合。",
-                    abort_repeat.saturating_sub(max_failed_repeat)
+                    "{content}\n[lyon hint] 同一操作已连续失败多次。请先定位根因（读完整报错、检查环境/依赖/路径），换一种方案；再重复 {left} 次相同失败将停止本回合。"
                 ));
             }
-            if max_failed_repeat >= abort_repeat || consecutive_errors >= abort_errors {
+            if loop_outcome.abort_loop {
                 if let Some(window) = &mut window {
                     window.extend_from_slice(&messages[latest..]);
                 }
@@ -4946,7 +5241,7 @@ impl Engine {
                         .into(),
                 );
             }
-            if (max_failed_repeat == 3 || consecutive_errors == 4)
+            if loop_outcome.repeat_hint
                 && let Some(last_tool) = messages.last_mut()
                 && let Some(content) = last_tool["content"].as_str()
             {
@@ -14770,8 +15065,804 @@ mod tests {
         let prompt = reserve_prompt(1);
         assert!(prompt.contains("仅剩 1 次") && prompt.contains("保存") && prompt.contains("验证") && prompt.contains("总结"));
     }
-}
 
+    #[tokio::test]
+    async fn steering_cp1_thinking_soft_cancel_without_dirty_assistant() -> Result<()> {
+        use axum::{Router, body::Body, extract::State as AxumState, http::Response, routing::post};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let thinking_started = Arc::new(Notify::new());
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ts = thinking_started.clone();
+        let cap = captured.clone();
+        let rc = req_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |AxumState(()): AxumState<()>, body: String| {
+                    let ts = ts.clone();
+                    let cap = cap.clone();
+                    let rc = rc.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        cap.lock().await.push(parsed);
+                        let n = rc.fetch_add(1, Ordering::SeqCst);
+                        let (chunk_tx, chunk_rx) = unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                        if n == 0 {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"pondering plan A...\"}}]}\n\n".to_owned(),
+                            ));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                ts.notify_waiters();
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                drop(chunk_tx);
+                            });
+                        } else {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Executed plan B\"},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                            ));
+                            let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                        }
+                        let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .with_state(());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!("lyon-steer-cp1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("sessions.sqlite")).unwrap();
+        let id = store.create("cp1").await?;
+        let model = Model::new(&base, None, "test-model")?;
+        let engine = Engine::new(model, store.clone(), None, 1)?.cancellable_job();
+        let (tx, mut rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "run plan A", tx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), thinking_started.notified())
+            .await
+            .expect("thinking stream started");
+        engine.steer("pivot to plan B", SteeringSource::Terminal).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("turn finishes promptly after CP1 soft-cancel")??;
+
+        let mut saw_steered = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::Steered { text, skipped_tools, .. } = ev {
+                assert_eq!(text, "pivot to plan B");
+                assert_eq!(skipped_tools, 0);
+                saw_steered = true;
+            }
+        }
+        assert!(saw_steered, "Event::Steered must be emitted on CP1 soft-cancel");
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2, "expected cancelled request 1 + steered request 2");
+        let msgs2 = reqs[1]["messages"].as_array().unwrap();
+        let non_sys: Vec<&Value> = msgs2.iter().filter(|m| m["role"] != "system").collect();
+        assert_eq!(non_sys.len(), 2, "no dirty assistant message: {non_sys:?}");
+        assert_eq!(non_sys[0]["role"], "user");
+        assert_eq!(non_sys[1]["role"], "user");
+        assert_eq!(non_sys[1]["content"], "pivot to plan B");
+        assert!(
+            !reqs[1].to_string().contains("lyon_steering"),
+            "lyon_steering must be stripped on the wire"
+        );
+
+        let saved = store.load(&id).await?;
+        assert!(saved.iter().any(|m| m["lyon_steering"] == "steer" && m["content"] == "pivot to plan B"));
+        assert!(saved.iter().any(|m| m["role"] == "assistant" && m["content"] == "Executed plan B"));
+        assert_eq!(saved.iter().filter(|m| m["role"] == "assistant").count(), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_cp1_never_truncates_visible_body_and_steers_at_cp3() -> Result<()> {
+        use axum::{Router, body::Body, extract::State as AxumState, http::Response, routing::post};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let body_started = Arc::new(Notify::new());
+        let steer_sent = Arc::new(Notify::new());
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bs = body_started.clone();
+        let ss = steer_sent.clone();
+        let cap = captured.clone();
+        let rc = req_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |AxumState(()): AxumState<()>, body: String| {
+                    let bs = bs.clone();
+                    let ss = ss.clone();
+                    let cap = cap.clone();
+                    let rc = rc.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        cap.lock().await.push(parsed);
+                        let n = rc.fetch_add(1, Ordering::SeqCst);
+                        let (chunk_tx, chunk_rx) = unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                        if n == 0 {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part 1 \"}}]}\n\n".to_owned(),
+                            ));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                bs.notify_waiters();
+                                let _ = tokio::time::timeout(Duration::from_secs(3), ss.notified()).await;
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                let _ = chunk_tx.send(Ok(
+                                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part 2.\"},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                                ));
+                                let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                            });
+                        } else {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Adjusted final answer\"},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                            ));
+                            let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                        }
+                        let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .with_state(());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!("lyon-steer-body-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("sessions.sqlite")).unwrap();
+        let id = store.create("cp1-body").await?;
+        let model = Model::new(&base, None, "test-model")?;
+        let engine = Engine::new(model, store.clone(), None, 1)?.cancellable_job();
+        let (tx, mut rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "write summary", tx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), body_started.notified())
+            .await
+            .expect("body started");
+        engine.steer("also add metrics", SteeringSource::Terminal).unwrap();
+        steer_sent.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("turn completes")??;
+
+        let mut deltas = String::new();
+        let mut saw_steered = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Event::Delta(t) => deltas.push_str(&t),
+                Event::Steered { text, .. } => {
+                    assert_eq!(text, "also add metrics");
+                    saw_steered = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(deltas.contains("Part 1 Part 2."), "visible body must not be truncated: {deltas:?}");
+        assert!(deltas.contains("Adjusted final answer"));
+        assert!(saw_steered);
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let msgs2 = reqs[1]["messages"].as_array().unwrap();
+        assert!(msgs2.iter().any(|m| m["role"] == "assistant" && m["content"] == "Part 1 Part 2."));
+        assert!(msgs2.iter().any(|m| m["role"] == "user" && m["content"] == "also add metrics"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_cp2_skips_remaining_tools_with_paired_ids_and_no_failure() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("cp2").await?;
+        let engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, true, true)?),
+            1,
+        )?
+        .cancellable_job()
+        .with_permissions(Permissions {
+            read: Level::Allow,
+            write: Level::Allow,
+            shell: Level::Allow,
+            sandbox: crate::sandbox::SandboxPolicy::Off,
+            ..Permissions::default()
+        });
+        let (tx, mut rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "run 3 commands", tx).await });
+
+        #[cfg(unix)]
+        let (cmd1, cmd2, cmd3) = (
+            "sleep 0.08 && printf ok1 > m1.txt",
+            "printf bad2 > m2.txt",
+            "printf bad3 > m3.txt",
+        );
+        #[cfg(windows)]
+        let (cmd1, cmd2, cmd3) = (
+            "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 80; Set-Content -NoNewline m1.txt ok1\"",
+            "powershell -NoProfile -Command \"Set-Content -NoNewline m2.txt bad2\"",
+            "powershell -NoProfile -Command \"Set-Content -NoNewline m3.txt bad3\"",
+        );
+        let req1 = fixture.request().await;
+        req1.answer(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "shell", "arguments": json!({"command": cmd1}).to_string()}},
+                {"id": "call_2", "type": "function", "function": {"name": "shell", "arguments": json!({"command": cmd2}).to_string()}},
+                {"id": "call_3", "type": "function", "function": {"name": "shell", "arguments": json!({"command": cmd3}).to_string()}}
+            ]
+        }));
+
+        let mut saw_start = false;
+        let mut steered_event = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                if let Event::ToolStart { call_id: Some(cid), .. } = &ev
+                    && cid == "call_1"
+                    && !saw_start
+                {
+                    saw_start = true;
+                    engine.steer("stop after first command", SteeringSource::Terminal).unwrap();
+                } else if let Event::Steered { text, skipped_tools, .. } = ev {
+                    steered_event = Some((text, skipped_tools));
+                    break;
+                }
+            }
+        }
+        assert!(saw_start, "call_1 should have started");
+        assert_eq!(steered_event, Some(("stop after first command".to_owned(), 2)));
+
+        let req2 = fixture.request().await;
+        let msgs2 = req2.body["messages"].as_array().unwrap();
+        let tool_msgs: Vec<&Value> = msgs2.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tool_msgs.len(), 3, "every tool_call_id must have a paired result");
+        assert_eq!(tool_msgs[0]["tool_call_id"], "call_1");
+        assert_eq!(tool_msgs[1]["tool_call_id"], "call_2");
+        assert_eq!(tool_msgs[2]["tool_call_id"], "call_3");
+        assert!(tool_msgs[1]["content"].as_str().unwrap().contains("Skipped"));
+        assert!(tool_msgs[2]["content"].as_str().unwrap().contains("Skipped"));
+        assert_eq!(msgs2.last().unwrap()["role"], "user");
+        assert_eq!(msgs2.last().unwrap()["content"], "stop after first command");
+        assert!(!req2.body.to_string().contains("lyon_steering"));
+
+        req2.answer(answer("acknowledged steer"));
+        handle.await??;
+
+        assert_eq!(std::fs::read_to_string(fixture.root.join("m1.txt")).unwrap(), "ok1");
+        assert!(!fixture.root.join("m2.txt").exists());
+        assert!(!fixture.root.join("m3.txt").exists());
+
+        let saved = fixture.store.load(&id).await?;
+        for cid in ["call_2", "call_3"] {
+            let m = saved.iter().find(|m| m["tool_call_id"] == cid).unwrap();
+            assert!(m.get("lyon_failed").is_none(), "{cid} must not be marked failed");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_cp3_bypasses_stale_task_checklist_reminder() -> Result<()> {
+        use axum::{Router, body::Body, extract::State as AxumState, http::Response, routing::post};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let fixture = Fixture::new();
+        let body_started = Arc::new(Notify::new());
+        let steer_sent = Arc::new(Notify::new());
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bs = body_started.clone();
+        let ss = steer_sent.clone();
+        let cap = captured.clone();
+        let rc = req_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |AxumState(()): AxumState<()>, body: String| {
+                    let bs = bs.clone();
+                    let ss = ss.clone();
+                    let cap = cap.clone();
+                    let rc = rc.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        cap.lock().await.push(parsed);
+                        let n = rc.fetch_add(1, Ordering::SeqCst);
+                        let (chunk_tx, chunk_rx) = unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                        if n == 0 {
+                            let payload = json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "t_call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "update_tasks",
+                                                "arguments": "{\"tasks\":[{\"id\":\"1\",\"content\":\"open\",\"status\":\"pending\"}]}"
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            });
+                            let _ = chunk_tx.send(Ok(format!("data: {payload}\n\n")));
+                            let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                        } else if n == 1 {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Draft reply\"}}]}\n\n".to_owned(),
+                            ));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                bs.notify_waiters();
+                                let _ = tokio::time::timeout(Duration::from_secs(3), ss.notified()).await;
+                                let _ = chunk_tx.send(Ok(
+                                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" end\"},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                                ));
+                                let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                            });
+                        } else {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Pivoted final\"},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                            ));
+                            let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                        }
+                        let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .with_state(());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let id = fixture.store.create("cp3-bypass").await?;
+        let model = Model::new(&base, None, "test-model")?;
+        let engine = Engine::new(
+            model,
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, false, false)?),
+            1,
+        )?
+        .cancellable_job()
+        .with_permissions(Permissions {
+            read: Level::Allow,
+            ..Permissions::default()
+        });
+        let (tx, _rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "start", tx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), body_started.notified())
+            .await
+            .expect("body started");
+        engine
+            .steer("ignore checklist and finish", SteeringSource::Terminal)
+            .unwrap();
+        steer_sent.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("turn completed")??;
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 3);
+        let req3_str = reqs[2].to_string();
+        assert!(req3_str.contains("ignore checklist and finish"));
+        assert!(
+            !req3_str.contains("[Lyon supervisor: checklist"),
+            "CP3 user steer must bypass stale checklist reminder: {req3_str}"
+        );
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_resets_failure_streak_after_user_steer() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("reset-streak").await?;
+        let engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, false, false)?),
+            1,
+        )?
+        .with_max_tool_calls(12)
+        .cancellable_job()
+        .with_permissions(Permissions {
+            read: Level::Allow,
+            ..Permissions::default()
+        });
+        let (tx, _rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "read missing", tx).await });
+
+        for i in 0..4 {
+            let req = fixture.request().await;
+            req.answer(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("fail_{i}"),
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"nonexistent.txt\"}"}
+                }]
+            }));
+        }
+        // Step 5 is waiting for model: inject user steer (CP1 soft-cancel resets LoopSteerTracker).
+        let _req5_cancelled = fixture.request().await;
+        engine.steer("user redirected retry", SteeringSource::Terminal).unwrap();
+
+        for i in 4..6 {
+            let req = fixture.request().await;
+            req.answer(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("fail_{i}"),
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"nonexistent.txt\"}"}
+                }]
+            }));
+        }
+        fixture.request().await.answer(answer("recovered after steer"));
+        handle.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_metadata_stripped_across_all_providers_and_ignored_by_budget() -> Result<()> {
+        use axum::{Router, extract::State as AxumState, http::Response, routing::any};
+        use crate::model::Api;
+
+        assert!(!over_budget(
+            &[json!({
+                "role": "user",
+                "content": "hi",
+                "lyon_steering": "s".repeat(5000)
+            })],
+            64
+        ));
+
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let app = Router::new()
+            .fallback(any(move |AxumState(()): AxumState<()>, req: axum::http::Request<axum::body::Body>| {
+                let cap = cap.clone();
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
+                    cap.lock().await.push((path.clone(), body));
+                    let (ct, resp_body) = if path.contains("/responses") {
+                        ("application/json", json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}).to_string())
+                    } else if path.contains("/messages") {
+                        ("application/json", json!({"role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}).to_string())
+                    } else if path.contains("GenerateContent") || path.contains("generateContent") {
+                        ("application/json", json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}).to_string())
+                    } else if path.contains("/api/chat") {
+                        ("application/x-ndjson", format!("{}\n", json!({"message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"})))
+                    } else {
+                        ("application/json", json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}).to_string())
+                    };
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", ct)
+                        .body(axum::body::Body::from(resp_body))
+                        .unwrap()
+                }
+            }))
+            .with_state(());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let history = vec![
+            json!({"role": "user", "content": "initial prompt"}),
+            json!({"role": "assistant", "content": "working on it"}),
+            json!({"role": "user", "content": "steered instruction", "lyon_steering": "steer"}),
+        ];
+
+        let cases = [
+            (Api::Chat, format!("{origin}/v1"), Some("test-api-key-12345"), "gpt-4o"),
+            (Api::Responses, format!("{origin}/v1"), Some("test-api-key-12345"), "gpt-5"),
+            (Api::Anthropic, format!("{origin}/v1"), Some("test-api-key-12345"), "claude-sonnet-4"),
+            (Api::Gemini, format!("{origin}/v1beta"), Some("test-api-key-12345"), "gemini-2.5-pro"),
+            (Api::Ollama, origin.clone(), None, "llama3"),
+        ];
+
+        for (api, base, key, name) in cases {
+            let mut model = Model::new(&base, key.map(str::to_owned), name)?;
+            model.api = api;
+            let (tx, _rx) = mpsc::channel(16);
+            let reply = model.complete(&history, &[], &tx).await?;
+            assert!(reply.get("lyon_steering").is_none());
+        }
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 5, "all 5 providers should have been exercised");
+        for (path, body) in reqs.iter() {
+            assert!(body.contains("steered instruction"), "{path} missing steered text: {body}");
+            assert!(
+                !body.contains("lyon_steering"),
+                "{path} leaked lyon_steering metadata to provider: {body}"
+            );
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_cp1_soft_cancel_drops_buffered_deltas_with_zero_truncation() -> Result<()> {
+        use axum::{Router, body::Body, extract::State as AxumState, http::Response, routing::post};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let req1_ready = Arc::new(Notify::new());
+        let release_late_delta = Arc::new(Notify::new());
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r1 = req1_ready.clone();
+        let rld = release_late_delta.clone();
+        let rc = req_count.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |AxumState(()): AxumState<()>, _body: String| {
+                    let r1 = r1.clone();
+                    let rld = rld.clone();
+                    let rc = rc.clone();
+                    async move {
+                        let n = rc.fetch_add(1, Ordering::SeqCst);
+                        let (chunk_tx, chunk_rx) =
+                            unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                        if n == 0 {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n"
+                                    .to_owned(),
+                            ));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                r1.notify_waiters();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), rld.notified()).await;
+                                let _ = chunk_tx.send(Ok(
+                                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"STALE_TRUNCATED_LEAK\"}}]}\n\n"
+                                        .to_owned(),
+                                ));
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                drop(chunk_tx);
+                            });
+                        } else {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CLEAN_STEERED_REPLY\"},\"finish_reason\":\"stop\"}]}\n\n"
+                                    .to_owned(),
+                            ));
+                            let _ = chunk_tx.send(Ok("data: [DONE]\n\n".to_owned()));
+                        }
+                        let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .with_state(());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!("lyon-steer-cp1-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("sessions.sqlite")).unwrap();
+        let id = store.create("cp1-race").await?;
+        let model = Model::new(&base, None, "test-model")?;
+        let engine = Engine::new(model, store.clone(), None, 1)?.cancellable_job();
+        let (tx, mut rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "initial", tx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), req1_ready.notified())
+            .await
+            .unwrap();
+        engine.steer("clean steer", SteeringSource::Terminal).unwrap();
+        release_late_delta.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()??;
+
+        let mut all_deltas = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::Delta(t) = ev {
+                all_deltas.push_str(&t);
+            }
+        }
+        assert!(
+            !all_deltas.contains("STALE_TRUNCATED_LEAK"),
+            "soft-cancelled stream leaked stale delta: {all_deltas:?}"
+        );
+        assert!(all_deltas.contains("CLEAN_STEERED_REPLY"));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_cp2_atomic_claim_is_immune_to_concurrent_clear() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("cp2-atomic").await?;
+        let engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, true, true)?),
+            1,
+        )?
+        .cancellable_job()
+        .with_permissions(Permissions {
+            read: Level::Allow,
+            write: Level::Allow,
+            shell: Level::Allow,
+            sandbox: crate::sandbox::SandboxPolicy::Off,
+            ..Permissions::default()
+        });
+        let (tx, mut rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "run atomic cp2", tx).await });
+
+        #[cfg(unix)]
+        let (cmd1, cmd2, cmd3) = (
+            "sleep 0.08 && printf ok1 > a1.txt",
+            "printf bad2 > a2.txt",
+            "printf bad3 > a3.txt",
+        );
+        #[cfg(windows)]
+        let (cmd1, cmd2, cmd3) = (
+            "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 80; Set-Content -NoNewline a1.txt ok1\"",
+            "powershell -NoProfile -Command \"Set-Content -NoNewline a2.txt bad2\"",
+            "powershell -NoProfile -Command \"Set-Content -NoNewline a3.txt bad3\"",
+        );
+
+        let req1 = fixture.request().await;
+        req1.answer(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "shell", "arguments": json!({"command": cmd1}).to_string()}},
+                {"id": "c2", "type": "function", "function": {"name": "shell", "arguments": json!({"command": cmd2}).to_string()}},
+                {"id": "c3", "type": "function", "function": {"name": "shell", "arguments": json!({"command": cmd3}).to_string()}}
+            ]
+        }));
+
+        let mut cleared_during_skip = false;
+        let mut cleared_count = 99usize;
+        let mut steered = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                match ev {
+                    Event::ToolStart { call_id: Some(ref cid), .. } if cid == "c1" => {
+                        engine.steer("atomic steer payload", SteeringSource::Terminal).unwrap();
+                    }
+                    Event::ToolEnd { call_id: Some(ref cid), status: ToolStatus::Blocked, .. }
+                        if cid == "c2" && !cleared_during_skip =>
+                    {
+                        cleared_during_skip = true;
+                        cleared_count = engine.steering().clear_steer();
+                    }
+                    Event::Steered { text, skipped_tools, .. } => {
+                        steered = Some((text, skipped_tools));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(cleared_during_skip, "expected c2 skip event");
+        assert_eq!(cleared_count, 0, "steer was already atomically claimed before skipping c2");
+        assert_eq!(steered, Some(("atomic steer payload".to_owned(), 2)));
+
+        let req2 = fixture.request().await;
+        assert_eq!(req2.body["messages"].as_array().unwrap().last().unwrap()["content"], "atomic steer payload");
+        req2.answer(answer("done"));
+        handle.await??;
+        assert!(fixture.root.join("a1.txt").exists());
+        assert!(!fixture.root.join("a2.txt").exists());
+        assert!(!fixture.root.join("a3.txt").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steering_cp3_closes_admission_atomically_on_turn_exit() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("cp3-close").await?;
+        let engine = Engine::new(fixture.model.clone(), fixture.store.clone(), None, 1)?.cancellable_job();
+        let (tx, _rx) = mpsc::channel(32);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "quick reply", tx).await });
+
+        fixture.request().await.answer(answer("all done"));
+        handle.await??;
+
+        assert!(engine.steering().is_closed());
+        assert_eq!(
+            engine.steer("late steer after finish", SteeringSource::Terminal),
+            Err(steering::STEER_CLOSED_ERR)
+        );
+        Ok(())
+    }
+}
 
 /// The live loop's pruner: once the history crosses 96 KiB, the 8 newest tool results stay
 /// verbatim and older oversized ones (>2048B) are compacted into head+tail previews. The

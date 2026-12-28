@@ -886,6 +886,7 @@ impl Model {
                     obj.remove("lyon_interruption");
                     obj.remove("lyon_thinking");
                     obj.remove("lyon_thinking_ms");
+                    obj.remove("lyon_steering");
                     if legacy { obj.remove("lyon_native"); }
                 }
             }
@@ -1288,6 +1289,7 @@ impl Model {
                 obj.remove("lyon_interruption");
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
+                obj.remove("lyon_steering");
             }
             if let Some(text) = message["content"].as_str() { send_text(tx, &crate::render::Escape::default().filter(text)).await?; }
             Ok((message, usage))

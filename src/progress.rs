@@ -148,6 +148,11 @@ pub enum Event {
         usage: crate::model::Usage,
         prefix_hash: String,
     },
+    Steered {
+        text: String,
+        mode: String,
+        skipped_tools: usize,
+    },
 }
 
 pub(crate) fn poll_label() -> String {
@@ -200,6 +205,12 @@ impl Event {
                 "elapsed_ms":elapsed.as_millis(), "preview":preview
             }),
             Self::Usage { usage, prefix_hash } => json!({"type":"usage","usage":usage.to_json(),"prefix_hash":prefix_hash}),
+            Self::Steered { text, mode, skipped_tools } => json!({
+                "type": "steered",
+                "text": text,
+                "mode": mode,
+                "skipped_tools": skipped_tools,
+            }),
         };
         value["session"] = json!(session);
         value["ts_ms"] = json!(crate::log::now_ms());

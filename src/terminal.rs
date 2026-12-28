@@ -67,6 +67,7 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("/themes", &["/theme"]), ("/hooks", &["/hook"]),
     ("/project", &["/projects"]), ("/plugins", &["/plugin"]),
     ("/language", &["/lang"]),
+    ("/later", &["/followup"]),
 ];
 
 fn primary(name: &str) -> bool { !ALIASES.iter().any(|(_, aliases)| aliases.contains(&name)) }
@@ -108,6 +109,8 @@ pub(crate) enum Command {
     Review,
     Btw,
     Queue,
+    Steer,
+    FollowUp,
     Themes,
     Title,
     Worktrees,
@@ -184,7 +187,10 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Swarm, "/swarm", "多代理协作：/swarm [任务]"),
     (Command::Review, "/review", "排队审查当前改动"),
     (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
-    (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
+    (Command::Queue, "/queue", "查看转向与排队；/queue steer [n] 提升为转向；/queue clear 清空"),
+    (Command::Steer, "/steer", "运行中转向：/steer <新指令> | mode one|all | clear"),
+    (Command::FollowUp, "/later", "排队独立跟进回合（Alt+Enter / Ctrl+Enter）：/later <任务>"),
+    (Command::FollowUp, "/followup", "排队独立跟进回合（同 /later）：/followup <任务>"),
     (Command::Local("/density"), "/density", "normal | verbose | rich | compact | plain · /verbose (Ctrl+O)"),
     (Command::Themes, "/themes", "主题 edge|sigil|default|ocean|mono"),
     (Command::Local("/add-dir"), "/add-dir", "附加工作目录：/add-dir 路径；无参数列出"),
@@ -438,6 +444,7 @@ enum Action {
     IgnoreUpdate(String),
     None,
     Preview(String),
+    QueueFollowUp(String),
     Run(Command),
     Connect,
     Approve(crate::engine::Decision),
@@ -624,6 +631,15 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("/update", &[
         ("check", "仅检查是否有新版本，不执行安装"),
+    ]),
+    ("/steer", &[
+        ("mode one", "逐条生效模式（默认，每次检查点注入 1 条转向）"),
+        ("mode all", "合并生效模式（每次检查点合并注入全部待生效转向）"),
+        ("clear", "清空待生效的运行中转向队列"),
+    ]),
+    ("/queue", &[
+        ("steer", "将队首或第 N 条排队任务提升为当前回合转向：/queue steer [n]"),
+        ("clear", "清空排队与待生效转向队列"),
     ]),
 ];
 
@@ -1151,6 +1167,7 @@ fn command_requires_arg(command: Command) -> bool {
         Command::Plan
             | Command::Goal
             | Command::Btw
+            | Command::FollowUp
             | Command::Boost
             | Command::Local("/rename" | "/read" | "/remember" | "/forget")
     )
@@ -1173,6 +1190,8 @@ fn command_takes_arg(command: Command) -> bool {
             | Command::Swarm
             | Command::Btw
             | Command::Queue
+            | Command::Steer
+            | Command::FollowUp
             | Command::Themes
             | Command::Title
             | Command::Worktrees
@@ -1873,7 +1892,7 @@ impl State {
             }
             return Action::None;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code != KeyCode::Enter {
             match key.code {
                 KeyCode::Char('a') => self.cursor = 0,
                 KeyCode::Char('e') => self.cursor = self.draft.len(),
@@ -2023,6 +2042,23 @@ impl State {
                 self.insert("\n");
                 self.menu_navigated = false;
                 self.dismissed = true;
+            }
+            // Alt+Enter / Ctrl+Enter queues an independent outer follow-up turn.
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                self.selected = 0;
+                self.completed = false;
+                self.menu_navigated = false;
+                if self.draft.trim().is_empty() {
+                    return Action::None;
+                }
+                self.remember();
+                let text = std::mem::take(&mut self.draft);
+                self.cursor = 0;
+                return Action::QueueFollowUp(text);
             }
             KeyCode::Tab | KeyCode::Enter if visible_count > 0 => {
                 let draft_has_space = self.draft.contains(char::is_whitespace);
@@ -2217,6 +2253,16 @@ impl Job {
             Self::Boost { prompt, .. } => { crate::t!("推进：{}", headline(prompt)) }
         }
     }
+
+    fn steerable_prompt(&self) -> Option<String> {
+        match self {
+            Self::Turn { prompt, .. }
+            | Self::Swarm { prompt, .. }
+            | Self::Plan { prompt, .. }
+            | Self::Boost { prompt, .. } => Some(prompt.clone()),
+            Self::Compact { .. } | Self::SideQuestion { .. } | Self::Review { .. } => None,
+        }
+    }
 }
 
 pub(crate) fn headline(text: &str) -> String {
@@ -2279,7 +2325,30 @@ struct BackgroundRun {
 impl Running {
     fn status_label(&self, queued: usize) -> String {
         let elapsed = self.started.elapsed();
-        crate::t!("{} {}s · {} · 排队 {} · Ctrl+C 取消", spinner(elapsed), elapsed.as_secs(), self.status, queued)
+        let steer_pending = self.job.steering().counts().0;
+        if steer_pending > 0 {
+            if crate::i18n::current() == crate::i18n::Lang::En {
+                format!(
+                    "{} {}s · {} · steer {} · queued {} · Ctrl+C cancel",
+                    spinner(elapsed),
+                    elapsed.as_secs(),
+                    self.status,
+                    steer_pending,
+                    queued
+                )
+            } else {
+                format!(
+                    "{} {}s · {} · 转向 {} · 排队 {} · Ctrl+C 取消",
+                    spinner(elapsed),
+                    elapsed.as_secs(),
+                    self.status,
+                    steer_pending,
+                    queued
+                )
+            }
+        } else {
+            crate::t!("{} {}s · {} · 排队 {} · Ctrl+C 取消", spinner(elapsed), elapsed.as_secs(), self.status, queued)
+        }
     }
 }
 
@@ -2981,6 +3050,128 @@ fn enqueue(
         broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteerOutcome {
+    Accepted,
+    Closed,
+    Failed,
+}
+
+fn submit_steer(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    running: Option<&Running>,
+    peer: &mut SessionPeer,
+    text: String,
+    source: crate::engine::SteeringSource,
+    restore_draft_on_err: bool,
+) -> Result<SteerOutcome> {
+    if let Some(active) = running {
+        match active.job.steer(text.clone(), source) {
+            Ok(_) => {
+                let pending = active.job.steering().counts().0;
+                let msg = if crate::i18n::current() == crate::i18n::Lang::En {
+                    format!("↪ Queued mid-turn steer (pending {pending}): {}", headline(&text))
+                } else {
+                    format!("↪ 已加入运行中转向（待生效 {pending}）：{}", headline(&text))
+                };
+                line(out, &msg)?;
+                return Ok(SteerOutcome::Accepted);
+            }
+            Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
+                // Active turn already closed its final checkpoint; caller falls back to next-turn enqueue.
+                return Ok(SteerOutcome::Closed);
+            }
+            Err(err) => {
+                if restore_draft_on_err {
+                    state.draft = text;
+                    state.cursor = state.draft.len();
+                }
+                failure(out, &format!("转向队列已满或无效（{err}）"))?;
+                return Ok(SteerOutcome::Failed);
+            }
+        }
+    }
+    if let SessionPeer::Attached { client, remote_busy, .. } = peer
+        && *remote_busy
+    {
+        match client.steer(text.clone()) {
+            crate::broker::SteerPostResult::Accepted => {
+                let msg = if crate::i18n::current() == crate::i18n::Lang::En {
+                    format!("↪ Sent mid-turn steer to host: {}", headline(&text))
+                } else {
+                    format!("↪ 已向宿主发送运行中转向：{}", headline(&text))
+                };
+                line(out, &msg)?;
+                return Ok(SteerOutcome::Accepted);
+            }
+            crate::broker::SteerPostResult::Unsupported => {
+                if restore_draft_on_err {
+                    state.draft = text;
+                    state.cursor = state.draft.len();
+                }
+                let msg = if crate::i18n::current() == crate::i18n::Lang::En {
+                    "Host version does not support mid-turn /steer (HTTP 404); use Alt+Enter or /later to queue a follow-up."
+                } else {
+                    "宿主版本较旧，不支持运行中转向（HTTP 404）；可用 Alt+Enter 或 /later 排队跟进。"
+                };
+                line(out, msg)?;
+                return Ok(SteerOutcome::Failed);
+            }
+            crate::broker::SteerPostResult::Rejected
+            | crate::broker::SteerPostResult::Disconnected => {
+                if restore_draft_on_err {
+                    state.draft = text;
+                    state.cursor = state.draft.len();
+                }
+                failure(out, crate::t!("宿主拒绝转向请求或连接已断开；输入已保留，请稍后重试。"))?;
+                return Ok(SteerOutcome::Failed);
+            }
+        }
+    }
+    Ok(SteerOutcome::Closed)
+}
+
+fn promote_queued_to_steer(
+    queue: &mut std::collections::VecDeque<Job>,
+    index_1based: usize,
+    steer_fn: impl FnOnce(String) -> std::result::Result<(), String>,
+) -> std::result::Result<(usize, String), String> {
+    if queue.is_empty() {
+        return Err(crate::t!("队列为空，没有可提升的跟进任务。").to_owned());
+    }
+    if index_1based == 0 || index_1based > queue.len() {
+        return Err(format!("排队编号超出范围（1..={}）。", queue.len()));
+    }
+    let idx = index_1based - 1;
+    let prompt = queue[idx]
+        .steerable_prompt()
+        .ok_or_else(|| "该排队项不支持提升为转向（仅普通对话 / /plan / /swarm / /boost 可提升）。".to_owned())?;
+    steer_fn(prompt.clone())?;
+    queue.remove(idx);
+    Ok((index_1based, prompt))
+}
+
+/// Preserves previously accepted mid-turn steers when a turn exits before consuming them.
+/// Inserts them ahead of later outer follow-ups in priority/FIFO order without ever
+/// dropping or truncating existing queued items, even when `queue.len() >= 8`.
+fn preserve_accepted_steers(
+    queue: &mut std::collections::VecDeque<Job>,
+    session_id: &str,
+    leftovers: Vec<crate::engine::SteeringItem>,
+) -> Vec<String> {
+    let mut preserved = Vec::with_capacity(leftovers.len());
+    for item in leftovers.into_iter().rev() {
+        preserved.push(item.text.clone());
+        queue.push_front(Job::Turn {
+            id: session_id.to_owned(),
+            prompt: item.text,
+        });
+    }
+    preserved.reverse();
+    preserved
 }
 
 /// Queues a turn after the room check: the session it belongs to, the line the user
@@ -3975,6 +4166,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut discovery: Option<tokio::task::JoinHandle<Result<String>>> = None;
     let mut model_refresh: Option<ModelRefreshTask> = None;
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
+    let mut voice_rec_tts_epoch: u64 = crate::voice_daemon::tts_epoch();
+    let mut voice_stt_tts_epoch: u64 = voice_rec_tts_epoch;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
     let mut voice_preview: Option<tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>> = None;
     let mut voice_partial = String::new();
@@ -4026,6 +4219,57 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             })?;
                             broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
                             redraw = true;
+                        }
+                    }
+                    crate::broker::RemoteCommand::Steer { prompt } => {
+                        close_menu(&mut out, &mut state)?;
+                        out.restore()?;
+                        reply.finish(&mut out)?;
+                        if let Some(active) = &running {
+                            match active.job.steer(prompt.clone(), crate::engine::SteeringSource::Broker) {
+                                Ok(_) => {
+                                    let pending = active.job.steering().counts().0;
+                                    let msg = format!("↪ 远端转向已加入（待生效 {pending}）：{}", headline(&prompt));
+                                    line(&mut out, &msg)?;
+                                    state.status = active.status_label(queue.len());
+                                    broker.publish(crate::broker::WireEvent::State {
+                                        status: state.status.clone(),
+                                        queued: queue.len(),
+                                        busy: true,
+                                    });
+                                    redraw = true;
+                                }
+                                Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
+                                    if queue.len() < 8 + crate::engine::steering::STEER_CAPACITY {
+                                        let prompt_copy = prompt.clone();
+                                        queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
+                                            Job::Turn { id, prompt }
+                                        })?;
+                                        broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                                        redraw = true;
+                                    } else {
+                                        let msg = "队列与转向溢出槽均已满，无法保存该远端转向指令。".to_owned();
+                                        failure(&mut out, &msg)?;
+                                        broker.publish(crate::broker::WireEvent::Error { text: msg });
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!("转向队列已满或无效：{err}");
+                                    failure(&mut out, &msg)?;
+                                    broker.publish(crate::broker::WireEvent::Error { text: msg });
+                                }
+                            }
+                        } else if queue.len() < 8 + crate::engine::steering::STEER_CAPACITY {
+                            let prompt_copy = prompt.clone();
+                            queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
+                                Job::Turn { id, prompt }
+                            })?;
+                            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                            redraw = true;
+                        } else {
+                            let msg = "队列已满，无法接收该远端转向指令。".to_owned();
+                            failure(&mut out, &msg)?;
+                            broker.publish(crate::broker::WireEvent::Error { text: msg });
                         }
                     }
                     crate::broker::RemoteCommand::Approve { id, decision } => {
@@ -4414,6 +4658,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let spoken_reply = reply.take_spoken();
                         let vcfg = crate::voice::VoiceConfig::load();
                         if vcfg.speak_replies && !spoken_reply.is_empty() {
+                            if voice_live {
+                                if let Some(rec) = voice_rec.take() {
+                                    rec.cancel();
+                                }
+                                cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                            }
                             crate::voice_daemon::speak_async(&spoken_reply);
                         }
                         let used = reply.usage;
@@ -4446,6 +4696,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     Err(error) => peer.report_error(&mut out, error.to_string())?,
                 }
                 peer.finish_turn(&mut state, history);
+                let leftovers = active.job.steering().close_and_drain_remaining();
+                if !leftovers.is_empty() {
+                    let seed = leftovers[0].text.clone();
+                    if let Ok(id) = get_or_create_session(chat, &mut schedule, &seed) {
+                        let preserved = preserve_accepted_steers(&mut queue, &id, leftovers);
+                        for prompt in preserved {
+                            user_line(&mut out, &prompt)?;
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker.publish(crate::broker::WireEvent::Prompt { text: prompt });
+                            }
+                        }
+                    }
+                }
                 if !queue.is_empty() {
                     input_changed = true;
                     continue;
@@ -4559,6 +4822,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         if let Some(ref rec) = voice_rec {
             if !voice_stream_on {
                 voice_stream_on = true;
+                voice_rec_tts_epoch = crate::voice_daemon::tts_epoch();
                 voice_stream = crate::voice::StreamSession::default();
             }
             if let Some(err) = rec.failed() {
@@ -4582,6 +4846,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let cfg2 = cfg.clone();
                         let pending = voice_preview.take();
                         let session = std::mem::take(&mut voice_stream);
+                        voice_stt_tts_epoch = voice_rec_tts_epoch;
                         voice_stt = Some(chat.runtime.spawn(async move {
                             voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
                         }));
@@ -4589,6 +4854,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     Ok(samples) => {
                         state.status = format!("◌ 正在极速识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                         cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                        voice_stt_tts_epoch = voice_rec_tts_epoch;
                         voice_stt = Some(chat.runtime.spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                         }));
@@ -4703,6 +4969,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             let task = voice_stt.take().unwrap();
             if running.is_none() { state.status.clear(); }
             let cfg = crate::voice::VoiceConfig::load();
+            let mut voice_enqueued = false;
             match chat.runtime.block_on(task) {
                 Ok(Ok(res)) => {
                     let badge = format!(
@@ -4718,7 +4985,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     // the notice would act on speech that was never heard. The
                     // text goes to the draft for confirmation instead.
                     let incomplete = res.notice.is_some();
-                    let reflex = if voice_reflex_allowed(&cfg, voice_live, incomplete) {
+                    let overlapped_tts = voice_live
+                        && voice_capture_overlapped_tts(
+                            voice_stt_tts_epoch,
+                            crate::voice_daemon::tts_epoch(),
+                        );
+                    let reflex = if voice_reflex_allowed_for_capture(&cfg, voice_live, incomplete, overlapped_tts) {
                         crate::desktop::match_reflex(&res.text)
                     } else {
                         None
@@ -4745,21 +5017,74 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                 Ok(outcome) => {
                                     line(&mut out, &format!("⚡ 反射执行 [{}ms]（{}）：{}", outcome.elapsed_ms, res.text, outcome.summary))?;
                                     if cfg.speak_replies {
+                                        if voice_live {
+                                            if let Some(rec) = voice_rec.take() {
+                                                rec.cancel();
+                                            }
+                                            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                                        }
                                         crate::voice_daemon::speak_async(&outcome.summary);
                                     }
                                 }
                                 Err(e) => failure(&mut out, &format!("反射执行失败（{}）：{e}", res.text))?,
                             }
                         }
+                        None if overlapped_tts => {
+                            // Unconditionally discard captures overlapping reply TTS regardless
+                            // of text length (never trigger reflex, busy steer, idle autosend, or draft).
+                        }
                         None => {
-                            if voice_completion_autosends(&cfg, voice_live, running.is_some(), peer.is_attached(), incomplete) {
+                            let turn_busy = running.is_some() || peer.remote_busy();
+                            let tts_speaking = crate::voice_daemon::is_speaking();
+                            let echo_ms = if tts_speaking {
+                                Some(0)
+                            } else {
+                                crate::voice_daemon::ms_since_tts_stop()
+                            };
+                            if voice_live && turn_busy && !incomplete {
+                                crate::voice_daemon::stop_speaking();
+                                if voice_live_should_steer(voice_live, turn_busy, incomplete, overlapped_tts, &res.text, echo_ms) {
+                                    out.restore()?;
+                                    let shown = res.notice.as_deref().map(|n| format!("{} {n}", res.text)).unwrap_or_else(|| res.text.clone());
+                                    line(&mut out, &format!("{badge} · 🎙 {shown}"))?;
+                                    match submit_steer(
+                                        &mut out,
+                                        &mut state,
+                                        running.as_ref(),
+                                        &mut peer,
+                                        res.text.clone(),
+                                        crate::engine::SteeringSource::Voice,
+                                        false,
+                                    )? {
+                                        SteerOutcome::Accepted => {
+                                            if let Some(active) = &running {
+                                                state.status = active.status_label(queue.len());
+                                            }
+                                        }
+                                        SteerOutcome::Closed => {
+                                            enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, res.text)?;
+                                            voice_enqueued = true;
+                                        }
+                                        SteerOutcome::Failed => {}
+                                    }
+                                }
+                            } else if voice_idle_should_autosend(
+                                &cfg,
+                                voice_live,
+                                running.is_some(),
+                                peer.is_attached(),
+                                incomplete,
+                                &res.text,
+                                tts_speaking,
+                                overlapped_tts,
+                                echo_ms,
+                            ) {
                                 out.restore()?;
                                 let shown = res.notice.as_deref().map(|n| format!("{} {n}", res.text)).unwrap_or_else(|| res.text.clone());
                                 line(&mut out, &format!("{badge} · {shown}"))?;
                                 enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, res.text)?;
-                                input_changed = true;
-                                continue;
-                            } else {
+                                voice_enqueued = true;
+                            } else if !(voice_live && (tts_speaking || overlapped_tts || is_voice_echo_artifact(&res.text, echo_ms))) {
                                 apply_live_voice_transcription(&mut state, &res, &badge);
                             }
                         }
@@ -4776,8 +5101,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     failure(&mut out, &e.to_string())?;
                 }
             }
-            // In continuous `/voice live` mode, immediately re-arm mic once idle!
-            if voice_live && voice_rec.is_none() && voice_stt.is_none() && running.is_none() && !peer.is_attached() {
+            // In continuous `/voice live` mode, immediately rearm mic (idle or busy) when TTS
+            // is silent and past the acoustic echo-guard window so continuous mid-turn voice
+            // steering works for multiple consecutive instructions without falling back to draft.
+            if voice_live_can_rearm(
+                voice_live,
+                voice_rec.is_some(),
+                voice_stt.is_some(),
+                state.has_modal_or_menu(),
+                crate::voice_daemon::is_speaking(),
+                crate::voice_daemon::ms_since_tts_stop(),
+            ) {
                 if voice_capture_ready(&cfg, Some(&chat.engine.model()))
                     && let Ok(rec) = crate::voice::LiveRecorder::start(&cfg)
                 {
@@ -4789,16 +5123,21 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
             }
             redraw = true;
+            if voice_enqueued {
+                input_changed = true;
+                continue;
+            }
         }
-        // Auto-rearm mic in `/voice live` mode once an agent turn finishes!
-        if voice_live
-            && voice_rec.is_none()
-            && voice_stt.is_none()
-            && running.is_none()
-            && queue.is_empty()
-            && !peer.is_attached()
-            && !state.has_modal_or_menu()
-        {
+        // Continuous `/voice live` auto-rearm (both busy mid-turn steering and idle) once TTS
+        // finishes and the acoustic echo-guard window clears.
+        if voice_live_can_rearm(
+            voice_live,
+            voice_rec.is_some(),
+            voice_stt.is_some(),
+            state.has_modal_or_menu(),
+            crate::voice_daemon::is_speaking(),
+            crate::voice_daemon::ms_since_tts_stop(),
+        ) {
             let cfg = crate::voice::VoiceConfig::load();
             if !voice_capture_ready(&cfg, Some(&chat.engine.model())) {
                 voice_live = false;
@@ -4980,6 +5319,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             let cfg2 = cfg.clone();
                             let pending = voice_preview.take();
                             let session = std::mem::take(&mut voice_stream);
+                            voice_stt_tts_epoch = voice_rec_tts_epoch;
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
                             }));
@@ -4987,6 +5327,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         Ok(samples) => {
                             state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                            voice_stt_tts_epoch = voice_rec_tts_epoch;
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                             }));
@@ -5336,6 +5677,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     for text in cheat_sheet() { line(&mut out, &text)?; }
                     return Ok(());
                 }
+                Action::QueueFollowUp(text) => {
+                    return enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, text);
+                }
                 Action::Scroll(_) => return Ok(()),
                 Action::None => return Ok(()),
                 _ => (),
@@ -5386,7 +5730,27 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     }
                     }
                 },
-                Action::Preview(text) if !text.is_empty() => {
+                Action::Preview(text) if !text.trim().is_empty() => {
+                    if running.is_some() || peer.remote_busy() {
+                        match submit_steer(
+                            &mut out,
+                            &mut state,
+                            running.as_ref(),
+                            &mut peer,
+                            text.clone(),
+                            crate::engine::SteeringSource::Terminal,
+                            true,
+                        )? {
+                            SteerOutcome::Accepted => {
+                                if let Some(active) = &running {
+                                    state.status = active.status_label(queue.len());
+                                }
+                                return Ok(());
+                            }
+                            SteerOutcome::Failed => return Ok(()),
+                            SteerOutcome::Closed => {}
+                        }
+                    }
                     return enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, text);
                 }
                 _ => return Ok(()),
@@ -5875,17 +6239,174 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 Command::Queue if argument.eq_ignore_ascii_case("clear") => {
                     let count = queue.len();
                     queue.clear();
-                    line(&mut out, &crate::t!("已清空排队（{count} 项）。", count = count))?;
+                    let steered_cleared = running
+                        .as_ref()
+                        .map(|active| active.job.steering().clear_steer())
+                        .unwrap_or(0);
+                    if steered_cleared > 0 {
+                        line(
+                            &mut out,
+                            &format!("已清空转向（{steered_cleared} 项）与排队（{count} 项）。"),
+                        )?;
+                    } else {
+                        line(&mut out, &crate::t!("已清空排队（{count} 项）。", count = count))?;
+                    }
+                }
+                Command::Queue
+                    if argument.eq_ignore_ascii_case("steer")
+                        || argument
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|w| w.eq_ignore_ascii_case("steer")) =>
+                {
+                    if running.is_none() && !peer.remote_busy() {
+                        return Err("当前没有运行中的任务，无法将排队项提升为转向。".into());
+                    }
+                    let idx = match argument.split_whitespace().nth(1) {
+                        None => 1usize,
+                        Some(raw) => raw
+                            .parse::<usize>()
+                            .map_err(|_| "用法：/queue steer [编号（默认 1）]")?,
+                    };
+                    let (promoted_idx, prompt) = promote_queued_to_steer(&mut queue, idx, |prompt| {
+                        if let Some(active) = &running {
+                            active
+                                .job
+                                .steer(prompt, crate::engine::SteeringSource::Terminal)
+                                .map(|_| ())
+                                .map_err(|e| e.to_owned())
+                        } else if let SessionPeer::Attached { client, .. } = &mut peer {
+                            match client.steer(prompt) {
+                                crate::broker::SteerPostResult::Accepted => Ok(()),
+                                crate::broker::SteerPostResult::Unsupported => {
+                                    Err("宿主版本较旧，不支持运行中转向（HTTP 404）。".to_owned())
+                                }
+                                crate::broker::SteerPostResult::Rejected
+                                | crate::broker::SteerPostResult::Disconnected => {
+                                    Err("宿主拒绝转向请求或连接已断开。".to_owned())
+                                }
+                            }
+                        } else {
+                            Err("当前没有运行中的任务。".to_owned())
+                        }
+                    })?;
+                    if let Some(active) = &running {
+                        state.status = active.status_label(queue.len());
+                    }
+                    line(
+                        &mut out,
+                        &format!("↪ 已将排队 #{promoted_idx} 提升为运行中转向：{}", headline(&prompt)),
+                    )?;
                 }
                 Command::Queue => {
+                    let steer_items = running
+                        .as_ref()
+                        .map(|active| active.job.steering().snapshot())
+                        .unwrap_or_default();
+                    let steer_only: Vec<_> = steer_items
+                        .into_iter()
+                        .filter(|item| item.priority > crate::engine::SteeringPriority::FollowUp)
+                        .collect();
+                    if !steer_only.is_empty() {
+                        let mode = running
+                            .as_ref()
+                            .map(|a| a.job.steering().mode().as_str())
+                            .unwrap_or("one");
+                        line(&mut out, &format!("待生效转向 {} 项（模式 {mode}）：", steer_only.len()))?;
+                        for (index, item) in steer_only.iter().enumerate() {
+                            line(
+                                &mut out,
+                                &format!("  S{}. [{}] {}", index + 1, item.source.as_str(), headline(&item.text)),
+                            )?;
+                        }
+                    }
                     if queue.is_empty() {
-                        line(&mut out, crate::t!("队列为空。"))?;
+                        if steer_only.is_empty() {
+                            line(&mut out, crate::t!("队列为空。"))?;
+                        }
                     } else {
                         line(&mut out, &crate::t!("排队 {} 项：", queue.len()))?;
                         for (index, job) in queue.iter().enumerate() {
                             line(&mut out, &format!("{}. {}", index + 1, job.headline()))?;
                         }
                     }
+                }
+                Command::Steer => {
+                    let arg = argument.trim();
+                    if arg.is_empty() {
+                        let mode = running
+                            .as_ref()
+                            .map(|a| a.job.steering().mode())
+                            .unwrap_or_else(|| chat.engine.steering().mode());
+                        let pending = running
+                            .as_ref()
+                            .map(|a| a.job.steering().counts().0)
+                            .unwrap_or(0);
+                        line(
+                            &mut out,
+                            &format!(
+                                "转向模式：{} · 待生效转向 {} 项 · 用法：/steer <新指令> | /steer mode one|all | /steer clear",
+                                mode.as_str(),
+                                pending
+                            ),
+                        )?;
+                    } else if arg.eq_ignore_ascii_case("clear") {
+                        let cleared = running
+                            .as_ref()
+                            .map(|a| a.job.steering().clear_steer())
+                            .unwrap_or(0);
+                        line(&mut out, &format!("已清空待生效转向（{cleared} 项）。"))?;
+                    } else if let Some(rest) = arg
+                        .strip_prefix("mode")
+                        .or_else(|| arg.strip_prefix("MODE"))
+                        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                    {
+                        let raw = rest.trim();
+                        if raw.is_empty() {
+                            let mode = running
+                                .as_ref()
+                                .map(|a| a.job.steering().mode())
+                                .unwrap_or_else(|| chat.engine.steering().mode());
+                            line(&mut out, &format!("当前转向模式：{}（可选 one | all）", mode.as_str()))?;
+                        } else if let Some(mode) = crate::engine::DeliveryMode::parse(raw) {
+                            chat.engine.set_steer_mode(mode);
+                            if let Some(active) = &running {
+                                active.job.set_steer_mode(mode);
+                            }
+                            line(&mut out, &format!("已切换转向投递模式：{}", mode.as_str()))?;
+                        } else {
+                            return Err("用法：/steer mode one|all".into());
+                        }
+                    } else if running.is_some() || peer.remote_busy() {
+                        match submit_steer(
+                            &mut out,
+                            &mut state,
+                            running.as_ref(),
+                            &mut peer,
+                            arg.to_owned(),
+                            crate::engine::SteeringSource::Terminal,
+                            false,
+                        )? {
+                            SteerOutcome::Accepted => {
+                                if let Some(active) = &running {
+                                    state.status = active.status_label(queue.len());
+                                }
+                            }
+                            SteerOutcome::Closed => {
+                                enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, arg.to_owned())?;
+                            }
+                            SteerOutcome::Failed => {}
+                        }
+                    } else {
+                        enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, arg.to_owned())?;
+                    }
+                }
+                Command::FollowUp => {
+                    let task = argument.trim();
+                    if task.is_empty() {
+                        return Err("用法：/later <跟进任务>（或 Alt+Enter / Ctrl+Enter）".into());
+                    }
+                    enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, task.to_owned())?;
                 }
                 Command::Title => title_command(&mut out, &mut state, &argument, color)?,
             }
@@ -8929,6 +9450,99 @@ fn insert_voice_completion_text(state: &mut State, text: &str) {
 
 /// `incomplete` marks a transcript with clauses that could not be recognized:
 /// it is inserted for the user to read and confirm, never sent on its own.
+const VOICE_ECHO_GUARD_MS: u64 = 450;
+const VOICE_ECHO_MIN_CHARS: usize = 4;
+
+fn is_voice_echo_artifact(text: &str, ms_since_tts_stop: Option<u64>) -> bool {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_punctuation()
+                && !matches!(c, '，' | '。' | '！' | '？' | '、' | '；' | '：')
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return true;
+    }
+    ms_since_tts_stop.is_some_and(|ms| ms < VOICE_ECHO_GUARD_MS)
+        && cleaned.chars().count() < VOICE_ECHO_MIN_CHARS
+}
+
+fn voice_reflex_allowed_for_capture(
+    cfg: &crate::voice::VoiceConfig,
+    voice_live: bool,
+    incomplete: bool,
+    overlapped_tts: bool,
+) -> bool {
+    !overlapped_tts && voice_reflex_allowed(cfg, voice_live, incomplete)
+}
+
+fn voice_live_should_steer(
+    voice_live: bool,
+    busy: bool,
+    incomplete: bool,
+    overlapped_tts: bool,
+    text: &str,
+    ms_since_tts_stop: Option<u64>,
+) -> bool {
+    voice_live
+        && busy
+        && !incomplete
+        && !overlapped_tts
+        && !text.trim().is_empty()
+        && !is_voice_echo_artifact(text, ms_since_tts_stop)
+}
+
+fn voice_live_can_rearm(
+    voice_live: bool,
+    has_recorder: bool,
+    has_stt: bool,
+    has_modal_or_menu: bool,
+    tts_speaking: bool,
+    ms_since_tts_stop: Option<u64>,
+) -> bool {
+    voice_live
+        && !has_recorder
+        && !has_stt
+        && !has_modal_or_menu
+        && !tts_speaking
+        && !ms_since_tts_stop.is_some_and(|ms| ms < VOICE_ECHO_GUARD_MS)
+}
+
+fn voice_capture_overlapped_tts(capture_tts_epoch: u64, current_tts_epoch: u64) -> bool {
+    capture_tts_epoch != current_tts_epoch
+}
+
+#[allow(clippy::too_many_arguments)]
+fn voice_idle_should_autosend(
+    cfg: &crate::voice::VoiceConfig,
+    voice_live: bool,
+    busy: bool,
+    attached: bool,
+    incomplete: bool,
+    text: &str,
+    tts_speaking: bool,
+    overlapped_tts: bool,
+    ms_since_tts_stop: Option<u64>,
+) -> bool {
+    if !voice_completion_autosends(cfg, voice_live, busy, attached, incomplete) {
+        return false;
+    }
+    if voice_live && (tts_speaking || overlapped_tts) {
+        return false;
+    }
+    let echo_ms = if tts_speaking || overlapped_tts {
+        Some(0)
+    } else {
+        ms_since_tts_stop
+    };
+    if is_voice_echo_artifact(text, echo_ms) {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn voice_completion_autosends(
     cfg: &crate::voice::VoiceConfig,
@@ -11960,7 +12574,7 @@ mod tests {
         s.insert("/");
         let rows = s.entries();
         let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-        assert_eq!(count, 73);
+        assert_eq!(count, 75);
         assert_eq!(rows.len(), count + 2);
         assert!(rows[1].1.contains("/quit, /q"));
         assert_eq!(
@@ -23235,6 +23849,180 @@ mod display_torture {
         drop(gate2);
         rt.shutdown_background();
         Ok(())
+    }
+
+    #[test]
+    fn steering_keys_queue_promotion_commands_reply_and_voice_live() {
+        // 1. Alt+Enter and Ctrl+Enter map to Action::QueueFollowUp; Shift+Enter inserts newline.
+        let mut s = State {
+            draft: "next independent task".into(),
+            cursor: "next independent task".len(),
+            ..Default::default()
+        };
+        let alt_action = s.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(matches!(alt_action, Action::QueueFollowUp(ref t) if t == "next independent task"));
+        assert!(s.draft.is_empty());
+
+        s.draft = "ctrl followup".into();
+        s.cursor = s.draft.len();
+        let ctrl_action = s.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(matches!(ctrl_action, Action::QueueFollowUp(ref t) if t == "ctrl followup"));
+        assert!(s.draft.is_empty());
+
+        s.draft = "line1".into();
+        s.cursor = s.draft.len();
+        let shift_action = s.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(matches!(shift_action, Action::None));
+        assert_eq!(s.draft, "line1\n");
+
+        // 2. Slash command registration & /q menu order preservation.
+        assert_eq!(parse("/steer fix lint", COMMANDS), Some((Command::Steer, "fix lint")));
+        assert_eq!(parse("/steer mode all", COMMANDS), Some((Command::Steer, "mode all")));
+        assert_eq!(parse("/later run bench", COMMANDS), Some((Command::FollowUp, "run bench")));
+        assert_eq!(parse("/followup run bench", COMMANDS), Some((Command::FollowUp, "run bench")));
+        let mut q_state = State {
+            draft: "/q".into(),
+            cursor: 2,
+            ..Default::default()
+        };
+        assert_eq!(q_state.entries().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["/q", "/quit", "/queue"]);
+
+        // 3. /queue steer [n] promotion removes only the promoted item and preserves others.
+        let mut queue = std::collections::VecDeque::from([
+            Job::Compact { id: "s1".into() },
+            Job::Turn { id: "s1".into(), prompt: "second item".into() },
+            Job::Plan { id: "s1".into(), prompt: "third plan".into() },
+        ]);
+        // Compact cannot be promoted and stays in queue.
+        assert!(promote_queued_to_steer(&mut queue, 1, |_| Ok(())).is_err());
+        assert_eq!(queue.len(), 3);
+        // Out of range fails safely.
+        assert!(promote_queued_to_steer(&mut queue, 9, |_| Ok(())).is_err());
+        // Failed steer callback leaves queue untouched.
+        assert!(promote_queued_to_steer(&mut queue, 2, |_| Err("full".into())).is_err());
+        assert_eq!(queue.len(), 3);
+        // Successful promotion removes item #2 and passes exact prompt.
+        let mut delivered = String::new();
+        let (idx, promoted) = promote_queued_to_steer(&mut queue, 2, |p| {
+            delivered = p;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(promoted, "second item");
+        assert_eq!(delivered, "second item");
+        assert_eq!(queue.len(), 2);
+
+        // 4. Reply::update renders Event::Steered cleanly.
+        let mut out = Screen::new(Vec::<u8>::new(), false);
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        reply
+            .update(
+                &mut out,
+                Update::Steered {
+                    text: "switch to sqlite".into(),
+                    mode: "one".into(),
+                    skipped_tools: 2,
+                },
+                &mut status,
+            )
+            .unwrap();
+        let rendered = String::from_utf8(out.writer).unwrap();
+        assert!(rendered.contains("switch to sqlite"), "rendered: {rendered}");
+        assert!(rendered.contains('2'), "should include skipped tool count: {rendered}");
+
+        // 5. Voice Live mid-turn steering + TTS echo guard.
+        let now = crate::log::now_ms();
+        crate::voice_daemon::set_last_tts_stop_ms_for_test(now);
+        assert!(crate::voice_daemon::ms_since_tts_stop().is_some());
+        // Ultra-short echo within guard window is filtered.
+        assert!(is_voice_echo_artifact("嗯。", Some(120)));
+        assert!(!voice_live_should_steer(true, true, false, false, "好的", Some(100)));
+        // Substantive command steers immediately when capture did not overlap TTS playback.
+        assert!(voice_live_should_steer(true, true, false, false, "先别跑全量测试改跑单元测试", Some(80)));
+        // Overlapping reply TTS capture (>=4 chars!) is unconditionally rejected for both reflex and busy steering.
+        assert!(!voice_live_should_steer(true, true, false, true, "先别跑全量测试改跑单元测试", Some(2000)));
+        assert!(!voice_reflex_allowed_for_capture(&crate::voice::VoiceConfig::default(), true, false, true));
+        assert!(voice_reflex_allowed_for_capture(&crate::voice::VoiceConfig::default(), true, false, false));
+        // After guard window, even short explicit commands steer.
+        assert!(voice_live_should_steer(true, true, false, false, "改用B", Some(600)));
+        // Incomplete transcript never auto-steers.
+        assert!(!voice_live_should_steer(true, true, true, false, "先别跑全量测试改跑单元测试", None));
+        // Idle turn does not use mid-turn steer path.
+        assert!(!voice_live_should_steer(true, false, false, false, "开始新任务吧", None));
+
+        // 6. Blocker 4 & 5: Continuous mid-turn voice rearm + idle TTS/echo guard.
+        assert!(voice_live_can_rearm(true, false, false, false, false, None));
+        assert!(voice_live_can_rearm(true, false, false, false, false, Some(VOICE_ECHO_GUARD_MS)));
+        assert!(!voice_live_can_rearm(true, false, false, false, true, None));
+        assert!(!voice_live_can_rearm(true, false, false, false, false, Some(VOICE_ECHO_GUARD_MS - 1)));
+        assert!(!voice_live_can_rearm(true, true, false, false, false, None));
+        assert!(!voice_live_can_rearm(true, false, true, false, false, None));
+        assert!(!voice_live_can_rearm(true, false, false, true, false, None));
+        assert!(!voice_live_can_rearm(false, false, false, false, false, None));
+
+        // Idle autosend must enforce TTS/echo guard AND overlapping-TTS epoch invalidation.
+        let live_cfg = crate::voice::VoiceConfig::default();
+        assert!(
+            !voice_idle_should_autosend(&live_cfg, true, false, false, false, "这是一个很长的播报回声测试", true, false, Some(0)),
+            "active TTS in voice_live must never auto-send idle utterance"
+        );
+        assert!(
+            !voice_idle_should_autosend(&live_cfg, true, false, false, false, "好的", false, false, Some(150)),
+            "post-TTS short echo tail must never auto-send idle utterance"
+        );
+        // Overlapping TTS epoch invalidation: even if STT finishes >450ms after TTS ended, a
+        // recording that overlapped reply TTS playback MUST NOT auto-send.
+        assert!(voice_capture_overlapped_tts(1, 2));
+        assert!(!voice_capture_overlapped_tts(2, 2));
+        assert!(
+            !voice_idle_should_autosend(&live_cfg, true, false, false, false, "刚才回复里读出来的完整长句子", false, true, Some(2000)),
+            "capture overlapping reply TTS must be invalidated even after the 450ms post-TTS window"
+        );
+        assert!(
+            voice_idle_should_autosend(&live_cfg, true, false, false, false, "帮我检查一下今天的提交", false, false, Some(600)),
+            "genuine idle speech after echo window auto-sends cleanly"
+        );
+
+        // 8. R3 CP3 overflow preservation: previously accepted leftover steers are NEVER dropped
+        //    or overwritten even when the outer follow-up queue already holds 8 items.
+        let mut full_queue: std::collections::VecDeque<Job> = (1..=8)
+            .map(|i| Job::Turn {
+                id: "sess-full".into(),
+                prompt: format!("followup-{i}"),
+            })
+            .collect();
+        let ch = crate::engine::SteeringChannel::new(crate::engine::DeliveryMode::OneAtATime);
+        ch.push_steer("accepted-steer-1", crate::engine::SteeringSource::Terminal).unwrap();
+        ch.push_steer("accepted-steer-2", crate::engine::SteeringSource::Broker).unwrap();
+        let leftovers = ch.close_and_drain_remaining();
+        let preserved = preserve_accepted_steers(&mut full_queue, "sess-full", leftovers);
+        assert_eq!(preserved, vec!["accepted-steer-1", "accepted-steer-2"]);
+        assert_eq!(full_queue.len(), 10, "all 8 existing follow-ups + 2 accepted steers must be preserved");
+        assert_eq!(full_queue[0].steerable_prompt().as_deref(), Some("accepted-steer-1"));
+        assert_eq!(full_queue[1].steerable_prompt().as_deref(), Some("accepted-steer-2"));
+        assert_eq!(full_queue[2].steerable_prompt().as_deref(), Some("followup-1"));
+        assert_eq!(full_queue[9].steerable_prompt().as_deref(), Some("followup-8"));
+
+        // 7. Blocker 3: submit_steer returns SteerOutcome::Closed when turn channel is closed.
+        let mut peer = SessionPeer::None;
+        let mut closed_state = State::default();
+        let mut closed_out = Screen::new(Vec::<u8>::new(), false);
+        let outcome = submit_steer(
+            &mut closed_out,
+            &mut closed_state,
+            None,
+            &mut peer,
+            "fallback prompt".into(),
+            crate::engine::SteeringSource::Terminal,
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome, SteerOutcome::Closed);
+        assert!(closed_state.draft.is_empty(), "Closed fallback must not emit failure or mutate draft");
+
+        crate::voice_daemon::set_last_tts_stop_ms_for_test(0);
     }
 
 }

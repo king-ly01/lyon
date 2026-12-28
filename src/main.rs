@@ -2096,6 +2096,7 @@ async fn ask_turn(
                     | progress::Event::Thought(_)
                     | progress::Event::ToolStart { .. }
                     | progress::Event::ToolEnd { .. }
+                    | progress::Event::Steered { .. }
             ) {
                 progressed = true;
             }
@@ -2105,6 +2106,14 @@ async fn ask_turn(
                     // confirmed final answer instead, never the unconfirmed stream.
                     progress::Event::PollWarning => writeln!(io::stderr(), "{}", progress::poll_label()),
                     progress::Event::Checking => writeln!(io::stderr(), "{}", progress::checking_label()),
+                    progress::Event::Steered { text, mode, skipped_tools } => {
+                        let skip_note = if *skipped_tools > 0 {
+                            format!(", skipped={skipped_tools}")
+                        } else {
+                            String::new()
+                        };
+                        writeln!(io::stderr(), "[lyon] steered ({mode}{skip_note}): {}", clean(text))
+                    }
                     progress::Event::Delta(chunk) if live_text => {
                         let mut out = io::stdout().lock();
                         write!(out, "{}", clean(chunk)).and_then(|()| out.flush())
