@@ -575,7 +575,7 @@ async fn r39_delegate_verification_repairs_once_and_records_pass_and_fail() -> R
 async fn r39_manage_task_subagents_recovers_a_lost_run_once_and_audits_once() -> Result<()> {
     let mut fixture = Fixture::new();
     let id = fixture.store.create("recover").await?;
-    let ws = crate::platform::display_path(&fixture.store.directory().canonicalize().unwrap_or_else(|_| fixture.store.directory().to_path_buf()));
+    let ws = crate::platform::display_path(&fixture.root.canonicalize().unwrap_or_else(|_| fixture.root.clone()));
     let run = subagent_record::begin_run_in(
         fixture.store.directory(),
         &id,
