@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -336,6 +336,20 @@ fn build_trusted_launch_argv(
     }
 }
 
+/// Normalizes Windows verbatim (`\\?\` / `\\?\UNC\`) prefixes and path separators for reliable
+/// trusted-directory comparisons after `std::fs::canonicalize`.
+#[cfg(any(windows, test))]
+fn normalize_windows_dir(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    stripped.replace('/', r"\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
 fn is_trusted_interpreter_dir(parent: &Path) -> bool {
     let s = parent.to_string_lossy();
     #[cfg(unix)]
@@ -347,13 +361,33 @@ fn is_trusted_interpreter_dir(parent: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let lower = s.to_ascii_lowercase();
+        let lower = normalize_windows_dir(&s);
         lower == r"c:\windows\system32"
             || lower == r"c:\windows\syswow64"
             || lower.starts_with(r"c:\program files\python")
-            || lower.starts_with(r"c:\program files\nodejs")
-            || lower.starts_with(r"c:\program files\git\")
+            || lower == r"c:\program files\nodejs"
+            || lower.starts_with(r"c:\program files\nodejs\")
+            || lower == r"c:\program files\git\usr\bin"
+            || lower == r"c:\program files\git\bin"
     }
+}
+
+/// Validates the *canonical* executable filename (after symlink resolution) against approved
+/// interpreter identities so a symlink named `python3` pointing to `/usr/bin/cat` is rejected.
+fn is_approved_canonical_interpreter_name(canon_base: &str) -> bool {
+    let lower = canon_base.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "python" | "python3" | "python.exe" | "python3.exe" | "node" | "node.exe" | "sh" | "bash" | "dash"
+    ) {
+        return true;
+    }
+    // Versioned Python executables resolved from `/usr/bin/python3` (e.g. `python3.12`, `python3.14`, `python3.12.exe`).
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if let Some(rest) = stem.strip_prefix("python3.") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn is_executable_regular_file(path: &Path) -> bool {
@@ -366,7 +400,7 @@ fn is_executable_regular_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        (meta.permissions().mode() & 0o111) != 0 && (meta.permissions().mode() & 0o022) == 0
     }
     #[cfg(windows)]
     {
@@ -374,8 +408,34 @@ fn is_executable_regular_file(path: &Path) -> bool {
     }
 }
 
+fn validate_canonical_interpreter(canon: &Path) -> Result<PathBuf, PluginError> {
+    if !canon.parent().is_some_and(is_trusted_interpreter_dir) {
+        return Err(PluginError::Protocol(format!(
+            "plugin interpreter '{}' resolved outside trusted system directories",
+            canon.display()
+        )));
+    }
+    let canon_base = canon
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !is_approved_canonical_interpreter_name(&canon_base) {
+        return Err(PluginError::Protocol(format!(
+            "plugin interpreter '{}' resolved to unapproved canonical executable '{canon_base}'",
+            canon.display()
+        )));
+    }
+    if !is_executable_regular_file(canon) {
+        return Err(PluginError::Protocol(format!(
+            "plugin interpreter '{}' is not a safe executable regular file",
+            canon.display()
+        )));
+    }
+    Ok(canon.to_path_buf())
+}
+
 /// Resolves an interpreter strictly inside trusted system directories (NEVER consulting `PATH`),
-/// returning the canonical absolute executable path or failing closed.
+/// validating BOTH the requested name AND the canonical executable identity after symlink resolution.
 pub(crate) fn resolve_trusted_interpreter(program: &str) -> Result<PathBuf, PluginError> {
     const ALLOWED: &[&str] = &["python3", "python", "python.exe", "node", "node.exe", "sh", "bash"];
     let trimmed = program.trim();
@@ -408,10 +468,8 @@ pub(crate) fn resolve_trusted_interpreter(program: &str) -> Result<PathBuf, Plug
         for dir in search_dirs {
             let candidate = Path::new(dir).join(trimmed);
             if let Ok(canon) = std::fs::canonicalize(&candidate) {
-                if canon.parent().is_some_and(is_trusted_interpreter_dir)
-                    && is_executable_regular_file(&canon)
-                {
-                    return Ok(canon);
+                if let Ok(valid) = validate_canonical_interpreter(&canon) {
+                    return Ok(valid);
                 }
             }
         }
@@ -431,14 +489,7 @@ pub(crate) fn resolve_trusted_interpreter(program: &str) -> Result<PathBuf, Plug
     let canon = std::fs::canonicalize(p).map_err(|e| {
         PluginError::Protocol(format!("unresolvable plugin interpreter '{trimmed}': {e}"))
     })?;
-    if !canon.parent().is_some_and(is_trusted_interpreter_dir) || !is_executable_regular_file(&canon)
-    {
-        return Err(PluginError::Protocol(format!(
-            "plugin interpreter '{}' resolved outside trusted system directories",
-            canon.display()
-        )));
-    }
-    Ok(canon)
+    validate_canonical_interpreter(&canon)
 }
 
 // --------------------------------------------------------------------------- Windows Job Object
@@ -626,7 +677,7 @@ pub struct OutOfProcPluginHost {
     io: Mutex<Option<PluginIo>>,
     child: Mutex<Option<Child>>,
     #[cfg(unix)]
-    pgid: Option<u32>,
+    pgid: AtomicU32,
     #[cfg(windows)]
     job: Mutex<Option<WinJobGuard>>,
     next_id: AtomicU64,
@@ -716,7 +767,7 @@ impl OutOfProcPluginHost {
             io: Mutex::new(Some(PluginIo { stdin, stdout })),
             child: Mutex::new(Some(child)),
             #[cfg(unix)]
-            pgid,
+            pgid: AtomicU32::new(pgid.unwrap_or(0)),
             #[cfg(windows)]
             job: Mutex::new(job),
             next_id: AtomicU64::new(1),
@@ -729,8 +780,8 @@ impl OutOfProcPluginHost {
         match host.handshake(deadline).await {
             Ok(()) => Ok(host),
             Err(e) => {
-                let _ = host.force_kill_and_cleanup().await;
-                Err(e)
+                let cleanup_res = host.force_kill_and_cleanup().await;
+                Err(attach_cleanup_error(e, cleanup_res))
             }
         }
     }
@@ -770,6 +821,17 @@ impl OutOfProcPluginHost {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn armed_pgid(&self) -> Option<u32> {
+        let v = self.pgid.load(Ordering::Acquire);
+        (v != 0).then_some(v)
+    }
+
+    #[cfg(unix)]
+    fn disarm_pgid(&self) {
+        self.pgid.store(0, Ordering::Release);
+    }
+
     async fn force_kill_and_cleanup(&self) -> Result<(), PluginError> {
         self.closed.store(true, Ordering::SeqCst);
         let mut errors = Vec::new();
@@ -779,14 +841,28 @@ impl OutOfProcPluginHost {
                 errors.push(e.to_string());
             }
         }
+        let mut proc_cleanup_ok = true;
         if let Some(mut child) = self.child.lock().await.take() {
             #[cfg(unix)]
-            let pgid_opt = self.pgid;
+            let pgid_opt = self.armed_pgid();
             #[cfg(not(unix))]
             let pgid_opt: Option<u32> = None;
             if let Err(e) = kill_and_reap(&mut child, pgid_opt).await {
+                proc_cleanup_ok = false;
                 errors.push(e.to_string());
             }
+        } else {
+            #[cfg(unix)]
+            if let Some(pg) = self.armed_pgid() {
+                if let Err(e) = signal_pgid_kill(pg) {
+                    proc_cleanup_ok = false;
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        #[cfg(unix)]
+        if proc_cleanup_ok {
+            self.disarm_pgid();
         }
         self.io.lock().await.take();
         if let Some(handle) = self.stderr_task.lock().await.take() {
@@ -907,19 +983,25 @@ impl OutOfProcPluginHost {
 
         match timeout(deadline, tx_future).await {
             Err(_) => {
-                let _ = self.force_kill_and_cleanup().await;
+                let cleanup_res = self.force_kill_and_cleanup().await;
                 let stderr = self.stderr_snapshot().await;
-                Err(PluginError::Timeout(format!("{method} ({})", truncate(&stderr, 200))))
+                Err(attach_cleanup_error(
+                    PluginError::Timeout(format!("{method} ({})", truncate(&stderr, 200))),
+                    cleanup_res,
+                ))
             }
             Ok(Ok(Some(res))) => Ok(res),
             Ok(Ok(None)) => {
                 let (status, stderr) = self.exit_status_and_stderr().await;
-                let _ = self.force_kill_and_cleanup().await;
-                Err(PluginError::Crashed { status, stderr })
+                let cleanup_res = self.force_kill_and_cleanup().await;
+                Err(attach_cleanup_error(
+                    PluginError::Crashed { status, stderr },
+                    cleanup_res,
+                ))
             }
             Ok(Err(e)) => {
-                let _ = self.force_kill_and_cleanup().await;
-                Err(e)
+                let cleanup_res = self.force_kill_and_cleanup().await;
+                Err(attach_cleanup_error(e, cleanup_res))
             }
         }
     }
@@ -997,9 +1079,10 @@ impl OutOfProcPluginHost {
         let mut errors = Vec::new();
         let mut child_guard = self.child.lock().await;
         #[cfg(unix)]
-        let pgid_opt = self.pgid;
+        let pgid_opt = self.armed_pgid();
         #[cfg(not(unix))]
         let pgid_opt: Option<u32> = None;
+        let mut proc_cleanup_ok = true;
 
         if let Some(mut child) = child_guard.take() {
             let waited = timeout(Duration::from_millis(1_500), child.wait()).await;
@@ -1010,18 +1093,23 @@ impl OutOfProcPluginHost {
                     #[cfg(unix)]
                     if let Some(pg) = pgid_opt {
                         if let Err(e) = signal_pgid_kill(pg) {
+                            proc_cleanup_ok = false;
                             errors.push(e.to_string());
                         }
                     }
                 }
                 Ok(Err(e)) => {
+                    proc_cleanup_ok = false;
                     errors.push(format!("wait failed: {e}"));
                     if let Err(ke) = kill_and_reap(&mut child, pgid_opt).await {
                         errors.push(ke.to_string());
+                    } else {
+                        proc_cleanup_ok = true;
                     }
                 }
                 Err(_) => {
                     if let Err(ke) = kill_and_reap(&mut child, pgid_opt).await {
+                        proc_cleanup_ok = false;
                         errors.push(ke.to_string());
                     }
                 }
@@ -1030,9 +1118,14 @@ impl OutOfProcPluginHost {
             #[cfg(unix)]
             if let Some(pg) = pgid_opt {
                 if let Err(e) = signal_pgid_kill(pg) {
+                    proc_cleanup_ok = false;
                     errors.push(e.to_string());
                 }
             }
+        }
+        #[cfg(unix)]
+        if proc_cleanup_ok {
+            self.disarm_pgid();
         }
         drop(child_guard);
 
@@ -1067,12 +1160,31 @@ impl OutOfProcPluginHost {
     }
 }
 
+fn attach_cleanup_error(primary: PluginError, cleanup: Result<(), PluginError>) -> PluginError {
+    let Err(ce) = cleanup else {
+        return primary;
+    };
+    match primary {
+        PluginError::Timeout(msg) => PluginError::Timeout(format!("{msg}; cleanup failed: {ce}")),
+        PluginError::Protocol(msg) => PluginError::Protocol(format!("{msg}; cleanup failed: {ce}")),
+        PluginError::Io(msg) => PluginError::Io(format!("{msg}; cleanup failed: {ce}")),
+        PluginError::Crashed { status, stderr } => PluginError::Crashed {
+            status,
+            stderr: format!("{stderr}; cleanup failed: {ce}"),
+        },
+        other => PluginError::Cleanup(format!("{other}; cleanup failed: {ce}")),
+    }
+}
+
 impl Drop for OutOfProcPluginHost {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
         #[cfg(unix)]
-        if let Some(pg) = self.pgid {
-            let _ = signal_pgid_kill(pg);
+        {
+            let pg = self.pgid.swap(0, Ordering::AcqRel);
+            if pg != 0 {
+                let _ = signal_pgid_kill(pg);
+            }
         }
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(child) = guard.as_mut() {
@@ -1325,7 +1437,9 @@ for line in sys.stdin:
         }
         let hook = host.invoke_hook("hooks/on_steer", json!({"text": "pivot"}), 5_000).await.unwrap();
         assert_eq!(hook["steered"], true);
+        assert!(host.armed_pgid().is_some(), "pgid should be armed while plugin is live");
         host.shutdown().await.unwrap();
+        assert!(host.armed_pgid().is_none(), "pgid must be disarmed after confirmed cleanup so Drop cannot signal a reused pgid");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1432,6 +1546,71 @@ for line in sys.stdin:
         }
         assert!(dead, "grandchild pid {gpid} survived normal leader exit!");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn canonical_interpreter_rejects_symlink_to_non_interpreter_and_normalizes_win_verbatim() {
+        // Direct canonical check rejects non-interpreter executables inside /usr/bin
+        assert!(!is_approved_canonical_interpreter_name("cat"));
+        assert!(is_approved_canonical_interpreter_name("python3.14"));
+        assert!(is_approved_canonical_interpreter_name("bash"));
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "lyon-pr-symcat-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake_py = dir.join("python3");
+            let cat_target = if Path::new("/usr/bin/cat").exists() {
+                Path::new("/usr/bin/cat")
+            } else {
+                Path::new("/bin/cat")
+            };
+            std::os::unix::fs::symlink(cat_target, &fake_py).unwrap();
+            assert!(
+                resolve_trusted_interpreter(&fake_py.to_string_lossy()).is_err(),
+                "symlink named python3 -> cat must be rejected"
+            );
+            assert!(
+                validate_canonical_interpreter(&std::fs::canonicalize(cat_target).unwrap()).is_err(),
+                "canonical /usr/bin/cat must be rejected even inside trusted dir"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Windows \\?\ verbatim prefix normalization
+        assert_eq!(
+            normalize_windows_dir(r"\\?\C:\Program Files\Python312\"),
+            r"c:\program files\python312"
+        );
+        assert_eq!(
+            normalize_windows_dir(r"\\?\C:\Windows\System32"),
+            r"c:\windows\system32"
+        );
+        assert_eq!(
+            normalize_windows_dir(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+    }
+
+    #[test]
+    fn attach_cleanup_error_preserves_both_primary_and_cleanup_diagnostics() {
+        let primary = PluginError::Timeout("initialize (hung)".into());
+        let cleanup_err = Err(PluginError::Cleanup("remove staging failed".into()));
+        let combined = attach_cleanup_error(primary, cleanup_err);
+        let msg = combined.to_string();
+        assert!(msg.contains("initialize (hung)"), "lost primary error: {msg}");
+        assert!(msg.contains("remove staging failed"), "lost cleanup error: {msg}");
+
+        let ok = attach_cleanup_error(PluginError::Protocol("bad frame".into()), Ok(()));
+        assert_eq!(ok, PluginError::Protocol("bad frame".into()));
     }
 
 }
