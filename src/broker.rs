@@ -339,6 +339,9 @@ struct HostSnapshot {
     /// Latest subagent roster of the running turn; replaced in place rather than appended
     /// to the ring so an attaching client replays only the current state.
     latest_subagents: Option<WireEvent>,
+    /// Latest live task checklist snapshot of the running turn; replayed on attach
+    /// even if >256 progress events evicted the ring (PLAN-DOCK-01).
+    latest_tasks: Option<WireEvent>,
     turn_events: VecDeque<(u64, WireEvent)>,
 }
 
@@ -507,15 +510,34 @@ impl SessionHost {
                     snap.status = status.clone();
                     snap.queued = *queued;
                     snap.busy = *busy;
+                    // `busy: false` is the idle boundary the host publishes when no turn
+                    // follows; a finished checklist must not replay after it.
+                    if !*busy {
+                        snap.latest_tasks = None;
+                    }
                 }
                 WireEvent::Prompt { .. } => {
-                    snap.turn_events.clear();
+                    // A prompt is published when it is enqueued, not when it starts
+                    // (PLAN-DOCK-01). While a turn is running it is a queued follow-up:
+                    // the running turn's checklist and ring stay replayable for a peer
+                    // attaching now. An idle host is at a real turn boundary, so the
+                    // new prompt opens a fresh turn and retires whatever came before.
+                    if !snap.busy {
+                        snap.latest_tasks = None;
+                        snap.turn_events.clear();
+                    }
+                    if snap.turn_events.len() >= RING_LIMIT {
+                        snap.turn_events.pop_front();
+                    }
                     snap.turn_events.push_back((seq, event.clone()));
                 }
                 WireEvent::Subagents { .. } => {
                     // Track the latest subagent roster separately from the bounded 256-event
                     // turn_events ring so heavy progress traffic cannot evict it before attach.
                     snap.latest_subagents = Some(event.clone());
+                }
+                WireEvent::Progress(Event::TasksUpdated { .. }) => {
+                    snap.latest_tasks = Some(event.clone());
                 }
                 WireEvent::TurnDone => {
                     snap.busy = false;
@@ -524,6 +546,7 @@ impl SessionHost {
                     snap.pending_approval = None;
                     snap.pending_question = None;
                     snap.latest_subagents = None;
+                    snap.latest_tasks = None;
                     snap.turn_events.clear();
                 }
                 WireEvent::ApprovalRequested { .. } => {
@@ -894,6 +917,9 @@ async fn events_handler(
         ));
         list.extend(snap.turn_events.iter().cloned());
         if let Some(event) = &snap.latest_subagents {
+            list.push((0, event.clone()));
+        }
+        if let Some(event) = &snap.latest_tasks {
             list.push((0, event.clone()));
         }
         if let Some(event) = &snap.pending_approval {
@@ -1807,6 +1833,213 @@ mod tests {
         }
         assert!(saw_subagents, "newly attached peer did not receive replayed latest_subagents after >256 events");
         drop(client);
+        drop(host);
+        let _ = std::fs::remove_file(&desc_path);
+    }
+
+    #[test]
+    fn latest_tasks_replayed_after_ring_eviction() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let sid = format!("test-tasks-replay-{}", std::process::id());
+        let host = SessionHost::start(&sid, rt.handle()).unwrap();
+        // A real busy turn: the host publishes State{busy:true} when the job starts.
+        host.publish(WireEvent::State {
+            status: "working".into(),
+            queued: 0,
+            busy: true,
+        });
+        let tasks = vec![
+            json!({"text": "audit dock", "status": "completed"}),
+            json!({"text": "verify reconnect", "status": "in_progress"}),
+        ];
+        host.publish(WireEvent::Progress(Event::TasksUpdated {
+            tasks: tasks.clone(),
+            done: 1,
+        }));
+        for i in 0..300 {
+            host.publish(WireEvent::Line { text: format!("line {i}") });
+        }
+        // Attach a brand-new peer AFTER >256 events evicted the ring; replay must still
+        // deliver the busy State and the live TasksUpdated that the attached dock renders.
+        let desc_path = descriptor_path(&sid).unwrap();
+        let mut client = SessionClient::try_attach(&sid, rt.handle()).unwrap();
+        let mut got: Vec<WireEvent> = Vec::new();
+        for _ in 0..60 {
+            while let Some(ev) = client.try_recv() {
+                got.push(ev);
+            }
+            if got.iter().any(|ev| matches!(ev, WireEvent::Progress(Event::TasksUpdated { .. }))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            matches!(got.first(), Some(WireEvent::State { busy: true, .. })),
+            "attach replay did not open with the busy State of the running turn: {got:?}"
+        );
+        // The 256-line ring evicted the original TasksUpdated; the retained live copy
+        // replays once, after the ring, so an attached dock renders the running checklist.
+        assert_eq!(got.len(), 1 + RING_LIMIT + 1, "State + 256 ring events + live TasksUpdated: {} events", got.len());
+        assert_eq!(
+            got.iter().filter(|ev| matches!(ev, WireEvent::Progress(Event::TasksUpdated { .. }))).count(),
+            1,
+            "{got:?}"
+        );
+        match got.last() {
+            Some(WireEvent::Progress(Event::TasksUpdated { tasks: got_tasks, done })) => {
+                assert_eq!(got_tasks, &tasks, "replayed checklist differs from the live one");
+                assert_eq!(*done, 1);
+            }
+            other => panic!("live TasksUpdated must be the last replayed event, got {other:?}"),
+        }
+        assert!(
+            got[1..got.len() - 1].iter().all(|ev| matches!(ev, WireEvent::Line { .. })),
+            "ring events between State and the live checklist are not the published lines: {got:?}"
+        );
+        drop(client);
+        drop(host);
+        let _ = std::fs::remove_file(&desc_path);
+    }
+
+    /// PLAN-DOCK-01: a prompt is published when *enqueued*. Queuing a follow-up while a
+    /// turn runs must not destroy the running turn's replayable checklist; the actual
+    /// turn boundary (TurnDone / idle State) must. Drives the real host + attach path.
+    #[test]
+    fn queued_prompt_keeps_running_turn_checklist_until_turn_done() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let sid = format!("test-tasks-queued-{}", std::process::id());
+        let host = SessionHost::start(&sid, rt.handle()).unwrap();
+        let desc_path = descriptor_path(&sid).unwrap();
+        let tasks = |texts: &[(&str, &str)]| {
+            texts
+                .iter()
+                .map(|(text, status)| json!({"text": text, "status": status}))
+                .collect::<Vec<_>>()
+        };
+        let turn_a = tasks(&[("audit layout", "completed"), ("verify dock", "in_progress")]);
+
+        // Drain everything an attach replays and return the events in order. Replay is
+        // one batch on a local socket; two consecutive empty polls mean it is complete.
+        let attach = |sid: &str| -> Vec<WireEvent> {
+            let mut client = SessionClient::try_attach(sid, rt.handle()).unwrap();
+            let mut got = Vec::new();
+            let mut idle_polls = 0;
+            for _ in 0..60 {
+                let mut any = false;
+                while let Some(ev) = client.try_recv() {
+                    got.push(ev);
+                    any = true;
+                }
+                idle_polls = if any { 0 } else { idle_polls + 1 };
+                if !got.is_empty() && idle_polls >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            drop(client);
+            got
+        };
+        let checklist = |events: &[WireEvent]| -> Option<(Vec<serde_json::Value>, usize)> {
+            events.iter().find_map(|ev| match ev {
+                WireEvent::Progress(Event::TasksUpdated { tasks, done }) => Some((tasks.clone(), *done)),
+                _ => None,
+            })
+        };
+        let busy_state = |events: &[WireEvent]| -> Option<bool> {
+            events.iter().find_map(|ev| match ev {
+                WireEvent::State { busy, .. } => Some(*busy),
+                _ => None,
+            })
+        };
+
+        // Turn A starts and publishes two consecutive checklists before any peer attaches;
+        // only the latest snapshot must survive for replay.
+        let turn_a_initial = tasks(&[("audit layout", "in_progress"), ("verify dock", "pending")]);
+        host.publish(WireEvent::State { status: "working".into(), queued: 0, busy: true });
+        host.publish(WireEvent::Progress(Event::TasksUpdated { tasks: turn_a_initial, done: 0 }));
+        host.publish(WireEvent::Progress(Event::TasksUpdated { tasks: turn_a.clone(), done: 1 }));
+        host.publish(WireEvent::Line { text: "A: first output".into() });
+
+        // Prompt B is enqueued while A is still running: the host is busy and queued=1.
+        host.publish(WireEvent::Prompt { text: "B follow-up".into() });
+        host.publish(WireEvent::State { status: "working".into(), queued: 1, busy: true });
+
+        // Attach mid-turn: exactly one checklist (the latest, not turn_a_initial) and ring replay, plus B queued.
+        let mid = attach(&sid);
+        assert_eq!(busy_state(&mid), Some(true), "peer did not attach into the running turn: {mid:?}");
+        let mid_updates: Vec<_> = mid.iter().filter_map(|ev| match ev {
+            WireEvent::Progress(Event::TasksUpdated { tasks, done }) => Some((tasks.clone(), *done)),
+            _ => None,
+        }).collect();
+        assert_eq!(mid_updates, vec![(turn_a.clone(), 1)], "expected only latest checklist on first attach: {mid:?}");
+        assert!(
+            mid.iter().any(|ev| matches!(ev, WireEvent::Line { text } if text == "A: first output")),
+            "queued prompt B destroyed turn A's ring: {mid:?}"
+        );
+        assert!(
+            mid.iter().any(|ev| matches!(ev, WireEvent::Prompt { text } if text == "B follow-up")),
+            "queued prompt B itself is not replayed: {mid:?}"
+        );
+
+        // Same turn, checklist advances: a fresh peer must see exactly one TasksUpdated,
+        // the replacement, never the earlier snapshot alongside it.
+        let turn_a_late = tasks(&[("audit layout", "completed"), ("verify dock", "completed"), ("ship it", "in_progress")]);
+        host.publish(WireEvent::Progress(Event::TasksUpdated { tasks: turn_a_late.clone(), done: 2 }));
+        let mid_late = attach(&sid);
+        assert_eq!(busy_state(&mid_late), Some(true), "still the same busy turn: {mid_late:?}");
+        let task_updates: Vec<_> = mid_late
+            .iter()
+            .filter_map(|ev| match ev {
+                WireEvent::Progress(Event::TasksUpdated { tasks, done }) => Some((tasks.clone(), *done)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(task_updates.len(), 1, "expected exactly one replayed TasksUpdated, got {}: {mid_late:?}", task_updates.len());
+        assert_eq!(
+            task_updates.first(),
+            Some(&(turn_a_late.clone(), 2)),
+            "replayed checklist is not the replacement of turn A's advanced checklist: {mid_late:?}"
+        );
+
+        // Turn A finishes: this is the real turn boundary. The checklist retires even
+        // though B is still queued and will start next.
+        host.publish(WireEvent::TurnDone);
+        host.publish(WireEvent::State { status: "working".into(), queued: 1, busy: true });
+        let after = attach(&sid);
+        assert_eq!(busy_state(&after), Some(true), "B should be starting: {after:?}");
+        assert_eq!(checklist(&after), None, "turn A's checklist replayed after TurnDone: {after:?}");
+        assert!(
+            !after.iter().any(|ev| matches!(ev, WireEvent::Line { text } if text == "A: first output")),
+            "turn A's ring replayed after TurnDone: {after:?}"
+        );
+
+        // B runs and publishes its own, different checklist; attach sees only B's.
+        let turn_b = tasks(&[("run regressions", "pending")]);
+        host.publish(WireEvent::Progress(Event::TasksUpdated { tasks: turn_b.clone(), done: 0 }));
+        let during_b = attach(&sid);
+        assert_eq!(checklist(&during_b), Some((turn_b.clone(), 0)), "{during_b:?}");
+
+        // B finishes with nothing queued: the host goes idle and nothing replays.
+        host.publish(WireEvent::TurnDone);
+        host.publish(WireEvent::State { status: String::new(), queued: 0, busy: false });
+        let idle = attach(&sid);
+        assert_eq!(busy_state(&idle), Some(false), "{idle:?}");
+        assert_eq!(checklist(&idle), None, "finished checklist replayed to an idle attach: {idle:?}");
+
+        // A prompt against an idle host opens a new turn: anything before is retired.
+        host.publish(WireEvent::Progress(Event::TasksUpdated { tasks: turn_b.clone(), done: 1 }));
+        host.publish(WireEvent::Prompt { text: "C new task".into() });
+        let fresh = attach(&sid);
+        assert_eq!(checklist(&fresh), None, "idle prompt did not open a fresh turn: {fresh:?}");
+
         drop(host);
         let _ = std::fs::remove_file(&desc_path);
     }

@@ -3952,6 +3952,78 @@ mod tests {
                     "failed edits write nothing"
                 );
             }
+            "effort_model" => {
+                // Per-model reasoning effort: public edit -> on-disk `model_efforts` ->
+                // read back through the real loader for that model only.
+                prepare(openai, "https://api.openai.com/v1", "sk-effort-model")
+                    .unwrap()
+                    .save("gpt-4o")
+                    .unwrap();
+                assert!(contents()["profiles"]["openai"].get("model_efforts").is_none());
+                let before = std::fs::read(&config).unwrap();
+                assert_eq!(
+                    set_model_effort(Some("missing"), Some("gpt-5"), Effort::Low)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "profile not found"
+                );
+                assert_eq!(
+                    set_model_effort(Some("bad name"), Some("gpt-5"), Effort::Low)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "invalid profile name"
+                );
+                assert_eq!(
+                    set_model_effort(Some("openai"), Some("\u{1b}"), Effort::Low)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "model must be nonempty printable text"
+                );
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    before,
+                    "the rejected edits above wrote nothing"
+                );
+                set_model_effort(Some("openai"), Some("gpt-5"), Effort::Minimal).unwrap();
+                assert_eq!(contents()["profiles"]["openai"]["model_efforts"]["gpt-5"], "minimal");
+                assert!(
+                    contents()["profiles"]["openai"].get("effort").is_none(),
+                    "per-model edit must not touch the profile default"
+                );
+                set_effort(Some("openai"), Effort::Medium).unwrap();
+                assert_eq!(contents()["profiles"]["openai"]["effort"], "medium");
+                assert_eq!(
+                    contents()["profiles"]["openai"]["model_efforts"]["gpt-5"],
+                    "minimal",
+                    "profile edit must keep model overrides"
+                );
+                let by_model = resolve_spec("openai/gpt-5", None).unwrap();
+                assert_eq!(by_model.profile.as_deref(), Some("openai"));
+                assert_eq!(
+                    by_model.effort,
+                    Effort::Minimal,
+                    "per-model setting must win over the profile default"
+                );
+                let other = resolve_spec("openai/gpt-4o", None).unwrap();
+                assert_eq!(
+                    other.effort,
+                    Effort::Medium,
+                    "another model falls back to the profile default"
+                );
+                set_model_effort(Some("openai"), None, Effort::Low).unwrap();
+                assert_eq!(contents()["profiles"]["openai"]["effort"], "low");
+                assert_eq!(contents()["profiles"]["openai"]["model_efforts"]["gpt-5"], "minimal");
+                // Only Unix has mode bits to keep private.
+                #[cfg(unix)]
+                {
+                    let mode =
+                        |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode(&config), 0o600);
+                }
+            }
             _ => panic!("unknown case"),
         }
     }
@@ -3974,6 +4046,7 @@ mod tests {
             "links",
             "no_writes",
             "effort",
+            "effort_model",
         ] {
             let home = root.join(case);
             std::fs::create_dir_all(&home).unwrap();

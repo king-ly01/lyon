@@ -680,11 +680,12 @@ pub fn skill_list(root: &Tools) -> Vec<Skill> {
         .map(|found| found.skill)
         .collect();
     let mut seen: HashSet<String> = skills.iter().map(|s| s.name.clone()).collect();
+    let lang = crate::i18n::current();
     for (name, desc, _) in BUILTIN_SKILLS {
         if seen.insert(name.to_owned()) {
             skills.push(Skill {
                 name: name.to_owned(),
-                description: desc.to_owned(),
+                description: localized_builtin_skill_desc(name, desc, lang).to_owned(),
                 location: format!("builtin/{name}/SKILL.md"),
                 global: true,
                 dir: name.to_owned(),
@@ -949,17 +950,74 @@ fn skills_with(root: &Tools, global: Option<&Path>) -> String {
 }
 
 fn skills_with_dirs(root: &Tools, global_dirs: &[PathBuf]) -> String {
+    skills_with_dirs_for_lang(root, global_dirs, crate::i18n::current())
+}
+
+/// The English description of a Lyon-native built-in skill. Only names in
+/// [`BUILTIN_SKILLS`] reach this table; a filesystem skill that merely shares the name
+/// keeps the description its own `SKILL.md` declares.
+fn builtin_skill_desc_en(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "code-review" => "Systematic code review for correctness, edge cases, security, and performance regressions",
+        "systematic-debugging" => "Systematic debugging: reproduce, bisect to the root cause, minimal fix, and regression test",
+        "plan" => "Architecture planning for complex tasks: survey the blast radius, list actionable steps and acceptance criteria, then land them in order",
+        "refactor" => "Safe refactoring: remove duplication and reduce complexity with zero change to external behavior",
+        "test-suite" => "Fill in high-value unit tests, boundary and concurrency-race tests, and real end-to-end regressions",
+        "office-documents" => "Script-free DOCX / XLSX (with live formulas) / PPTX creation with rendered layout verification",
+        "3d-modeling-verify" => "Parametric 3D modeling (STL/OBJ/3MF): dimension checks, manifold validation, and multi-view shaded renders",
+        "browser-automation" => "Headless Chromium: real page interaction, CSS layout locating, and end-to-end visual verification",
+        "skill-creator" => "Create, install, and immediately enable custom SKILL.md files in Lyon global or project directories",
+        _ => return None,
+    })
+}
+
+/// The description a `/skills` listing shows for a Lyon built-in. Chinese locales keep
+/// the source text; every other locale gets the English row, falling back to the source
+/// when a built-in has none yet. Non-built-in skills never pass through here: their
+/// description is whatever their `SKILL.md` says.
+fn localized_builtin_skill_desc<'a>(name: &str, default_desc: &'a str, lang: crate::i18n::Lang) -> &'a str {
+    if matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw) {
+        return default_desc;
+    }
+    builtin_skill_desc_en(name).unwrap_or(default_desc)
+}
+
+fn skills_with_dirs_for_lang(root: &Tools, global_dirs: &[PathBuf], lang: crate::i18n::Lang) -> String {
+    let is_zh = matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw);
     let catalog = catalog_dirs(root, global_dirs);
     if catalog.is_empty() {
-        return "未找到 SKILL.md".into();
+        return if is_zh {
+            "未找到 SKILL.md".into()
+        } else {
+            "No SKILL.md found".into()
+        };
     }
-    let mut lines = vec![format!("技能 {} 项", catalog.len())];
+    let header = if is_zh {
+        format!("技能 {} 项", catalog.len())
+    } else {
+        format!("Skills ({})", catalog.len())
+    };
+    let mut lines = vec![header];
     for skill in &catalog {
+        // A project or global SKILL.md that shadows a built-in name describes itself;
+        // only entries Lyon itself synthesized (`builtin/<name>/SKILL.md`) localize.
+        let desc = if skill.is_builtin() {
+            localized_builtin_skill_desc(&skill.name, &skill.description, lang)
+        } else {
+            skill.description.as_str()
+        };
+        let scope = if is_zh {
+            if skill.global { "全局" } else { "项目" }
+        } else if skill.global {
+            "global"
+        } else {
+            "project"
+        };
         lines.push(format!(
             "{} · {} · {} {}",
             skill.name,
-            skill.description,
-            if skill.global { "全局" } else { "项目" },
+            desc,
+            scope,
             skill.location
         ));
     }
@@ -3273,4 +3331,217 @@ fn batch45_front_bom() {
         frontmatter("\u{feff}---\nname: Hello\n---\n").0.as_deref(),
         Some("Hello")
     );
+
+}
+
+#[cfg(test)]
+#[test]
+fn ui13_skills_listing_localizes_for_english() {
+    let tmp = std::env::temp_dir().join(format!("lyon-ui13-skills-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let demo = tmp.join(".lyon/skills/demo-skill");
+    std::fs::create_dir_all(&demo).unwrap();
+    std::fs::write(
+        demo.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    let tools = Tools::new(&tmp, false, false).unwrap();
+    // `/skills` text listing: English header and scope, project description verbatim.
+    let en = skills_with_dirs_for_lang(&tools, &[], crate::i18n::Lang::En);
+    assert_eq!(en, "Skills (1)\ndemo-skill · Demo skill · project .lyon/skills/demo-skill/SKILL.md", "{en}");
+    // `/skills` catalog (skill_list): every native built-in carries an English row.
+    let list: Vec<Skill> = {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        skill_list(&tools)
+    };
+    // Deterministic on a developer machine: the only extra rows are the filesystem skills
+    // under this process's global skill directories. A filesystem skill that shadows a
+    // built-in's name keeps its own row and description; the rest of the built-ins are
+    // appended verbatim from the English table.
+    let globals = catalog_with_budget_dirs(&tools, &global_skill_dirs(), usize::MAX);
+    for g in &globals {
+        assert!(!g.skill.is_builtin(), "global filesystem skill marked built-in: {}", g.skill.name);
+    }
+    let shadowed: Vec<&str> = BUILTIN_SKILLS.iter().map(|(n, _, _)| *n).filter(|n| globals.iter().any(|g| g.skill.name == *n)).collect();
+    // `globals` here is the full filesystem catalog (project demo + global dirs), so the
+    // catalog is exactly those rows plus every unshadowed built-in.
+    assert!(globals.iter().any(|g| g.skill.name == "demo-skill"), "project demo skill missing from the filesystem catalog");
+    assert_eq!(list.len(), globals.len() + (BUILTIN_SKILLS.len() - shadowed.len()), "filesystem skills + unshadowed built-ins (shadowed: {shadowed:?})");
+    for g in &globals {
+        let row = list.iter().find(|s| s.name == g.skill.name && !s.is_builtin()).unwrap_or_else(|| panic!("filesystem skill {} dropped", g.skill.name));
+        assert_eq!(row.description, g.skill.description, "{}: filesystem description was rewritten", g.skill.name);
+    }
+    for (name, zh_desc, _) in BUILTIN_SKILLS {
+        let skill = list.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("built-in {name} missing"));
+        let expected = if shadowed.contains(&name) {
+            &globals.iter().find(|g| g.skill.name == name).unwrap().skill.description
+        } else {
+            assert!(skill.is_builtin(), "{name} is not marked built-in: {:?}", skill.location);
+            builtin_skill_desc_en(name).unwrap_or_else(|| panic!("no English description for built-in {name}"))
+        };
+        assert_eq!(skill.description, expected, "{name}");
+        if !shadowed.contains(&name) {
+            assert_ne!(skill.description, zh_desc, "{name} kept its Chinese description in an English UI");
+            assert!(!skill.description.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{name} still shows Chinese text");
+        }
+    }
+    assert_eq!(list[0].name, "demo-skill", "project skill sorts first");
+    assert_eq!(list[0].description, "Demo skill");
+    // Chinese locales are byte-identical to the source table.
+    let zh = skills_with_dirs_for_lang(&tools, &[], crate::i18n::Lang::ZhCn);
+    assert_eq!(zh, "技能 1 项\ndemo-skill · Demo skill · 项目 .lyon/skills/demo-skill/SKILL.md", "{zh}");
+    let zh_list: Vec<Skill> = {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::ZhCn);
+        skill_list(&tools)
+    };
+    for (name, zh_desc, _) in BUILTIN_SKILLS {
+        let row = &zh_list.iter().find(|s| s.name == name).unwrap().description;
+        if shadowed.contains(&name) {
+            // A shadowing filesystem skill keeps its own description even in Chinese.
+            assert_eq!(row, &globals.iter().find(|g| g.skill.name == name).unwrap().skill.description, "zh-CN/{name}");
+            assert_ne!(row, zh_desc, "zh-CN/{name}: built-in text substituted for a filesystem skill");
+        } else {
+            assert_eq!(row, zh_desc, "zh-CN/{name}");
+        }
+    }
+    // Every other locale shows the English row rather than the Chinese source, and a
+    // shadowing filesystem skill is still shown with its own description.
+    for lang in crate::i18n::ALL {
+        if matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw) {
+            continue;
+        }
+        let list: Vec<Skill> = {
+            let _guard = crate::i18n::scoped(lang);
+            skill_list(&tools)
+        };
+        for (name, zh_desc, _) in BUILTIN_SKILLS {
+            let desc = &list.iter().find(|s| s.name == name).unwrap().description;
+            if shadowed.contains(&name) {
+                assert_eq!(desc, &globals.iter().find(|g| g.skill.name == name).unwrap().skill.description, "{lang:?}/{name}: filesystem description rewritten");
+            } else {
+                assert_eq!(desc, &builtin_skill_desc_en(name).unwrap(), "{lang:?}/{name}");
+                assert_ne!(desc, zh_desc, "{lang:?}/{name}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A filesystem `SKILL.md` that shadows a built-in name describes itself in both the
+/// `/skills` text listing and the `/skills` catalog, from the project directory and from
+/// a global directory alike; Lyon's built-in description is never substituted for it,
+/// and a project override outranks a same-name global one.
+#[cfg(test)]
+#[test]
+fn ui13_same_name_project_override_keeps_its_own_description() {
+    const PROJECT_OVERRIDES: [&str; 5] = ["code-review", "systematic-debugging", "refactor", "test-suite", "skill-creator"];
+    // Built-in names shadowed only from a *global* skill directory (never by the project).
+    const GLOBAL_OVERRIDES: [&str; 1] = ["plan"];
+    let tmp = std::env::temp_dir().join(format!("lyon-ui13-override-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let global = tmp.join("global-skills");
+    for name in PROJECT_OVERRIDES {
+        let dir = tmp.join(".lyon/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Workspace review rule for {name}\n---\nbody\n"),
+        )
+        .unwrap();
+    }
+    for name in GLOBAL_OVERRIDES {
+        std::fs::create_dir_all(global.join(name)).unwrap();
+        std::fs::write(
+            global.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Team-wide planning rule for {name}\n---\nbody\n"),
+        )
+        .unwrap();
+    }
+    // A same-name global copy of a project override must lose to the project, and an
+    // unrelated global skill must still be listed.
+    std::fs::create_dir_all(global.join("code-review")).unwrap();
+    std::fs::write(
+        global.join("code-review/SKILL.md"),
+        "---\nname: code-review\ndescription: Losing global copy\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(global.join("office-review")).unwrap();
+    std::fs::write(
+        global.join("office-review/SKILL.md"),
+        "---\nname: office-review\ndescription: Office review checklist\n---\nbody\n",
+    )
+    .unwrap();
+    let tools = Tools::new(&tmp, false, false).unwrap();
+    let global_dir = std::fs::canonicalize(&global).unwrap();
+    let global_dirs = vec![global_dir.clone()];
+    let global_prefix = format!("{}/", crate::platform::display_path(&global_dir));
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::ZhCn] {
+        let is_zh = matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw);
+        let (scope, gscope, header) = if is_zh { ("项目", "全局", "技能 7 项") } else { ("project", "global", "Skills (7)") };
+        // Project-only view: the five project overrides keep their own descriptions.
+        let list: Vec<Skill> = {
+            let _guard = crate::i18n::scoped(lang);
+            skill_list(&tools)
+        };
+        for name in PROJECT_OVERRIDES {
+            let skill = list.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{lang:?}/{name} missing"));
+            assert!(!skill.is_builtin(), "{lang:?}/{name} override misreported as built-in: {:?}", skill.location);
+            assert_eq!(skill.description, format!("Workspace review rule for {name}"), "{lang:?}/{name}");
+            assert_eq!(skill.location, format!(".lyon/skills/{name}/SKILL.md"));
+            if let Some(builtin) = builtin_skill_desc_en(name) {
+                assert_ne!(skill.description, builtin, "{lang:?}/{name} shows the built-in description");
+            }
+        }
+        let text = skills_with_dirs_for_lang(&tools, &[], lang);
+        for name in PROJECT_OVERRIDES {
+            assert!(
+                text.contains(&format!("{name} · Workspace review rule for {name} · {scope} .lyon/skills/{name}/SKILL.md")),
+                "{lang:?}: override {name} lost its own description:\n{text}"
+            );
+        }
+        assert!(text.starts_with(if is_zh { "技能 5 项" } else { "Skills (5)" }), "{lang:?}: {text}");
+        // With the global directory: `plan` is shadowed globally, keeps its own description,
+        // is flagged global and is never localized to the built-in row.
+        let text = skills_with_dirs_for_lang(&tools, &global_dirs, lang);
+        assert!(
+            text.contains(&format!("plan · Team-wide planning rule for plan · {gscope} {global_prefix}plan/SKILL.md")),
+            "{lang:?}: global override lost its own description:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("code-review · Workspace review rule for code-review · {scope} .lyon/skills/code-review/SKILL.md")),
+            "{lang:?}: project override must outrank the same-name global copy:\n{text}"
+        );
+        assert!(!text.contains("Losing global copy"), "{lang:?}: losing global copy leaked into the listing:\n{text}");
+        assert!(
+            text.contains(&format!("office-review · Office review checklist · {gscope} {global_prefix}office-review/SKILL.md")),
+            "{lang:?}: unrelated global skill missing from the listing:\n{text}"
+        );
+        assert!(text.starts_with(header), "{lang:?}: {text}");
+    }
+    // The catalog agrees: both override kinds are filesystem skills, never built-ins, and
+    // carry their source so `/skills` can label project vs global.
+    let catalog = catalog_with_budget_dirs(&tools, &global_dirs, usize::MAX);
+    for (name, global, desc) in [
+        ("plan", true, "Team-wide planning rule for plan"),
+        ("code-review", false, "Workspace review rule for code-review"),
+        ("skill-creator", false, "Workspace review rule for skill-creator"),
+    ] {
+        let found = catalog.iter().find(|f| f.skill.name == name).unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(found.skill.description, desc, "{name}: {:?}", found.skill);
+        assert!(!found.skill.is_builtin(), "{name} misreported as built-in: {:?}", found.skill.location);
+        assert_eq!(found.skill.global, global, "{name}: {:?}", found.skill);
+        assert_eq!(
+            matches!(found.source, SkillSource::Global(_)),
+            global,
+            "{name}: {:?}",
+            found.source
+        );
+    }
+    // A shadowed built-in also wins over the embedded body in load_skill.
+    assert!(
+        load_skill(&tools, "code-review").unwrap().contains("Workspace review rule for code-review"),
+        "load_skill preferred the built-in over the project override"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
