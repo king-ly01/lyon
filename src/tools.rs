@@ -1712,7 +1712,7 @@ impl Tools {
         platform::own_group(&mut command);
         command.kill_on_drop(true);
         let mut child = command.spawn()?;
-        let mut group = platform::Group::of(&child).ok_or("missing child PID")?;
+        let mut group = contain_child(&mut child, platform::Group::of).await?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         #[cfg(unix)]
@@ -2710,11 +2710,16 @@ async fn drain_bounded_read(
         return Ok(capture(decode_shell_bytes(&head)));
     }
     let omitted = total.saturating_sub(head.len() + tail.len());
-    let mut out = decode_shell_bytes(&head);
+    // Only the retention boundaries were cut: the head ends mid-stream and the tail
+    // starts there, so a character split by them is trimmed and nothing else is.
+    let mut out = decode_cut_shell_bytes(&head, Cut { start: false, end: true });
     out.push_str(&format!(
         "\n... [output truncated: {omitted} bytes omitted; total {total} bytes] ...\n"
     ));
-    out.push_str(&decode_shell_bytes(tail.make_contiguous()));
+    out.push_str(&decode_cut_shell_bytes(
+        tail.make_contiguous(),
+        Cut { start: true, end: false },
+    ));
     Ok(capture(out))
 }
 
@@ -2734,25 +2739,189 @@ async fn shell_keeps_output_when_a_descendant_holds_the_pipe_open() {
     assert_eq!(output.text, "launched");
 }
 
+/// How long a child whose containment failed may take to end before the cleanup error is
+/// reported. The child also carries kill-on-drop, so a child outliving this stays killed.
+const CONTAINMENT_CLEANUP: Duration = Duration::from_secs(5);
+
+async fn contain_child(
+    child: &mut tokio::process::Child,
+    attach: impl FnOnce(&tokio::process::Child) -> Option<platform::Group>,
+) -> crate::Result<platform::Group> {
+    let Some(group) = attach(child) else {
+        let mut report = String::from("shell containment initialization failed");
+        if let Err(error) = child.start_kill() {
+            report.push_str(&format!("; termination failed: {error}"));
+        }
+        match tokio::time::timeout(CONTAINMENT_CLEANUP, child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => report.push_str(&format!("; reap failed: {error}")),
+            Err(_) => report.push_str("; reap timed out"),
+        }
+        return Err(report.into());
+    };
+    Ok(group)
+}
+
+const CP_UTF8: u32 = 65001;
+const CP_GBK: u32 = 936;
+
+#[cfg(not(windows))]
+fn unavailable_code_page(_: u32, _: bool, _: &[u8]) -> Option<String> {
+    None
+}
+
+/// Which ends of a buffer continue beyond it: a retained head was cut at its end, a
+/// retained tail at its start. A complete capture is cut at neither.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    start: bool,
+    end: bool,
+}
+
+/// Decode a complete capture: nothing was cut, so nothing is dropped.
 pub(crate) fn decode_shell_bytes(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
+    decode_shell_bytes_cut(bytes, false)
+}
+
+/// Decode a capture whose tail was cut when it was bounded.
+pub(crate) fn decode_shell_bytes_cut(bytes: &[u8], cut_end: bool) -> String {
+    decode_cut_shell_bytes(bytes, Cut { start: false, end: cut_end })
+}
+
+fn decode_cut_shell_bytes(bytes: &[u8], cut: Cut) -> String {
     #[cfg(windows)]
     {
-        if let Some(text) = decode_windows_acp(bytes) {
+        decode_shell_bytes_with(
+            bytes,
+            active_windows_code_page(),
+            decode_windows_code_page,
+            cut,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        decode_shell_bytes_with(bytes, 0, unavailable_code_page, cut)
+    }
+}
+
+/// UTF-8 text of `bytes`, or `None` when they are not UTF-8. Only a leading continuation
+/// sequence (cut start) and a trailing incomplete sequence (cut end) are dropped.
+fn utf8_shell_text(bytes: &[u8], cut: Cut) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_owned()),
+        Err(error) if cut.end && error.error_len().is_none() => {
+            Some(std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?.to_owned())
+        }
+        Err(_) => None,
+    }
+}
+
+/// Bytes a cut may have split: continuation bytes at a cut start, and the lead byte of a
+/// double-byte character at a cut end.
+fn without_split_head(bytes: &[u8], cut: Cut) -> &[u8] {
+    if !cut.start {
+        return bytes;
+    }
+    let drop = bytes
+        .iter()
+        .take(3)
+        .take_while(|byte| (**byte & 0xC0) == 0x80)
+        .count();
+    &bytes[drop..]
+}
+
+fn without_split_gbk_tail(bytes: &[u8], cut: Cut) -> &[u8] {
+    if !cut.end {
+        return bytes;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let lead = bytes[index];
+        if lead < 0x80 {
+            index += 1;
+        } else if (0x81..=0xFE).contains(&lead) {
+            if index + 1 == bytes.len() {
+                return &bytes[..index];
+            }
+            index += 2;
+        } else {
+            return bytes;
+        }
+    }
+    bytes
+}
+
+fn decode_shell_bytes_with<F>(bytes: &[u8], code_page: u32, mut convert: F, cut: Cut) -> String
+where
+    F: FnMut(u32, bool, &[u8]) -> Option<String>,
+{
+    let bytes = without_split_head(bytes, cut);
+    if let Some(text) = utf8_shell_text(bytes, cut) {
+        return text;
+    }
+    if code_page == CP_UTF8 || code_page == CP_GBK {
+        let bytes = without_split_gbk_tail(bytes, cut);
+        if let Some(text) = convert(CP_GBK, true, bytes) {
             return text;
         }
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if let Some(text) = convert(code_page, false, bytes) {
+        return text;
     }
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[cfg(windows)]
-fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
+fn active_windows_code_page() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetACP() -> u32;
+    }
+    unsafe { GetACP() }
+}
+
+const MB_ERR_INVALID_CHARS: u32 = 0x8;
+
+/// `MultiByteToWideChar` validates CP_UTF8 and CP936 only when asked to; a strict
+/// conversion must be refused by the API itself, not by inspecting its result.
+fn conversion_flags(code_page: u32, strict: bool) -> u32 {
+    if strict && matches!(code_page, CP_UTF8 | CP_GBK) {
+        MB_ERR_INVALID_CHARS
+    } else {
+        0
+    }
+}
+
+#[cfg(any(windows, test))]
+fn valid_gbk(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < 0x80 {
+            index += 1;
+            continue;
+        }
+        if !(0x81..=0xFE).contains(&byte) || index + 1 >= bytes.len() {
+            return false;
+        }
+        let trail = bytes[index + 1];
+        if !((0x40..=0x7E).contains(&trail) || (0x80..=0xFE).contains(&trail)) {
+            return false;
+        }
+        index += 2;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn decode_windows_code_page(code_page: u32, strict: bool, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
     }
-    const CP_ACP: u32 = 0;
+    if strict && code_page == CP_GBK && !valid_gbk(bytes) {
+        return None;
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MultiByteToWideChar(
@@ -2764,20 +2933,31 @@ fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
             wide_char_len: i32,
         ) -> i32;
     }
+    let flags = conversion_flags(code_page, strict);
     let len = i32::try_from(bytes.len()).ok()?;
-    let needed = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    let needed = unsafe {
+        MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+    };
     if needed <= 0 {
         return None;
     }
     let mut wide = vec![0u16; needed as usize];
     let written = unsafe {
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+        MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
     };
     if written <= 0 {
         return None;
     }
     wide.truncate(written as usize);
-    Some(String::from_utf16_lossy(&wide))
+    let text = if strict {
+        String::from_utf16(&wide).ok()?
+    } else {
+        String::from_utf16_lossy(&wide)
+    };
+    if strict && text.contains('\u{FFFD}') {
+        return None;
+    }
+    Some(text)
 }
 
 fn append_tail(tail: &mut VecDeque<u8>, chunk: &[u8], limit: usize) {
@@ -7029,6 +7209,135 @@ mod tests {
         );
     }
 
+    /// Injected containment failure on a running child (no Windows job is suspended here):
+    /// the child is terminated and reaped, and a healthy cleanup stays quiet.
+    #[tokio::test]
+    async fn failed_containment_terminates_and_reaps_a_running_child() {
+        let mut command = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "/bin/sh" });
+        if cfg!(windows) {
+            command.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        } else {
+            command.args(["-c", "sleep 30"]);
+        }
+        command.kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        let error = contain_child(&mut child, |_| None).await.unwrap_err().to_string();
+        assert!(error.contains("containment"), "{error}");
+        assert!(!error.contains("reap") && !error.contains("termination"), "{error}");
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "failed containment did not reap the child"
+        );
+    }
+
+    #[test]
+    fn shell_decoder_prefers_utf8_and_falls_back_to_strict_gbk() {
+        fn gbk(code_page: u32, strict: bool, bytes: &[u8]) -> Option<String> {
+            assert_eq!(code_page, 936);
+            assert!(strict);
+            match bytes {
+                b"\xd6\xd0\xce\xc4" => Some("中文".into()),
+                b"a\xd6\xd0\xce\xc4z" => Some("a中文z".into()),
+                _ => None,
+            }
+        }
+        assert_eq!(decode_shell_bytes_with(b"\xd6\xd0\xce\xc4", 65001, gbk, Cut::default()), "中文");
+        assert_eq!(decode_shell_bytes_with(b"\xd6\xd0\xce\xc4", 936, gbk, Cut::default()), "中文");
+        assert_eq!(decode_shell_bytes_with(b"a\xd6\xd0\xce\xc4z", 65001, gbk, Cut::default()), "a中文z");
+
+        fn bypass(_: u32, _: bool, _: &[u8]) -> Option<String> {
+            panic!("valid UTF-8 or empty output must bypass code-page fallback")
+        }
+        assert_eq!(decode_shell_bytes_with("中文".as_bytes(), 65001, bypass, Cut::default()), "中文");
+        assert_eq!(decode_shell_bytes_with(b"mixed ascii", 936, bypass, Cut::default()), "mixed ascii");
+        assert_eq!(decode_shell_bytes_with(b"", 65001, bypass, Cut::default()), "");
+    }
+
+    #[test]
+    fn shell_decoder_trims_only_known_cut_boundaries() {
+        fn bypass(_: u32, _: bool, _: &[u8]) -> Option<String> {
+            panic!("a cut UTF-8 boundary must not be reinterpreted as GBK")
+        }
+        // A complete capture drops nothing: CP936 pairs, CP1252 high bytes and invalid
+        // UTF-8 all survive as their own decoding.
+        assert_eq!(decode_shell_bytes(b"abc\xe4\xb8"), "abc\u{FFFD}");
+        assert_eq!(decode_shell_bytes(b"\xb8\xadabc"), "\u{FFFD}\u{FFFD}abc");
+        assert_eq!(decode_shell_bytes(b"\xd6\xd0\xce\xc4"), "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            decode_shell_bytes_with(b"\xd6\xd0\xce\xc4", 936, |cp, strict, _| {
+                assert_eq!((cp, strict), (936, true));
+                Some("中文".into())
+            }, Cut::default()),
+            "中文"
+        );
+        assert_eq!(
+            decode_shell_bytes_with(b"ok\xe9", 1252, |cp, strict, _| {
+                assert_eq!((cp, strict), (1252, false));
+                Some("oké".into())
+            }, Cut::default()),
+            "oké"
+        );
+        // The character a known cut split is the only thing dropped.
+        assert_eq!(
+            decode_shell_bytes_with(b"abc\xe4\xb8", 65001, bypass, Cut { start: false, end: true }),
+            "abc"
+        );
+        assert_eq!(
+            decode_shell_bytes_with(b"\xb8\xadabc", 65001, bypass, Cut { start: true, end: false }),
+            "abc"
+        );
+        assert_eq!(
+            decode_shell_bytes_with(b"\xad\xe6\x96\x87", 936, bypass, Cut { start: true, end: false }),
+            "文"
+        );
+        let gbk = |code_page: u32, strict: bool, bytes: &[u8]| {
+            assert_eq!((code_page, strict), (936, true));
+            (bytes == b"a\xd6\xd0").then(|| "a中".to_owned())
+        };
+        assert_eq!(
+            decode_shell_bytes_with(b"a\xd6\xd0\xce", 936, gbk, Cut { start: false, end: true }),
+            "a中"
+        );
+
+        let mut strict_calls = 0;
+        let malformed = decode_shell_bytes_with(b"\xd6\xd0\xff", 65001, |cp, strict, _| {
+            strict_calls += 1;
+            assert_eq!(cp, 936);
+            assert!(strict);
+            None
+        }, Cut::default());
+        assert_eq!(strict_calls, 1, "malformed bytes must not use permissive ACP");
+        assert!(malformed.contains('\u{FFFD}'));
+        // Windows validates CP936 through the API itself, not only CP_UTF8.
+        assert_eq!(conversion_flags(65001, true), MB_ERR_INVALID_CHARS);
+        assert_eq!(conversion_flags(936, true), MB_ERR_INVALID_CHARS);
+        assert_eq!(conversion_flags(936, false), 0);
+        assert_eq!(conversion_flags(1252, true), 0);
+    }
+
+    #[test]
+    fn gbk_validator_rejects_malformed_byte_sequences() {
+        for valid in [
+            &b""[..],
+            b"plain ascii",
+            b"\xd6\xd0\xce\xc4",
+            b"\x81\x40",
+            b"\xfe\xfe",
+        ] {
+            assert!(valid_gbk(valid), "{valid:?}");
+        }
+        for malformed in [
+            &b"\x80"[..],
+            b"\xd6",
+            b"\xd6\xd0\xce",
+            b"\x81\x7f",
+            b"\x81\xff",
+            b"\xff\x40",
+        ] {
+            assert!(!valid_gbk(malformed), "{malformed:?}");
+        }
+    }
+
     /// A delegated worker's shell guard stays armed after a normal exit: nothing the
     /// command started in the background may outlive the worker that ran it.
     #[cfg(unix)]
@@ -8383,6 +8692,12 @@ mod windows_tests {
         fn tools(&self, write: bool, shell: bool) -> Tools {
             Tools::new(&self.0, write, shell).unwrap()
         }
+
+        /// A fixture that may run shell commands on Windows: a restricted policy has no
+        /// backend here, so every permitted lifecycle test selects the off policy.
+        fn permitted(&self, write: bool, shell: bool) -> Tools {
+            self.tools(write, shell).with_sandbox(SandboxPolicy::Off)
+        }
     }
 
     impl Drop for Root {
@@ -8393,6 +8708,24 @@ mod windows_tests {
 
     async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
         tools.call(name, &args.to_string()).await
+    }
+
+    /// Restricted policies are refused on Windows before any command runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_restricted_policies_refuse_shell_commands() {
+        let root = Root::new();
+        assert_eq!(SandboxPolicy::WorkspaceWrite.backend(), "unavailable");
+        for tools in [
+            root.tools(true, true),
+            root.tools(true, true).with_sandbox(SandboxPolicy::ReadOnly),
+        ] {
+            let refused = call(&tools, "shell", json!({"command": "echo leaked > leaked.txt"}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("unavailable"), "{refused}");
+            assert!(!root.0.join("leaked.txt").exists());
+        }
     }
 
     /// [LHE-P2-2] Windows: a heavy command cut at its cutoff must release its pipes
@@ -8406,7 +8739,7 @@ mod windows_tests {
             return;
         }
         let root = Root::new();
-        let tools = root.tools(false, true);
+        let tools = root.permitted(false, true);
         // A heavy-class command (ffmpeg) that never finishes: `timeout_secs` cuts it.
         let started = std::time::Instant::now();
         let error = call(&tools, "shell", json!({"command": "ffmpeg -f lavfi -i color=c=black:s=16x16 -t 600 out.mp4", "timeout_secs": 1}))
@@ -8433,6 +8766,205 @@ mod windows_tests {
         assert!(again.contains("shell timed out"), "{again}");
         let after: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "echo still-here"})).await.unwrap()).unwrap();
         assert!(after["stdout"].as_str().unwrap().contains("still-here"), "{after}");
+    }
+
+    const LEAF: &str = "tools::windows_tests::windows_process_tree_leaf";
+    const LEAF_STARTED: &str = "grandchild.started";
+    const LEAF_PID: &str = "grandchild.pid";
+    const LEAF_ESCAPED: &str = "escaped.txt";
+    /// Comfortably later than the timeout the command is given.
+    const LEAF_DELAY: Duration = Duration::from_secs(20);
+    /// Extra wait past the leaf's own delay when checking for its marker.
+    const LEAF_CHECK: Duration = Duration::from_secs(1);
+
+    /// The grandchild the tree scripts start through the shell. An ordinary suite run has
+    /// no `tree.flag` in its working directory, so it returns at once.
+    #[test]
+    fn windows_process_tree_leaf() {
+        if !std::path::Path::new("tree.flag").exists() {
+            return;
+        }
+        std::fs::write(LEAF_PID, std::process::id().to_string()).unwrap();
+        std::fs::write(LEAF_STARTED, "").unwrap();
+        std::thread::sleep(LEAF_DELAY);
+        let _ = std::fs::write(LEAF_ESCAPED, "leaked");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// A handle on the process behind `pid`. A handle stays valid across the process's
+    /// death, so waiting on it proves termination where an absent marker only suggests it.
+    struct Process(*mut std::ffi::c_void);
+
+    impl Process {
+        fn open(pid: u32) -> Option<Self> {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            }
+            // SYNCHRONIZE: wait for the process to end without any right to alter it.
+            let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+            (!handle.is_null()).then_some(Self(handle))
+        }
+
+        /// Whether the process ended within `within`.
+        fn wait(&self, within: Duration) -> bool {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+            }
+            unsafe { WaitForSingleObject(self.0, within.as_millis() as u32) == 0 }
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// An unrelated process containment must never touch; killed on drop so an assertion
+    /// that fails still cleans it up.
+    struct Sentinel(std::process::Child);
+
+    impl Sentinel {
+        fn spawn() -> Self {
+            let child = std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+
+        fn alive(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Writes the cmd tree into `root`: `parent.cmd` starts `child.cmd`, which starts the
+    /// leaf, so the command the shell runs has a grandchild below it.
+    fn tree(root: &Root) {
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(root.0.join("tree.flag"), "").unwrap();
+        std::fs::write(
+            root.0.join("child.cmd"),
+            format!(
+                "@echo off\r\nstart \"\" /B \"{}\" --exact {LEAF}\r\nping -n 30 127.0.0.1 >nul\r\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("parent.cmd"),
+            "@echo off\r\nstart \"\" /B cmd /D /S /C child.cmd\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+    }
+
+    async fn wait_for(root: &Root, name: &str, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if root.0.join(name).exists() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits for the leaf's readiness marker, then opens a handle on the process it names:
+    /// both prove the tree really started before the test ends it.
+    async fn ready_leaf(root: &Root) -> Process {
+        assert!(
+            wait_for(root, LEAF_STARTED, Duration::from_secs(10)).await,
+            "the grandchild never started"
+        );
+        let pid: u32 = std::fs::read_to_string(root.0.join(LEAF_PID))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let leaf = Process::open(pid).expect("a handle on the running grandchild");
+        assert!(!leaf.wait(Duration::ZERO), "the grandchild had already ended");
+        leaf
+    }
+
+    async fn shell_recovers(tools: &Tools) {
+        let recovered: Value = serde_json::from_str(
+            &call(tools, "shell", json!({"command": "echo recovered"})).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recovered["status"], 0, "{recovered}");
+        assert!(recovered["stdout"].as_str().unwrap().contains("recovered"), "{recovered}");
+    }
+
+    /// A self-contained cmd process tree (no optional external encoder): allowed completion
+    /// works, and the timeout kills child and grandchild by job containment. Readiness is
+    /// proven by the grandchild's marker and process handle, the marker it would write well
+    /// after the timeout never appears, and an unrelated sentinel is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_process_tree_timeout_kills_descendants_by_handle() {
+        let root = Root::new();
+        let tools = root.permitted(true, true);
+        std::fs::write(root.0.join("ok.cmd"), "@echo off\r\necho done> allowed.txt\r\n").unwrap();
+        let ok: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "ok.cmd"})).await.unwrap()).unwrap();
+        assert_eq!(ok["status"], 0, "{ok}");
+        assert!(root.0.join("allowed.txt").exists());
+
+        tree(&root);
+        let mut sentinel = Sentinel::spawn();
+        let running = tools.clone();
+        let task = tokio::spawn(async move {
+            // The timeout clock starts before readiness, so it must outlast the
+            // ten-second readiness wait and still leave startup margin.
+            call(&running, "shell", json!({"command": "parent.cmd", "timeout_secs": 15})).await
+        });
+        let leaf = ready_leaf(&root).await;
+        let ready = tokio::time::Instant::now();
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("shell timed out"), "{error}");
+        assert!(leaf.wait(Duration::from_secs(5)), "the timeout did not end the grandchild");
+        assert!(sentinel.alive(), "unrelated sentinel was killed");
+        tokio::time::sleep_until(ready + LEAF_DELAY + LEAF_CHECK).await;
+        assert!(!root.0.join(LEAF_ESCAPED).exists(), "grandchild outlived the timeout");
+        shell_recovers(&tools).await;
+    }
+
+    /// Cancelling the call ends the same tree: the grandchild's handle is signalled, its
+    /// later marker never appears, and the sentinel survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_process_tree_cancellation_kills_descendants_by_handle() {
+        let root = Root::new();
+        let tools = root.permitted(true, true);
+        tree(&root);
+        let mut sentinel = Sentinel::spawn();
+        let running = tools.clone();
+        let task = tokio::spawn(async move {
+            call(&running, "shell", json!({"command": "parent.cmd", "timeout_secs": 30})).await
+        });
+        let leaf = ready_leaf(&root).await;
+        let ready = tokio::time::Instant::now();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(leaf.wait(Duration::from_secs(5)), "cancellation did not end the grandchild");
+        assert!(sentinel.alive(), "unrelated sentinel was killed");
+        tokio::time::sleep_until(ready + LEAF_DELAY + LEAF_CHECK).await;
+        assert!(!root.0.join(LEAF_ESCAPED).exists(), "grandchild outlived cancellation");
+        shell_recovers(&tools).await;
     }
 }
 

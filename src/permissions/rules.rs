@@ -23,10 +23,82 @@ const PUNCTUATION: &[u8] = b"._+-,/:";
 
 /// Resolve aliases too: an added directory can expose the global configuration directly.
 pub(crate) fn protected(tools: &Tools, path: &str) -> bool {
-    let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+    let fold = platform_fold();
+    let Some(context) = PathContext::from_tools(tools, fold) else {
+        return true;
+    };
+    let Ok(resolved) = context.resolve_target(path) else {
+        return true;
+    };
+    let config = config_roots(cfg!(windows), fold, default_expand());
+    protected_resolved(
+        &resolved,
+        &config,
+        context.canonical_parent(&resolved).as_ref(),
+    )
+}
+
+/// The global configuration directory as far as it can be trusted. A platform without one
+/// has nothing to protect; one whose directory is established but cannot be normalized
+/// protects every sensitive filename, since none can be shown to lie outside it.
+enum ConfigRoot {
+    Unavailable,
+    Unresolvable,
+    Keys(Vec<AbsKey>),
+}
+
+fn config_roots(windows: bool, fold: Fold, expand: PathExpander) -> ConfigRoot {
+    let Ok(config) = platform::config_root() else {
+        return ConfigRoot::Unavailable;
+    };
+    let mut candidates = vec![config.clone()];
+    if let Ok(canonical) = config.canonicalize() {
+        candidates.push(canonical);
+    }
+    let mut keys: Vec<AbsKey> = Vec::new();
+    for candidate in candidates {
+        #[cfg(windows)]
+        let text = if windows {
+            crate::sandbox::normalize_permission_root(&candidate)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        } else {
+            candidate.to_str().map(str::to_owned)
+        };
+        #[cfg(not(windows))]
+        let text = candidate.to_str().map(str::to_owned);
+        if let Some(key) = text
+            .as_deref()
+            .and_then(|text| path_key(text, windows, fold, expand))
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() {
+        ConfigRoot::Unresolvable
+    } else {
+        ConfigRoot::Keys(keys)
+    }
+}
+
+/// The key of a trusted absolute path, in either its plain or verbatim drive spelling.
+fn path_key(text: &str, windows: bool, fold: Fold, expand: PathExpander) -> Option<AbsKey> {
+    let text = trusted_text(text, windows)?;
+    normalize_absolute_text(&text, windows, fold, expand)
+        .ok()
+        .map(|resolved| resolved.key)
+}
+
+fn protected_resolved(
+    resolved: &ResolvedPath,
+    config: &ConfigRoot,
+    canonical_parent: Option<&AbsKey>,
+) -> bool {
+    let Some(raw_name) = resolved.parts.last() else {
         return false;
     };
-    let name = name
+    let name = raw_name
         .split(':')
         .next()
         .unwrap_or("")
@@ -39,29 +111,26 @@ pub(crate) fn protected(tools: &Tools, path: &str) -> bool {
     {
         return false;
     }
-    let full = tool_path(tools, path);
-    let Some(dir) = full.parent() else {
-        return false;
-    };
-    dir.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".lyon"))
-        || platform::config_root().is_ok_and(|config| {
-            dir == config
-                || config
-                    .canonicalize()
-                    .is_ok_and(|c| dir == c || dir.canonicalize().is_ok_and(|d| d == c))
-        })
-}
-
-fn tool_path(tools: &Tools, path: &str) -> PathBuf {
-    if let Some(value) = path.strip_prefix('@') {
-        let (alias, rest) = value.split_once('/').unwrap_or((value, "."));
-        if let Some((_, root)) = tools.extra_dirs().into_iter().find(|(a, _)| a == alias) {
-            return root.join(rest);
+    if resolved.parts.len() >= 2 {
+        let parent = resolved.parts[resolved.parts.len() - 2]
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([' ', '.']);
+        if parent.eq_ignore_ascii_case(".lyon") {
+            return true;
         }
     }
-    tools.root_path().join(path)
+    let Some(parent) = resolved.key.parent() else {
+        return false;
+    };
+    match config {
+        ConfigRoot::Unavailable => false,
+        ConfigRoot::Unresolvable => true,
+        ConfigRoot::Keys(keys) => {
+            keys.contains(&parent) || canonical_parent.is_some_and(|alias| keys.contains(alias))
+        }
+    }
 }
 
 pub(crate) fn path(root: Option<&Path>) -> Result<PathBuf> {
@@ -721,9 +790,17 @@ pub(crate) fn resolve(root: Option<&Path>, rule: &str) -> Result<Option<Level>> 
 /// they are never written anywhere. `plain` says the whole command is bare words
 /// ([`plain`]); only then may an allow prefix cover it.
 ///
+/// One resolved path against a specific authorized root (0 = workspace, attachments
+/// follow in order), so an empty key names that root instead of every root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathKey {
+    root: usize,
+    rel: String,
+}
+
 /// A prefix rule is a convenience over exact rules, not isolation: it bounds what the
 /// command text starts with, the sandbox and the tool class level bound what it does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Call {
     exact: Option<String>,
     prefixes: Vec<String>,
@@ -733,9 +810,496 @@ pub struct Call {
     /// An execution form could not be resolved literally; a matching grant becomes Ask.
     ambiguous: bool,
     plain: bool,
-    paths: Vec<String>,
+    paths: Vec<PathKey>,
+    /// A path or alias that could not be normalized safely; never let it disappear.
+    unresolved: bool,
     operation: &'static str,
     fold: Fold,
+    context: Option<PathContext>,
+}
+
+impl PartialEq for Call {
+    fn eq(&self, other: &Self) -> bool {
+        self.exact == other.exact
+            && self.prefixes == other.prefixes
+            && self.restricted == other.restricted
+            && self.ambiguous == other.ambiguous
+            && self.plain == other.plain
+            && self.paths == other.paths
+            && self.unresolved == other.unresolved
+            && self.operation == other.operation
+            && self.fold == other.fold
+    }
+}
+
+impl Eq for Call {}
+
+type PathExpander = fn(&str) -> Option<String>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AbsPrefix {
+    Drive(char),
+    PosixRoot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AbsKey {
+    prefix: AbsPrefix,
+    parts: Vec<String>,
+}
+
+impl AbsKey {
+    fn parent(&self) -> Option<Self> {
+        let (_, parent) = self.parts.split_last()?;
+        Some(Self {
+            prefix: self.prefix.clone(),
+            parts: parent.to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AbsRoot {
+    key: AbsKey,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedPath {
+    key: AbsKey,
+    text: String,
+    parts: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PathContext {
+    windows: bool,
+    fold: Fold,
+    root: AbsRoot,
+    extras: Vec<(String, AbsRoot)>,
+    expand: PathExpander,
+}
+
+fn identity_expand(text: &str) -> Option<String> {
+    Some(text.to_owned())
+}
+
+#[cfg(windows)]
+fn host_expand(text: &str) -> Option<String> {
+    let normalized = crate::sandbox::normalize_permission_path(Path::new(text)).ok()?;
+    Some(normalized.to_string_lossy().into_owned())
+}
+
+fn default_expand() -> PathExpander {
+    #[cfg(windows)]
+    {
+        host_expand
+    }
+    #[cfg(not(windows))]
+    {
+        identity_expand
+    }
+}
+
+fn short_name_unresolved(part: &str) -> bool {
+    #[cfg(any(windows, test))]
+    {
+        crate::sandbox::is_short_segment(part)
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = part;
+        false
+    }
+}
+
+/// The drive path behind a `\\?\` verbatim spelling, which is how the host reports an
+/// already-normalized path. Device, UNC and volume forms keep no drive path.
+fn verbatim_text(raw: &str) -> Option<String> {
+    let slashed = raw.replace('\\', "/");
+    let rest = slashed.strip_prefix("//?/")?;
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| rest.to_owned())
+}
+
+fn trusted_text(raw: &str, windows: bool) -> Option<String> {
+    if !windows {
+        return Some(raw.to_owned());
+    }
+    if raw.replace('\\', "/").starts_with("//?/") {
+        return verbatim_text(raw);
+    }
+    Some(raw.to_owned())
+}
+
+fn is_absolute_target(raw: &str, windows: bool) -> std::result::Result<bool, ()> {
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let bytes = raw.as_bytes();
+    if windows {
+        if bytes[0] == b'\\' || bytes[0] == b'/' {
+            return Err(());
+        }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if bytes.len() == 2 || !matches!(bytes[2], b'\\' | b'/') {
+                return Err(());
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if raw.starts_with("//") {
+        return Err(());
+    }
+    Ok(raw.starts_with('/'))
+}
+
+fn parent_part(part: &str, windows: bool) -> bool {
+    if !windows {
+        return part == "..";
+    }
+    let base = part.split(':').next().unwrap_or(part);
+    base.chars().all(|c| c == '.' || c == ' ') && base.chars().filter(|&c| c == '.').count() >= 2
+}
+
+fn split_absolute(raw: &str, windows: bool) -> std::result::Result<(AbsPrefix, Vec<String>), ()> {
+    if windows {
+        let bytes = raw.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !matches!(bytes[2], b'\\' | b'/')
+        {
+            return Err(());
+        }
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let parts = raw[2..]
+            .split(['\\', '/'])
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if parts.iter().any(|part| parent_part(part, true) || part.contains('?')) {
+            return Err(());
+        }
+        return Ok((AbsPrefix::Drive(drive), parts));
+    }
+    if raw.starts_with("//") || !raw.starts_with('/') {
+        return Err(());
+    }
+    let parts = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if parts.iter().any(|part| parent_part(part, false)) {
+        return Err(());
+    }
+    Ok((AbsPrefix::PosixRoot, parts))
+}
+
+fn lookup_part(part: &str, windows: bool) -> String {
+    if windows {
+        part.split(':')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.'])
+            .to_owned()
+    } else {
+        part.to_owned()
+    }
+}
+
+fn lookup_parts(parts: &[String], windows: bool) -> Vec<String> {
+    parts
+        .iter()
+        .map(|part| lookup_part(part, windows))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn abs_text(prefix: &AbsPrefix, parts: &[String], _windows: bool) -> String {
+    match prefix {
+        AbsPrefix::Drive(drive) => {
+            let mut text = format!("{drive}:\\");
+            text.push_str(&parts.join("\\"));
+            text
+        }
+        AbsPrefix::PosixRoot => format!("/{}", parts.join("/")),
+    }
+}
+
+fn fold_part(part: &str, windows: bool, fold: Fold) -> String {
+    let part = lookup_part(part, windows);
+    match fold {
+        Fold::Insensitive => part.to_lowercase(),
+        Fold::Sensitive => part,
+    }
+}
+
+fn abs_key(prefix: AbsPrefix, parts: &[String], windows: bool, fold: Fold) -> AbsKey {
+    AbsKey {
+        prefix,
+        parts: parts
+            .iter()
+            .map(|part| fold_part(part, windows, fold))
+            .filter(|part| !part.is_empty())
+            .collect(),
+    }
+}
+
+fn normalize_absolute_text(
+    raw: &str,
+    windows: bool,
+    fold: Fold,
+    expand: PathExpander,
+) -> std::result::Result<ResolvedPath, ()> {
+    let (prefix, parts) = split_absolute(raw, windows)?;
+    let lookup = lookup_parts(&parts, windows);
+    let input = abs_text(&prefix, &lookup, windows);
+    let expanded = expand(&input).ok_or(())?;
+    let (expanded_prefix, expanded_parts) = split_absolute(&expanded, windows)?;
+    if windows {
+        for part in &expanded_parts {
+            if short_name_unresolved(&lookup_part(part, true)) {
+                return Err(());
+            }
+        }
+    }
+    let key = abs_key(expanded_prefix.clone(), &expanded_parts, windows, fold);
+    let clean = lookup_parts(&expanded_parts, windows);
+    let text = abs_text(&expanded_prefix, &clean, windows);
+    Ok(ResolvedPath {
+        key,
+        text,
+        parts: clean,
+    })
+}
+
+fn relative_key(target: &AbsKey, root: &AbsKey, _fold: Fold) -> Option<String> {
+    if target.prefix != root.prefix || target.parts.len() < root.parts.len() {
+        return None;
+    }
+    if !target
+        .parts
+        .iter()
+        .zip(&root.parts)
+        .all(|(a, b)| a == b)
+    {
+        return None;
+    }
+    Some(target.parts[root.parts.len()..].join("/"))
+}
+
+impl PathContext {
+    fn new(
+        windows: bool,
+        fold: Fold,
+        root_text: &str,
+        extras: Vec<(String, String)>,
+        expand: PathExpander,
+    ) -> Option<Self> {
+        let root_text = trusted_text(root_text, windows)?;
+        let root = normalize_absolute_text(&root_text, windows, fold, expand).ok()?;
+        let root = AbsRoot {
+            key: root.key,
+            text: root.text,
+        };
+        let extras = extras
+            .into_iter()
+            .filter_map(|(alias, text)| {
+                let text = trusted_text(&text, windows)?;
+                let resolved = normalize_absolute_text(&text, windows, fold, expand).ok()?;
+                Some((
+                    alias,
+                    AbsRoot {
+                        key: resolved.key,
+                        text: resolved.text,
+                    },
+                ))
+            })
+            .collect();
+        Some(Self {
+            windows,
+            fold,
+            root,
+            extras,
+            expand,
+        })
+    }
+
+    fn from_tools(tools: &Tools, fold: Fold) -> Option<Self> {
+        let windows = cfg!(windows);
+        let expand = default_expand();
+        #[cfg(windows)]
+        let root_text = crate::sandbox::normalize_permission_root(tools.root_path())
+            .ok()?
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(not(windows))]
+        let root_text = tools.root_path().to_str()?.to_owned();
+        let extras = tools
+            .extra_dirs()
+            .into_iter()
+            .filter_map(|(alias, path)| {
+                #[cfg(windows)]
+                let text = crate::sandbox::normalize_permission_root(&path)
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned();
+                #[cfg(not(windows))]
+                let text = path.to_str()?.to_owned();
+                Some((alias, text))
+            })
+            .collect();
+        Self::new(windows, fold, &root_text, extras, expand)
+    }
+
+    fn split_relative(raw: &str, windows: bool) -> std::result::Result<Vec<String>, ()> {
+        if is_absolute_target(raw, windows)? {
+            return Err(());
+        }
+        let parts = if windows {
+            raw.split(['\\', '/'])
+                .filter(|part| !part.is_empty() && *part != ".")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            raw.split('/')
+                .filter(|part| !part.is_empty() && *part != ".")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        if parts.iter().any(|part| parent_part(part, windows)) {
+            return Err(());
+        }
+        Ok(parts)
+    }
+
+    fn append(&self, base: &AbsRoot, parts: &[String]) -> String {
+        let separator = if self.windows { '\\' } else { '/' };
+        let mut text = base.text.clone();
+        for part in parts {
+            if !text.ends_with(separator) {
+                text.push(separator);
+            }
+            text.push_str(part);
+        }
+        text
+    }
+
+    fn normalize_relative(&self, base: &AbsRoot, raw: &str) -> std::result::Result<ResolvedPath, ()> {
+        let parts = Self::split_relative(raw, self.windows)?;
+        let lookup = lookup_parts(&parts, self.windows);
+        let text = self.append(base, &lookup);
+        normalize_absolute_text(&text, self.windows, self.fold, self.expand)
+    }
+
+    fn resolve_target(&self, raw: &str) -> std::result::Result<ResolvedPath, ()> {
+        Ok(self.locate(raw)?.0)
+    }
+
+    /// The target and every key it has beneath a root containing it: an attachment and a
+    /// directory attached below it give one file one key per containing root, so a
+    /// restrictive rule spelled against either root still names it.
+    fn locate(&self, raw: &str) -> std::result::Result<(ResolvedPath, Vec<PathKey>), ()> {
+        let (target, verbatim) = if let Some(value) = raw.strip_prefix('@') {
+            let (alias, rest) = value.split_once('/').unwrap_or((value, "."));
+            let Some((_, base)) = self.extras.iter().find(|(name, _)| name == alias) else {
+                return Err(());
+            };
+            (self.normalize_relative(base, rest)?, false)
+        } else if self.windows && let Some(text) = verbatim_text(raw) {
+            // A verbatim drive spelling is how the host hands back an authorized attachment;
+            // every other verbatim, device or UNC form stays refused.
+            (
+                normalize_absolute_text(&text, self.windows, self.fold, self.expand)?,
+                true,
+            )
+        } else if is_absolute_target(raw, self.windows)? {
+            (
+                normalize_absolute_text(raw, self.windows, self.fold, self.expand)?,
+                false,
+            )
+        } else {
+            (self.normalize_relative(&self.root, raw)?, false)
+        };
+        let mut keys: Vec<PathKey> = Vec::new();
+        for (root, base) in std::iter::once(&self.root)
+            .chain(self.extras.iter().map(|(_, root)| root))
+            .enumerate()
+        {
+            if let Some(rel) = relative_key(&target.key, &base.key, self.fold) {
+                let key = PathKey { root, rel };
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        // A verbatim spelling is accepted only inside an authorized attachment root.
+        if verbatim && keys.is_empty() {
+            return Err(());
+        }
+        Ok((target, keys))
+    }
+
+    fn keys_for(&self, raw: &str) -> std::result::Result<Vec<PathKey>, ()> {
+        if let Ok((_, keys)) = self.locate(raw) {
+            return Ok(keys);
+        }
+        self.traversal_keys(raw).ok_or(())
+    }
+
+    /// The keys a stored rule spelling names, kept to the scope it was spelled in: a
+    /// relative rule names the workspace root and an `@alias` rule names that
+    /// attachment, so attaching a directory never rebases a rule onto another root's
+    /// alias key of the same path.
+    fn rule_keys(&self, raw: &str) -> std::result::Result<Vec<PathKey>, ()> {
+        let (keys, scope) = if let Ok((_, keys)) = self.locate(raw) {
+            let scope = if let Some(value) = raw.strip_prefix('@') {
+                let alias = value.split_once('/').unwrap_or((value, ".")).0;
+                Some(self.extras.iter().position(|(name, _)| name == alias).ok_or(())? + 1)
+            } else if is_absolute_target(raw, self.windows).unwrap_or(true) {
+                // An absolute spelling names one file under every root containing it.
+                None
+            } else {
+                Some(0)
+            };
+            (keys, scope)
+        } else {
+            (self.traversal_keys(raw).ok_or(())?, Some(0))
+        };
+        Ok(match scope {
+            Some(root) => keys.into_iter().filter(|key| key.root == root).collect(),
+            None => keys,
+        })
+    }
+
+    /// A plain relative spelling the tool itself refuses (parent traversal) never
+    /// reaches the filesystem; stored rules keep comparing its literal folded key.
+    /// Attachments, absolute, verbatim, device and UNC forms stay unresolved.
+    fn traversal_keys(&self, raw: &str) -> Option<Vec<PathKey>> {
+        (!raw.starts_with('@')
+            && matches!(is_absolute_target(raw, self.windows), Ok(false))
+            && raw
+                .split(|c: char| c == '/' || (self.windows && c == '\\'))
+                .any(|part| parent_part(part, self.windows)))
+            .then(|| {
+                path_key_fold(raw, self.fold)
+                    .into_iter()
+                    .map(|rel| PathKey { root: 0, rel })
+                    .collect()
+            })
+    }
+
+    /// The parent of `resolved` as the filesystem canonicalizes it, so a configuration
+    /// directory reached through a link stays equivalent to its real path.
+    fn canonical_parent(&self, resolved: &ResolvedPath) -> Option<AbsKey> {
+        let (_, parent) = resolved.parts.split_last()?;
+        let text = abs_text(&resolved.key.prefix, parent, self.windows);
+        let canonical = Path::new(&text).canonicalize().ok()?;
+        path_key(canonical.to_str()?, self.windows, self.fold, self.expand)
+    }
 }
 
 fn path_key_fold(path: &str, fold: Fold) -> Option<String> {
@@ -788,6 +1352,17 @@ impl Call {
         tools: Option<&Tools>,
         fold: Fold,
     ) -> Self {
+        let context = tools.map(|tools| PathContext::from_tools(tools, fold));
+        Self::with_context(name, args, exact, fold, context)
+    }
+
+    fn with_context(
+        name: &str,
+        args: &str,
+        exact: Option<String>,
+        fold: Fold,
+        context: Option<Option<PathContext>>,
+    ) -> Self {
         let data: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         let command = match name {
             "shell" | "background_run" => data["command"].as_str().unwrap_or(""),
@@ -801,42 +1376,34 @@ impl Call {
             "list_dir" => "list",
             _ => "",
         };
-        let key = |path: &str| {
-            if let Some(tools) = tools
-                && (path.starts_with('@') || Path::new(path).is_absolute())
-            {
-                let target = tool_path(tools, path);
-                if let Ok(relative) = target.strip_prefix(tools.root_path()) {
-                    return path_key_fold(relative.to_str()?, fold);
-                }
-                if fold == Fold::Insensitive
-                    && let (Ok(target_parts), Ok(root_parts)) = (
-                        Tools::parts(target.to_str()?),
-                        Tools::parts(tools.root_path().to_str()?),
-                    )
-                    && target_parts.len() >= root_parts.len()
-                    && target_parts
-                        .iter()
-                        .zip(&root_parts)
-                        .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
-                {
-                    let relative = target_parts[root_parts.len()..]
-                        .iter()
-                        .map(|part| part.to_lowercase())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    return path_key_fold(&relative, fold);
-                }
-                return path_key_fold(target.to_str()?, fold);
+        let keys = |path: &str| -> std::result::Result<Vec<PathKey>, ()> {
+            match &context {
+                Some(Some(context)) => context.keys_for(path),
+                Some(None) => Err(()),
+                None => Ok(path_key_fold(path, fold)
+                    .into_iter()
+                    .map(|rel| PathKey { root: 0, rel })
+                    .collect()),
             }
-            path_key_fold(path, fold)
+        };
+        let mut unresolved = false;
+        let mut path_keys = |path: &str| -> Vec<PathKey> {
+            match keys(path) {
+                Ok(value) => value,
+                Err(()) => {
+                    unresolved = true;
+                    Vec::new()
+                }
+            }
         };
         let paths = match name {
-            "apply_patch" => Tools::patch_targets(data["patch"].as_str().unwrap_or_default()).filter_map(key).collect(),
-            "find_files" => vec![String::new()],
+            "apply_patch" => Tools::patch_targets(data["patch"].as_str().unwrap_or_default())
+                .flat_map(&mut path_keys)
+                .collect(),
+            "find_files" => vec![PathKey { root: 0, rel: String::new() }],
             _ if !operation.is_empty() => {
                 let default = if name == "screenshot" { "screenshot.png" } else { "." };
-                key(data["path"].as_str().unwrap_or(default)).into_iter().collect()
+                path_keys(data["path"].as_str().unwrap_or(default))
             }
             _ => Vec::new(),
         };
@@ -850,7 +1417,26 @@ impl Call {
             ambiguous,
             plain: plain(command),
             fold,
+            unresolved,
+            context: context.flatten(),
         }
+    }
+
+    #[cfg(test)]
+    fn for_simulated_windows_folded_with(
+        name: &str,
+        args: &str,
+        exact: Option<String>,
+        root: &str,
+        extras: &[(&str, &str)],
+        expand: PathExpander,
+    ) -> Self {
+        let extras = extras
+            .iter()
+            .map(|(alias, path)| ((*alias).to_owned(), (*path).to_owned()))
+            .collect();
+        let context = PathContext::new(true, Fold::Insensitive, root, extras, expand);
+        Self::with_context(name, args, exact, Fold::Insensitive, Some(context))
     }
 
     /// The strictest level among the stored rules this call matches, `Deny` before `Ask`
@@ -862,6 +1448,7 @@ impl Call {
             && self.paths.is_empty()
             && self.restricted.is_empty()
             && !self.ambiguous
+            && !self.unresolved
         {
             return Ok(None);
         }
@@ -890,7 +1477,7 @@ impl Call {
             .filter_map(|key| files.restricted(key))
             .max();
         let level = granted.max(restricted);
-        if self.ambiguous && files.has_restrictive_shell_rule() {
+        if (self.ambiguous && files.has_restrictive_shell_rule()) || self.unresolved {
             Some(level.unwrap_or(Level::Ask).max(Level::Ask))
         } else {
             level
@@ -906,11 +1493,29 @@ impl Call {
             _ => false,
         };
         if !applies { return false; }
-        let Some(root) = path_key_fold(path, self.fold) else { return false };
+        let roots: Vec<PathKey> = match &self.context {
+            Some(context) => match context.rule_keys(path) {
+                Ok(roots) => roots,
+                Err(()) => return true,
+            },
+            None => path_key_fold(path, self.fold)
+                .into_iter()
+                .map(|rel| PathKey { root: 0, rel })
+                .collect(),
+        };
         let fold = self.fold;
-        self.paths.iter().any(|path| {
-            below_fold(path, &root, fold)
-                || (matches!(self.operation, "grep" | "find") && below_fold(&root, path, fold))
+        self.paths.iter().any(|target| {
+            roots.iter().any(|rule| {
+                // An empty key names the root itself, not every root: an attachment
+                // scope must not deny unrelated workspace writes. The workspace root
+                // keeps its whole-tree scope.
+                if rule.rel.is_empty() && rule.root != target.root && rule.root != 0 {
+                    return false;
+                }
+                below_fold(&target.rel, &rule.rel, fold)
+                    || (matches!(self.operation, "grep" | "find")
+                        && below_fold(&rule.rel, &target.rel, fold))
+            })
         })
     }
 }
@@ -1168,6 +1773,303 @@ mod tests {
             let args = json!({"path":path}).to_string();
             let call = Call::for_tools("write_file", &args, None, Some(&tools));
             assert_eq!(call.strictest(&rules), Some(Level::Deny));
+        }
+    }
+
+    #[test]
+    fn attached_subdirectory_keeps_the_scope_its_rule_was_spelled_in() {
+        let root = Dir::new("alias-rebase");
+        let sub = root.0.join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        let tools = Tools::from_absolute(root.0.clone(), true, false).unwrap().with_dir(&sub).unwrap();
+        let rules = files(&[("deny", &["edit_file(nested/locked)"])], None);
+        let level = |name: &str, path: &str| {
+            let args = json!({"path": path}).to_string();
+            Call::for_tools(name, &args, target(name, &args), Some(&tools)).strictest(&rules)
+        };
+        // Attaching `nested` never rebases the rule onto the workspace-root `locked`.
+        for name in ["write_file", "edit_file"] {
+            assert_eq!(level(name, "locked"), None, "{name}");
+            assert_eq!(level(name, root.0.join("locked").to_str().unwrap()), None, "{name}");
+            assert_eq!(level(name, "nested/locked"), Some(Level::Deny), "{name}");
+            assert_eq!(level(name, "@nested/locked"), Some(Level::Deny), "{name}");
+            assert_eq!(level(name, sub.join("locked").to_str().unwrap()), Some(Level::Deny), "{name}");
+        }
+        // Searching across the workspace root does not widen the rule either.
+        let args = json!({"query": "locked"}).to_string();
+        let call = Call::for_tools("grep_search", &args, target("grep_search", &args), Some(&tools));
+        assert_eq!(call.strictest(&rules), None);
+    }
+
+    #[test]
+    fn attached_root_rule_does_not_deny_unrelated_workspace_writes() {
+        let root = Dir::new("alias-scope");
+        let sub = root.0.join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        let tools = Tools::from_absolute(root.0.clone(), true, false).unwrap().with_dir(&sub).unwrap();
+        let rules = files(&[("deny", &["edit_file(nested)"])], None);
+        let level = |path: &str| {
+            let args = json!({"path": path}).to_string();
+            Call::for_tools("write_file", &args, None, Some(&tools)).strictest(&rules)
+        };
+        assert_eq!(level("docs/other.txt"), None);
+        assert_eq!(level("nested/inner.txt"), Some(Level::Deny));
+        assert_eq!(level("@nested/inner.txt"), Some(Level::Deny));
+    }
+
+    fn simulated_windows_expand(text: &str) -> Option<String> {
+        if text
+            .split(['\\', '/'])
+            .any(|part| part.eq_ignore_ascii_case("UNRES~1"))
+        {
+            return None;
+        }
+        let mut out = text.to_owned();
+        for (short, long) in [
+            ("PROJE~1", "Project"),
+            ("DOCUME~1", "Documents"),
+            ("PERMIS~1.JSO", "permission-rules.json"),
+            ("HOOKS~1.JSO", "hooks.json"),
+            ("RUNNER~1", "runner"),
+        ] {
+            let needle = short.to_ascii_lowercase();
+            loop {
+                let lower = out.to_ascii_lowercase();
+                let Some(at) = lower.find(&needle) else { break };
+                out.replace_range(at..at + short.len(), long);
+            }
+        }
+        Some(out)
+    }
+
+    fn windows_call(name: &str, args: Value, extras: &[(&str, &str)]) -> Call {
+        let args = args.to_string();
+        Call::for_simulated_windows_folded_with(
+            name,
+            &args,
+            target(name, &args),
+            r"C:\Work\Project",
+            extras,
+            simulated_windows_expand,
+        )
+    }
+
+    #[test]
+    fn windows_path_rules_expand_short_names_and_attached_roots() {
+        let rules = files(
+            &[(
+                "deny",
+                &[
+                    "edit_file(Documents/secret.txt)",
+                    "edit_file(Documents/newfile.txt)",
+                    "edit_file(nested/Documents/secret.txt)",
+                    "edit_file(documents/extra-target.txt)",
+                    "read_file(docume~1/notes.txt)",
+                    "edit_file(budget~2024.txt)",
+                    "write_file(Documents/asks.txt)",
+                ],
+            ), ("ask", &["write_file(docume~1/secret.txt)"])],
+            None,
+        );
+        let extras = [
+            ("nested", r"C:\Work\Project\nested"),
+            ("extra", r"C:\Work\Attach"),
+        ];
+        let check = |name, args: Value| windows_call(name, args, &extras).strictest(&rules);
+        // Long rule, short target, ADS spelling and nonexistent leaf below an alias.
+        assert_eq!(
+            check("write_file", json!({"path": r"C:\Work\PROJE~1\DOCUME~1\secret.txt:stream"})),
+            Some(Level::Deny)
+        );
+        assert_eq!(
+            check("write_file", json!({"path": "docume~1\\newfile.txt"})),
+            Some(Level::Deny)
+        );
+        // Reverse: short rule spelling, long target.
+        assert_eq!(
+            check("read_file", json!({"path": r"C:\Work\Project\Documents\notes.txt"})),
+            Some(Level::Deny)
+        );
+        // Attached workspaces, both inside the main root and outside it.
+        assert_eq!(
+            check("write_file", json!({"path": "@nested/DOCUME~1/secret.txt"})),
+            Some(Level::Deny)
+        );
+        assert_eq!(
+            check("write_file", json!({"path": "@extra/DOCUME~1/extra-target.txt"})),
+            Some(Level::Deny)
+        );
+        // A literal tilde-bearing ordinary name is not an 8.3 alias.
+        assert_eq!(
+            check("write_file", json!({"path": "budget~2024.txt"})),
+            Some(Level::Deny)
+        );
+        // Multi-target patches inherit the strongest rule on any target.
+        assert_eq!(
+            check("apply_patch", json!({"patch": "*** Begin Patch\n*** Add File: docume~1\\secret.txt\n+x\n*** Add File: public.txt\n+y\n*** End Patch"})),
+            Some(Level::Deny)
+        );
+        // Deny beats Ask when both spellings resolve to the same file.
+        assert_eq!(
+            check("write_file", json!({"path": r"C:\Work\Project\Documents\secret.txt"})),
+            Some(Level::Deny)
+        );
+        // The canonical verbatim spelling of an authorized attachment target is the same file.
+        for path in [
+            r"\\?\C:\Work\Project\Documents\secret.txt",
+            r"\\?\C:\Work\Project\NESTED\DOCUME~1\secret.txt",
+            r"\\?\C:\Work\Attach\Documents\extra-target.txt",
+        ] {
+            assert_eq!(check("write_file", json!({"path": path})), Some(Level::Deny), "{path}");
+        }
+        // Path allow rules never grant access.
+        let grant = files(&[("allow", &["edit_file(Documents/secret.txt)"])], None);
+        assert_eq!(
+            windows_call("write_file", json!({"path": "docume~1\\secret.txt"}), &extras)
+                .strictest(&grant),
+            None
+        );
+        // Other drives do not match workspace-relative roots; UNC/device forms fail closed.
+        assert_eq!(
+            check("write_file", json!({"path": r"D:\Work\Project\Documents\secret.txt"})),
+            None
+        );
+        for suspicious in [
+            r"\\server\share\Documents\secret.txt",
+            r"\\?\C:\Other\Documents\secret.txt",
+            r"\\?\UNC\server\share\Documents\secret.txt",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Documents\secret.txt",
+            r"\\.\C:\Work\Project\Documents\secret.txt",
+            r"\\.\pipe\lyon",
+            r"C:relative\secret.txt",
+            "@unknown/Documents/secret.txt",
+            r"C:\Work\PROJE~1\UNRES~1\secret.txt",
+            "@nested/UNRES~1/secret.txt",
+            r"UNRES~1\secret.txt",
+        ] {
+            assert_eq!(
+                check("write_file", json!({"path": suspicious})),
+                Some(Level::Ask),
+                "{suspicious}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_configuration_expands_short_names() {
+        let context = PathContext::new(
+            true,
+            Fold::Insensitive,
+            r"C:\Work\Project",
+            vec![("cfg".into(), r"C:\Users\runner\AppData\Roaming\Lyon".into())],
+            simulated_windows_expand,
+        )
+        .unwrap();
+        let config = normalize_absolute_text(
+            r"C:\Users\runner\AppData\Roaming\Lyon",
+            true,
+            Fold::Insensitive,
+            simulated_windows_expand,
+        )
+        .unwrap();
+        let roots = ConfigRoot::Keys(vec![config.key.clone()]);
+        for path in [
+            r"@cfg/PERMIS~1.JSO",
+            r".lyon/HOOKS~1.JSO",
+            r"C:\Users\RUNNER~1\AppData\Roaming\Lyon\permission-rules.json",
+        ] {
+            let resolved = context.resolve_target(path).unwrap();
+            let alias = context.canonical_parent(&resolved);
+            assert!(protected_resolved(&resolved, &roots, alias.as_ref()), "{path}");
+        }
+        // An established configuration directory that cannot be normalized protects every
+        // sensitive filename; a platform without one protects none.
+        let hooks = context.resolve_target("@cfg/Normal/hooks.json").unwrap();
+        let alias = context.canonical_parent(&hooks);
+        assert!(protected_resolved(&hooks, &ConfigRoot::Unresolvable, None));
+        assert!(!protected_resolved(&hooks, &ConfigRoot::Unavailable, alias.as_ref()));
+        assert!(!protected_resolved(&hooks, &roots, alias.as_ref()));
+        assert!(context.resolve_target(".lyon/UNRES~1.JSO").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_protection_keeps_canonical_equivalence() {
+        let root = Dir::new("canonical-root");
+        let real = Dir::new("canonical-config");
+        let config_dir = real.0.join("lyon");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::write(config_dir.join("permission-rules.json"), "{}").unwrap();
+        let link = real.0.join("link");
+        std::os::unix::fs::symlink(&config_dir, &link).unwrap();
+        let context = PathContext::new(
+            false,
+            Fold::Sensitive,
+            root.0.to_str().unwrap(),
+            vec![("cfg".into(), config_dir.to_str().unwrap().into())],
+            identity_expand,
+        )
+        .unwrap();
+        let config = normalize_absolute_text(
+            config_dir.to_str().unwrap(),
+            false,
+            Fold::Sensitive,
+            identity_expand,
+        )
+        .unwrap();
+        let roots = ConfigRoot::Keys(vec![config.key.clone()]);
+        let linked = context
+            .resolve_target(link.join("permission-rules.json").to_str().unwrap())
+            .unwrap();
+        assert!(protected_resolved(
+            &linked,
+            &roots,
+            context.canonical_parent(&linked).as_ref()
+        ));
+        // Without the canonical parent the lexical path names another directory.
+        assert!(!protected_resolved(&linked, &roots, None));
+    }
+
+    #[test]
+    fn overlapping_attachments_keep_every_containing_root_key() {
+        let root = Dir::new("overlap-root");
+        let parent = Dir::new("overlap-parent");
+        let child = parent.0.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("locked"), "x").unwrap();
+        std::fs::write(child.join("other"), "x").unwrap();
+        let parent_alias = parent.0.file_name().unwrap().to_str().unwrap().to_owned();
+        let lock = files(&[("deny", &["edit_file(child/locked)"])], None);
+        let leaf = files(&[("deny", &["edit_file(locked)"])], None);
+        let attach = |order: [&Path; 2]| {
+            Tools::from_absolute(root.0.clone(), true, false)
+                .unwrap()
+                .with_dir(order[0])
+                .unwrap()
+                .with_dir(order[1])
+                .unwrap()
+        };
+        // Either attachment order leaves both roots describing the same file.
+        for tools in [attach([&parent.0, &child]), attach([&child, &parent.0])] {
+            for path in [
+                format!("@{parent_alias}/child/locked"),
+                "@child/locked".to_owned(),
+                child.join("locked").to_str().unwrap().to_owned(),
+                parent.0.join("child/locked").to_str().unwrap().to_owned(),
+            ] {
+                for rules in [&lock, &leaf] {
+                    let args = json!({"path": path}).to_string();
+                    let call =
+                        Call::for_tools("write_file", &args, target("write_file", &args), Some(&tools));
+                    assert_eq!(call.strictest(rules), Some(Level::Deny), "{path}");
+                }
+            }
+            // Neither spelling widens another file into the rule.
+            for path in ["@child/other".to_owned(), format!("@{parent_alias}/child/other")] {
+                let args = json!({"path": path}).to_string();
+                let call = Call::for_tools("write_file", &args, target("write_file", &args), Some(&tools));
+                assert_eq!(call.strictest(&lock), None, "{path}");
+            }
         }
     }
 

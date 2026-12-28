@@ -3739,6 +3739,19 @@ mod tests {
     }
 
     #[test]
+    fn cmd_line_preserves_quoted_paths_and_empty_arguments_verbatim() {
+        let expected = |command: &str| format!("/D /S /C \"chcp 65001 >nul & {command}\"");
+        for command in [
+            r#""C:\Program Files\Lyon\lyon.exe" --version"#,
+            r#"helper.exe "" "two words" """#,
+            r#""C:\Program Files\Lyon\" --out "D:\Output Folder\""#,
+            r#"helper.exe --label "two words" --path "C:\Path With Space\file.txt" --empty "" "raw \"quoted\" pair""#,
+        ] {
+            assert_eq!(cmd_line(command), expected(command), "{command}");
+        }
+    }
+
+    #[test]
     fn cmd_line_runs_each_line_and_drops_control_characters() {
         assert_eq!(
             cmd_line("cd \\tmp\r\n\r\ndir /b\n"),

@@ -712,7 +712,7 @@ fn snapshot(id: &str, state: &State, output: bool) -> Value {
             value["output"] = Value::Null;
         } else {
             let bytes: Vec<u8> = state.output.iter().copied().collect();
-            let text = String::from_utf8_lossy(&bytes);
+            let text = crate::tools::decode_shell_bytes(&bytes);
             #[cfg(target_os = "linux")]
             if state.code.is_some_and(|code| code != 0)
                 && (text.contains("Operation not permitted") || text.contains("EPERM"))
@@ -863,10 +863,12 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
         let mut state = lock(&state);
         let mut discard = (state.output.len() + n).saturating_sub(OUTPUT);
         state.truncated |= discard > 0;
-        // A cut may land inside a UTF-8 sequence; drop its leading continuation
-        // bytes too so the kept tail never starts with half a character.
-        while discard < state.output.len() && state.output[discard] & 0xC0 == 0x80 {
-            discard += 1;
+        if discard > 0 {
+            // A cut may land inside a UTF-8 sequence; drop its leading continuation
+            // bytes too so the kept tail never starts with half a character.
+            while discard < state.output.len() && state.output[discard] & 0xC0 == 0x80 {
+                discard += 1;
+            }
         }
         state.output.drain(..discard);
         state.output.extend(&buf[..n]);

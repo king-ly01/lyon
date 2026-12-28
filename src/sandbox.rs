@@ -20,7 +20,22 @@ pub(crate) mod trial;
 mod apply;
 #[cfg(any(windows, test))]
 mod boundary;
+#[cfg(any(windows, test))]
+pub(crate) use boundary::is_short_segment;
 mod approval;
+
+/// Expand and normalize a path supplied to an ordinary tool permission check, using the
+/// same short-name and boundary rules as the sandbox trial worker.
+#[cfg(windows)]
+pub(crate) fn normalize_permission_path(path: &Path) -> Result<std::path::PathBuf> {
+    boundary::guard(path)
+}
+
+/// Normalize a trusted root (workspace, attached directory or configuration directory).
+#[cfg(windows)]
+pub(crate) fn normalize_permission_root(path: &Path) -> Result<std::path::PathBuf> {
+    boundary::trusted(path)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum SandboxPolicy {
