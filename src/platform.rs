@@ -2749,7 +2749,7 @@ pub(crate) fn checked_name(name: &std::ffi::OsStr) -> Result<&std::ffi::OsStr> {
         || name == "."
         || name == ".."
         || name.encode_wide().any(|unit| {
-            matches!(unit, 0 | b'/' as u16 | b'\\' as u16) || unit < 0x20
+            unit == 0 || unit == u16::from(b'/') || unit == u16::from(b'\\') || unit < 0x20
         })
     {
         return Err("path must name an entry directly below the directory".into());
