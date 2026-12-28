@@ -50,8 +50,8 @@ fn path_guard_regex_matches_real_cr_lf_and_ordinary_windows_paths() {
     let guard = format!("-match {pattern}");
     assert_eq!(
         text.matches(&guard).count(),
-        4,
-        "all four PATH guards must use the single-quoted regex {pattern}"
+        2,
+        "both PATH guards in consolidated Set-LyonPathScopes must use the single-quoted regex {pattern}"
     );
     assert!(
         !text.contains("`r`n]"),
@@ -77,16 +77,20 @@ fn path_guard_regex_matches_real_cr_lf_and_ordinary_windows_paths() {
     ] {
         assert!(re.is_match(bad), "unsafe PATH entry accepted: {bad:?}");
     }
-    // LYON_NO_PATH_MODIFY skips both PATH-modification branches (local ZIP and remote).
+    // Both install branches (local ZIP and remote) delegate to Install-LyonStagedExe -> Set-LyonPathScopes.
+    assert_eq!(
+        text.matches("Install-LyonStagedExe $stage $exe $installDir $newVer").count(),
+        2,
+        "both install branches must delegate through Install-LyonStagedExe"
+    );
     assert_eq!(
         text.matches("if ($env:LYON_NO_PATH_MODIFY -eq '1')").count(),
-        2,
-        "both install branches must honour LYON_NO_PATH_MODIFY"
+        1,
+        "consolidated Set-LyonPathScopes must honour LYON_NO_PATH_MODIFY"
     );
-    for chunk in text.split("if ($env:LYON_NO_PATH_MODIFY -eq '1')").skip(1) {
-        let branch = chunk.split("} elseif").next().unwrap();
-        assert!(branch.contains("Write-Host \"Add $installDir to your PATH to run lyon.\""));
-        assert!(!branch.contains("SetEnvironmentVariable"), "PATH must stay untouched: {branch}");
-        assert!(!branch.contains("-match"), "no PATH validation when skipped: {branch}");
-    }
+    let chunk = text.split("if ($env:LYON_NO_PATH_MODIFY -eq '1')").nth(1).unwrap();
+    let branch = chunk.split("return").next().unwrap();
+    assert!(branch.contains("Write-Host \"Add $installDir to your PATH to run lyon.\""));
+    assert!(!branch.contains("SetEnvironmentVariable"), "PATH must stay untouched: {branch}");
+    assert!(!branch.contains("-match"), "no PATH validation when skipped: {branch}");
 }

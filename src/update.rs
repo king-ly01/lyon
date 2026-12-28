@@ -134,17 +134,13 @@ pub(crate) async fn startup_check() -> Option<UpdateNotice> {
     }
     let now = UNIX_EPOCH.elapsed().ok()?.as_secs();
     startup_at(&cache_path().ok()?, now, async {
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .user_agent(format!("lyon-rust/{CURRENT}"))
             .https_only(true)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(8));
-        if let Some(proxy) = platform::system_proxy_url().and_then(|u| reqwest::Proxy::all(&u).ok())
-        {
-            builder = builder.proxy(proxy);
-        }
-        let client = builder.build().ok()?;
+        let client = platform::with_system_proxy(builder).build().ok()?;
         let bytes = fetch(&client, &address(RELEASES).ok()?, RELEASES_LIMIT)
             .await
             .ok()?;
@@ -417,7 +413,7 @@ pub(crate) fn validate_executable(bytes: &[u8], asset: &str) -> Result<()> {
 /// and follows at most [`REDIRECTS`] redirects, to `https` addresses only when
 /// `https_only` is set.
 pub(crate) fn client(https_only: bool) -> Result<Client> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .user_agent(format!("lyon-rust/{CURRENT}"))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
@@ -430,10 +426,7 @@ pub(crate) fn client(https_only: bool) -> Result<Client> {
                 attempt.follow()
             }
         }));
-    if let Some(proxy) = platform::system_proxy_url().and_then(|u| reqwest::Proxy::all(&u).ok()) {
-        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1")));
-    }
-    builder
+    platform::with_system_proxy(builder)
         .build()
         .map_err(|_| crate::t!("无法初始化更新客户端").into())
 }

@@ -455,6 +455,14 @@ pub struct Model {
 const MISSING_CREDENTIAL: &str = "this model protocol requires an API key";
 
 impl Model {
+    pub(crate) fn configure_client(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.no_proxy || (endpoint_authenticated(self.api, self.key.is_some()) && self.base.scheme() == "http") {
+            builder.no_proxy()
+        } else {
+            crate::platform::with_system_proxy(builder)
+        }
+    }
+
     pub(crate) fn credential_kind(&self) -> Option<&'static str> {
         if self.key.is_some() { return Some("API key"); }
         if self.api != Api::Bedrock { return None; }
@@ -593,11 +601,16 @@ impl Model {
         let root = wire::root(api, base)?;
         // Bedrock always carries a credential: a bound key, the ambient bearer
         // token or a SigV4 signature.
-        require_tls(&root, key.is_some() || api == Api::Bedrock)?;
+        require_tls(&root, endpoint_authenticated(api, key.is_some()))?;
         wire::check_access(api, &root, &options, key.as_deref())?;
         let url = wire::route(api, &root, name, &options, key.as_deref())?.url;
         let idle_read_timeout = parse_idle_timeout(std::env::var("LYON_MODEL_IDLE_SECS").ok().as_deref());
-        let client = build_streaming_client(&url, key.is_some(), no_proxy, idle_read_timeout)?;
+        let client = build_streaming_client(
+            &url,
+            endpoint_authenticated(api, key.is_some()),
+            no_proxy,
+            idle_read_timeout,
+        )?;
         Ok(Self {
             api,
             admission: None,
@@ -671,8 +684,8 @@ impl Model {
         let _ = options;
         let base = normalize_base(base);
         let url = endpoint(&base)?;
-        require_tls(&url, key.is_some())?;
-        let client = build_client(&url, key.is_some(), no_proxy, LIST_TIMEOUT)?;
+        require_tls(&url, endpoint_authenticated(api, key.is_some()))?;
+        let client = build_client(&url, endpoint_authenticated(api, key.is_some()), no_proxy, LIST_TIMEOUT)?;
         let first = match Self::get_models(&client, models_url(&url), key).await {
             Ok(models) => return Ok((models, base)),
             Err(first) => first,
@@ -696,11 +709,11 @@ impl Model {
     ) -> Result<(Vec<String>, String)> {
         let options = options.clone().retain(api)?;
         let root = wire::root(api, base)?;
-        require_tls(&root, key.is_some() || api == Api::Bedrock)?;
+        require_tls(&root, endpoint_authenticated(api, key.is_some()))?;
         if api.requires_key() && key.is_none() { return Err(MISSING_CREDENTIAL.into()); }
         let mut url = wire::models_route(api, &root).ok_or_else(|| wire::UNSUPPORTED_LIST.to_owned())?;
         let route = wire::route(api, &root, "models", &options, key.as_deref())?;
-        let client = build_client(&url, key.is_some(), no_proxy, LIST_TIMEOUT)?;
+        let client = build_client(&url, endpoint_authenticated(api, key.is_some()), no_proxy, LIST_TIMEOUT)?;
         let mut ids: Vec<String> = Vec::new();
         let mut total = 0usize;
         for _ in 0..wire::LIST_PAGE_LIMIT {
@@ -1377,6 +1390,10 @@ fn endpoint(base: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn endpoint_authenticated(api: Api, key_present: bool) -> bool {
+    key_present || api == Api::Bedrock
+}
+
 fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
     if authenticated
         && url.scheme() != "https"
@@ -1415,7 +1432,11 @@ fn build_streaming_client(url: &Url, authenticated: bool, no_proxy: bool, idle_r
         .pool_max_idle_per_host(8)
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(idle_read_timeout);
-    if no_proxy || (authenticated && url.scheme() == "http") { builder = builder.no_proxy(); }
+    if no_proxy || (authenticated && url.scheme() == "http") {
+        builder = builder.no_proxy();
+    } else {
+        builder = crate::platform::with_system_proxy(builder);
+    }
     builder.build().map_err(|_| "could not initialize model client".into())
 }
 
@@ -1428,7 +1449,11 @@ fn build_client(url: &Url, authenticated: bool, no_proxy: bool, timeout: Duratio
         .pool_max_idle_per_host(8)
         .connect_timeout(Duration::from_secs(20))
         .timeout(timeout);
-    if no_proxy || (authenticated && url.scheme() == "http") { builder = builder.no_proxy(); }
+    if no_proxy || (authenticated && url.scheme() == "http") {
+        builder = builder.no_proxy();
+    } else {
+        builder = crate::platform::with_system_proxy(builder);
+    }
     builder.build().map_err(|_| "could not initialize model client".into())
 }
 

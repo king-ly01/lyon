@@ -4536,16 +4536,31 @@ pub fn cleanup_legacy_voice_assets_once() {
     });
 }
 
+pub(crate) fn download_client() -> Result<reqwest::Client> {
+    Ok(crate::platform::with_system_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(CONNECT)
+            .user_agent("Lyon-Voice/0.38.4"),
+    )
+    .build()?)
+}
+
+pub(crate) fn transcription_client(active_model: Option<&Model>) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    let builder = match active_model {
+        Some(model) => model.configure_client(builder),
+        None => crate::platform::with_system_proxy(builder),
+    };
+    Ok(builder.build()?)
+}
+
 pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let spec = find_native_spec(model_id).ok_or_else(|| {
         format!(
             "未知原生语音模型：{model_id}（Lyon 内置模型只有 sensevoice-small）"
         )
     })?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(CONNECT)
-        .user_agent("Lyon-Voice/0.38.4")
-        .build()?;
+    let client = download_client()?;
     let network = Network {
         client: &client,
         limits: LIMITS,
@@ -5358,6 +5373,24 @@ impl Default for StreamSession {
     }
 }
 
+fn replace_task(
+    slot: &mut Option<tokio::task::JoinHandle<Option<String>>>,
+    handle: Option<tokio::task::JoinHandle<Option<String>>>,
+) {
+    if let Some(previous) = slot.take() {
+        previous.abort();
+    }
+    *slot = handle;
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        for handle in self.polish.iter_mut().flatten() {
+            handle.abort();
+        }
+    }
+}
+
 /// Result of [`StreamSession::finish`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum FinishOutcome {
@@ -5538,7 +5571,7 @@ impl StreamSession {
             self.fallback_indexes.push(index);
             self.fallback_pcm.insert(index, pcm);
             if let Some(slot) = self.polish.get_mut(index) {
-                *slot = handle;
+                replace_task(slot, handle);
             }
         }
     }
@@ -5551,7 +5584,7 @@ impl StreamSession {
             return;
         }
         if let Some(slot) = self.polish.get_mut(index) {
-            *slot = handle;
+            replace_task(slot, handle);
         }
     }
 
@@ -5559,14 +5592,14 @@ impl StreamSession {
     /// `None` (polish off or no model) keeps the raw clause text.
     pub fn attach_polish(&mut self, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
         if let Some(slot) = self.polish.last_mut() {
-            *slot = handle;
+            replace_task(slot, handle);
         }
     }
 
     /// Layer 2 task for the clause at `index`; out of range is ignored.
     pub fn attach_polish_at(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
         if let Some(slot) = self.polish.get_mut(index) {
-            *slot = handle;
+            replace_task(slot, handle);
         }
     }
 
@@ -5601,7 +5634,7 @@ impl StreamSession {
         let first = self.polish.len().saturating_sub(n);
         if let Some(slots) = self.polish.get_mut(first..) {
             for (slot, handle) in slots.iter_mut().zip(handles) {
-                *slot = handle;
+                replace_task(slot, handle);
             }
         }
     }
@@ -5899,9 +5932,7 @@ async fn transcribe_audio_bytes_inner(
     let epoch = policy_epoch();
     let _ = (filename, mime, audio_ms);
     let lang_param = iso639_param(&cfg.language);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let client = transcription_client(active_model)?;
 
     // The built-in model is the only engine: a legacy `backend`/`source`/endpoint
     // is normalised away on load, so the native route always runs and nothing
@@ -6225,6 +6256,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("未检测到有效人声"), "{err}");
+    }
+
+    #[test]
+    fn r64_audio_length_boundary_is_quarter_second() {
+        let tone = |n: usize| -> Vec<i16> {
+            (0..n)
+                .map(|i| {
+                    (8000.0
+                        * (i as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin())
+                        as i16
+                })
+                .collect()
+        };
+        let err = condition_audio(tone(3999), SAMPLE_RATE)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("录音过短"), "{err}");
+        assert!(
+            condition_audio(tone(4000), SAMPLE_RATE).is_ok(),
+            "4000 samples is exactly 250 ms"
+        );
+        assert!(
+            condition_audio(tone(4001), SAMPLE_RATE).is_ok(),
+            "4001 samples is over 250 ms"
+        );
     }
 
     #[test]
@@ -11755,5 +11811,57 @@ Write-Output 'PWSh installer fixtures passed'
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("PWSh installer fixtures passed"));
+    }
+
+    struct DropMark(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropMark {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn wait_marked(mark: &std::sync::atomic::AtomicBool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !mark.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stalled task was not aborted");
+    }
+
+    fn stalled(mark: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> (tokio::task::JoinHandle<Option<String>>, tokio::sync::oneshot::Receiver<()>) {
+        let mark = mark.clone();
+        let (started, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _mark = DropMark(mark);
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+            None
+        });
+        (handle, rx)
+    }
+
+    #[tokio::test]
+    async fn cancelled_stream_session_aborts_stalled_polish_and_attachment_replacement() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut session = StreamSession::default();
+        session.committed.push("raw".into());
+        session.polish.push(None);
+        let (handle, started) = stalled(&dropped);
+        session.attach_polish(Some(handle));
+        started.await.unwrap();
+        drop(session);
+        wait_marked(&dropped).await;
+
+        let replaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut session = StreamSession::default();
+        session.committed.push("raw".into());
+        session.polish.push(None);
+        let (handle, started) = stalled(&replaced);
+        session.attach_polish(Some(handle));
+        started.await.unwrap();
+        session.attach_polish(None);
+        wait_marked(&replaced).await;
     }
 }

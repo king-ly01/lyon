@@ -4199,7 +4199,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut voice_rec_tts_epoch: u64 = crate::voice_daemon::tts_epoch();
     let mut voice_stt_tts_epoch: u64 = voice_rec_tts_epoch;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
-    let mut voice_preview: Option<tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>> = None;
+    let mut voice_preview: Option<PendingVoiceTick> = None;
     let mut voice_partial = String::new();
     let mut voice_draft_base: Option<String> = None;
     let mut voice_gate = VoiceTranscriptGate::default();
@@ -4953,8 +4953,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 // Harvest a completed streaming tick (~100-350ms warm daemon): the
                 // session comes back with the step, a frozen clause starts its
                 // Layer 2 polish task, and the live preview feeds barge-in.
-                if voice_preview.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                    let task = voice_preview.take().unwrap();
+                if voice_preview.as_ref().is_some_and(|(task, _)| task.is_finished()) {
+                    let (task, _guard) = voice_preview.take().unwrap();
                     if let Ok((session, step)) = chat.runtime.block_on(task) {
                         voice_stream = session;
                         if let Some(step) = step {
@@ -4971,8 +4971,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                 let cfg = crate::voice::VoiceConfig::load();
                                 let active_model = chat.engine.model();
                                 if crate::voice::polish_allowed(&cfg, &active_model)
-                                    && let Ok(client) = reqwest::Client::builder()
-                                        .timeout(std::time::Duration::from_secs(30))
+                                    && let Ok(client) = active_model
+                                        .configure_client(
+                                            reqwest::Client::builder()
+                                                .timeout(std::time::Duration::from_secs(30)),
+                                        )
                                         .build()
                                 {
                                     let model = active_model;
@@ -5027,7 +5030,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let mut session = std::mem::take(&mut voice_stream);
                     // `voice_stream` is a fresh default until the task is harvested;
                     // nothing reads it in between (the stop paths wait for the task).
-                    voice_preview = Some(chat.runtime.spawn(async move {
+                    voice_preview = Some(spawn_voice_preview(&chat.runtime, async move {
                         let step = session.tick(&tail, |pcm| async move {
                             crate::voice_daemon::preview_partial_warm(&pcm, crate::voice::SAMPLE_RATE, &pcfg).await
                         }).await;
@@ -5450,11 +5453,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 Action::Preview("/voice live".into())
             }
             Event::Key(key)
-                if key.kind == KeyEventKind::Press
-                    && voice_rec.is_none()
-                    && voice_stt.is_none()
-                    && !state.has_modal_or_menu()
-                    && voice_record_shortcut(&key) =>
+                if matches!(
+                    voice_key_route(voice_rec.is_some(), voice_stt.is_some(), &state, &key),
+                    Some(VoiceKeyRoute::StartRecording)
+                ) =>
             {
                 Action::Preview("/voice record".into())
             }
@@ -8631,6 +8633,34 @@ impl VoiceInstall {
     fn pending(&self) -> Option<&str> { self.target.as_deref() }
 }
 
+impl Drop for VoiceInstall {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn new<T>(task: &tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(task.abort_handle()))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
+}
+
 fn local_voice_selection(previous: &crate::voice::VoiceConfig, id: &str) -> crate::voice::VoiceConfig {
     crate::voice::VoiceConfig {
         schema_version: crate::voice::VOICE_SCHEMA_VERSION,
@@ -8742,7 +8772,7 @@ fn cancel_voice_streaming(
     partial: &mut String,
     preview: &mut Option<PendingVoiceTick>,
 ) {
-    if let Some(p) = preview.take() {
+    if let Some((p, _guard)) = preview.take() {
         p.abort();
     }
     stream.abort_all_tasks();
@@ -8779,7 +8809,21 @@ fn voice_stop_action(committed: usize, preview_pending: bool) -> VoiceStopAction
 /// Final text of a streaming session: the tail past the committed cursor is
 /// decoded once, then Layer 2 polish is awaited within budget. Falls back to
 /// the full-buffer transcription when streaming produced nothing usable.
-type PendingVoiceTick = tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>;
+type PendingVoiceTick = (
+    tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>,
+    AbortOnDrop,
+);
+
+fn spawn_voice_preview<F>(runtime: &tokio::runtime::Handle, future: F) -> PendingVoiceTick
+where
+    F: std::future::Future<Output = (crate::voice::StreamSession, Option<crate::voice::StreamStep>)>
+        + Send
+        + 'static,
+{
+    let task = runtime.spawn(future);
+    let guard = AbortOnDrop::new(&task);
+    (task, guard)
+}
 
 /// Upper bound on one full-engine decode during finalization. The streaming
 /// session and the retries are already bounded; without this a decoder that
@@ -8804,17 +8848,17 @@ async fn voice_stream_finish(
     ws: Option<std::path::PathBuf>,
 ) -> Result<crate::voice::TranscriptionResult> {
     let started = std::time::Instant::now();
-    if let Some(task) = pending
-        && let Ok((returned, step)) = task.await
-    {
-        session = returned;
-        if let Some(step) = step {
-            if let Some(failed) = step.fallback {
-                let index = failed.index;
-                session.attach_fallback_with_audio(index, spawn_clause_fallback(tokio::runtime::Handle::current(), failed.pcm.clone(), &cfg, model.as_ref(), ws.as_deref()), failed.pcm);
-            }
-            if let Some(clause) = step.committed_now {
-                session.attach_polish(spawn_clause_polish(model.as_ref(), &clause, &cfg, ws.as_deref()));
+    if let Some((task, _guard)) = pending {
+        if let Ok((returned, step)) = task.await {
+            session = returned;
+            if let Some(step) = step {
+                if let Some(failed) = step.fallback {
+                    let index = failed.index;
+                    session.attach_fallback_with_audio(index, spawn_clause_fallback(tokio::runtime::Handle::current(), failed.pcm.clone(), &cfg, model.as_ref(), ws.as_deref()), failed.pcm);
+                }
+                if let Some(clause) = step.committed_now {
+                    session.attach_polish(spawn_clause_polish(model.as_ref(), &clause, &cfg, ws.as_deref()));
+                }
             }
         }
     }
@@ -8903,10 +8947,12 @@ async fn voice_stream_finish(
                 let late = match session.take_fallback_task(*index) {
                     Some(task) if task.is_finished() => task.await.ok().flatten(),
                     Some(task) => {
+                        let mut abort = AbortOnDrop::new(&task);
                         let left = retry_by.saturating_duration_since(std::time::Instant::now());
                         if left.is_zero() {
                             // Nothing to wait with, but the task is not lost: it
                             // is parked back so a later retry or resolve can get it.
+                            abort.disarm();
                             session.park_fallback_task(*index, Some(task));
                             None
                         } else {
@@ -9000,7 +9046,10 @@ fn spawn_clause_polish(
     if !crate::voice::polish_allowed(cfg, model) {
         return None;
     }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
+    let client = model
+        .configure_client(reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)))
+        .build()
+        .ok()?;
     let model = model.clone();
     let cfg = cfg.clone();
     let ws = ws.map(std::path::Path::to_path_buf);
@@ -9021,7 +9070,7 @@ fn voice_config_ready_with(
 
 #[cfg(test)]
 mod voice_session_reset {
-    use super::{PendingVoiceTick, cancel_voice_streaming};
+    use super::{PendingVoiceTick, cancel_voice_streaming, spawn_voice_preview};
     use crate::voice::{SAMPLE_RATE, StreamSession};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -9057,17 +9106,33 @@ mod voice_session_reset {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        let in_flight = std::mem::take(&mut session);
+        let mut in_flight = std::mem::take(&mut session);
         assert_eq!(in_flight.committed_count(), 1);
+        let polish_guard = Arc::new(AtomicBool::new(false));
+        let polish_flag = polish_guard.clone();
+        let polish_started = Arc::new(AtomicBool::new(false));
+        let polish_started_flag = polish_started.clone();
+        let polish = tokio::spawn(async move {
+            let _guard = Dropped(polish_flag);
+            polish_started_flag.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            None
+        });
+        in_flight.attach_polish(Some(polish));
         let guard = Arc::new(AtomicBool::new(false));
         let task_guard = guard.clone();
-        preview = Some(tokio::spawn(async move {
+        let preview_started = Arc::new(AtomicBool::new(false));
+        let preview_started_flag = preview_started.clone();
+        preview = Some(spawn_voice_preview(&tokio::runtime::Handle::current(), async move {
             let _guard = Dropped(task_guard);
+            preview_started_flag.store(true, Ordering::SeqCst);
             let _session = in_flight;
             std::future::pending::<()>().await;
             (StreamSession::default(), None)
         }));
-        tokio::task::yield_now().await;
+        while !polish_started.load(Ordering::SeqCst) || !preview_started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
 
         cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
         assert!(!on, "voice_stream_on is cleared");
@@ -9076,12 +9141,14 @@ mod voice_session_reset {
         assert_eq!(session.committed_count(), 0, "no clause from the cancelled recording survives");
         assert_eq!(session.cursor(), 0);
         // The aborted task runs its drop path on the runtime before it is reaped.
-        let mut waited = 0;
-        while !guard.load(Ordering::SeqCst) && waited < 50 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            waited += 1;
+        for flag in [&guard, &polish_guard] {
+            let mut waited = 0;
+            while !flag.load(Ordering::SeqCst) && waited < 50 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                waited += 1;
+            }
+            assert!(flag.load(Ordering::SeqCst), "the aborted preview task released its session-owned polish task");
         }
-        assert!(guard.load(Ordering::SeqCst), "the aborted preview task released the session it owned");
         let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
         assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
     }
@@ -9133,7 +9200,7 @@ mod voice_session_reset {
         let pcm = [tone(60), vec![0i16; pause * frame]].concat();
         session.tick(&pcm, |_| async { Some("旧录音".to_owned()) }).await.expect("a clause commits");
         let in_flight = std::mem::take(&mut session);
-        preview = Some(tokio::spawn(async move {
+        preview = Some(spawn_voice_preview(&tokio::runtime::Handle::current(), async move {
             let _session = in_flight;
             std::future::pending::<()>().await;
             (StreamSession::default(), None)
@@ -9148,6 +9215,178 @@ mod voice_session_reset {
         assert_eq!(session.cursor(), 0);
         let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
         assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
+    }
+
+    #[tokio::test]
+    async fn cancelled_finalization_before_first_poll_aborts_captured_preview() {
+        use super::spawn_voice_preview;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task_dropped = dropped.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let task_started = started.clone();
+        let (task, guard) = spawn_voice_preview(&tokio::runtime::Handle::current(), async move {
+            let _guard = Dropped(task_dropped);
+            task_started.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            (StreamSession::default(), None)
+        });
+        while !started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let pending: Option<PendingVoiceTick> = Some((task, guard));
+        let finalization = async move {
+            let _captured = pending;
+            std::future::pending::<()>().await;
+        };
+        drop(finalization);
+        let mut waited = 0;
+        while !dropped.load(Ordering::SeqCst) && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert!(dropped.load(Ordering::SeqCst), "captured preview detached before finalization poll");
+    }
+
+    #[test]
+    fn voice_key_path_activates_stops_and_cancels_capture() {
+        use super::{
+            KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Picker, State, VoiceKeyRoute,
+            voice_key_route,
+        };
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+        let plain_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut release_enter = enter;
+        release_enter.kind = KeyEventKind::Release;
+        let idle = State::default();
+        assert_eq!(voice_key_route(false, false, &idle, &alt_v), Some(VoiceKeyRoute::StartRecording));
+        assert_eq!(voice_key_route(false, false, &idle, &f8), Some(VoiceKeyRoute::StartRecording));
+        assert_eq!(voice_key_route(false, false, &idle, &plain_v), None);
+        let modal = State {
+            picker: Some(Picker::sessions(vec![], None, &Default::default())),
+            ..State::default()
+        };
+        assert_eq!(voice_key_route(false, false, &modal, &alt_v), None);
+        // While capturing, shortcut repeats never restart or stop the active capture.
+        assert_eq!(voice_key_route(true, false, &idle, &alt_v), Some(VoiceKeyRoute::IgnoreShortcut));
+        assert_eq!(voice_key_route(true, false, &idle, &f8), Some(VoiceKeyRoute::IgnoreShortcut));
+        assert_eq!(voice_key_route(true, false, &idle, &enter), Some(VoiceKeyRoute::FinishRecording));
+        assert_eq!(voice_key_route(true, false, &idle, &esc), Some(VoiceKeyRoute::CancelRecording));
+        assert_eq!(voice_key_route(true, false, &idle, &release_enter), None);
+        // Finalization keeps frozen clauses / an in-flight preview; Esc never stops via this path.
+        assert_eq!(voice_key_route(false, true, &idle, &esc), Some(VoiceKeyRoute::CancelTranscription));
+        assert_eq!(voice_key_route(false, true, &idle, &enter), None);
+        assert_eq!(voice_key_route(false, true, &modal, &esc), None);
+    }
+
+    #[test]
+    fn voice_cancellation_and_delivery_guards_never_submit_unintended_prompt() {
+        use super::{
+            State, VoiceStopAction, apply_voice_live_draft, restore_voice_draft_base,
+            voice_idle_should_autosend, voice_stop_action,
+        };
+        let mut state = State::default();
+        state.fill_draft("已有草稿".into());
+        let mut base = Some(state.draft.clone());
+        apply_voice_live_draft(&mut state, base.as_deref(), "临时识别");
+        assert_eq!(state.draft, "已有草稿 临时识别");
+        restore_voice_draft_base(&mut state, &mut base);
+        assert_eq!(state.draft, "已有草稿");
+        assert_eq!(state.cursor, state.draft.len());
+        assert!(base.is_none());
+        assert_eq!(voice_stop_action(0, false), VoiceStopAction::FinalizePlain);
+        assert_eq!(voice_stop_action(1, false), VoiceStopAction::FinalizeStream);
+        assert_eq!(voice_stop_action(0, true), VoiceStopAction::FinalizeStream);
+        let mut cfg = crate::voice::VoiceConfig::default();
+        cfg.autosend = true;
+        assert!(voice_idle_should_autosend(&cfg, false, false, false, false, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, true, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, true, false, false, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, true, false, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, true, false, false, false, "识别完成", true, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "好", false, false, Some(100)));
+        cfg.autosend = false;
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "识别完成", false, false, None));
+    }
+
+    #[tokio::test]
+    async fn pause_boundary_commits_at_threshold_and_cancel_discards_the_clause() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause_frames = crate::voice::PAUSE_COMMIT_MS as usize / 20;
+        let speech = tone(60);
+        let mut session = StreamSession::default();
+        let below = [speech.clone(), vec![0i16; (pause_frames - 1) * frame]].concat();
+        let step = session
+            .tick(&below, |_| async { Some("不该提前提交".to_owned()) })
+            .await
+            .unwrap();
+        assert!(step.committed_now.is_none(), "just below the pause boundary must stay a preview: {step:?}");
+        assert_eq!(session.committed_count(), 0);
+        let at = [speech, vec![0i16; pause_frames * frame]].concat();
+        let step = session
+            .tick(&at, |_| async { Some("边界提交".to_owned()) })
+            .await
+            .unwrap();
+        assert_eq!(step.committed_now.as_deref(), Some("边界提交"));
+        assert_eq!(session.committed_count(), 1);
+        let mut on = true;
+        let mut partial = session.committed_text();
+        let mut preview = None;
+        cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
+        assert!(!on && partial.is_empty());
+        assert_eq!(session.committed_count(), 0);
+        assert_eq!(session.cursor(), 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_model_installation_is_aborted_by_cancel_and_drop() {
+        use super::VoiceInstall;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for drop_path in [false, true] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let task_flag = flag.clone();
+            let started = Arc::new(AtomicBool::new(false));
+            let started_flag = started.clone();
+            let task = tokio::spawn(async move {
+                let _guard = Dropped(task_flag);
+                started_flag.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!()
+            });
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            let mut install = VoiceInstall {
+                generation: 0,
+                target: Some("sensevoice-small".into()),
+                task: Some(task),
+            };
+            if drop_path {
+                drop(install);
+            } else {
+                install.cancel();
+            }
+            let mut waited = 0;
+            while !flag.load(Ordering::SeqCst) && waited < 50 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                waited += 1;
+            }
+            assert!(flag.load(Ordering::SeqCst), "stalled download task survived drop_path={drop_path}");
+        }
     }
 
     #[test]
@@ -9941,6 +10180,54 @@ fn voice_esc_cancels(state: &State, pending_voice: bool, key: &KeyEvent) -> bool
 fn voice_key_yields_to_dialog(state: &State, key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Esc | KeyCode::Enter)
         && (state.approval.is_some() || state.question.is_some() || state.update.prompting())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceKeyRoute {
+    IgnoreShortcut,
+    CancelRecording,
+    FinishRecording,
+    CancelTranscription,
+    StartRecording,
+}
+
+fn voice_key_route(
+    has_recorder: bool,
+    has_transcription: bool,
+    state: &State,
+    key: &KeyEvent,
+) -> Option<VoiceKeyRoute> {
+    if (has_recorder || has_transcription) && voice_record_shortcut(key) {
+        return Some(VoiceKeyRoute::IgnoreShortcut);
+    }
+    let press = key.kind == KeyEventKind::Press;
+    if has_recorder
+        && press
+        && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        && !voice_key_yields_to_dialog(state, key)
+    {
+        return Some(if key.code == KeyCode::Esc {
+            VoiceKeyRoute::CancelRecording
+        } else {
+            VoiceKeyRoute::FinishRecording
+        });
+    }
+    if has_transcription
+        && press
+        && !voice_key_yields_to_dialog(state, key)
+        && voice_esc_cancels(state, true, key)
+    {
+        return Some(VoiceKeyRoute::CancelTranscription);
+    }
+    if press
+        && !has_recorder
+        && !has_transcription
+        && !state.has_modal_or_menu()
+        && voice_record_shortcut(key)
+    {
+        return Some(VoiceKeyRoute::StartRecording);
+    }
+    None
 }
 
 fn show_voice_config<W: Write>(
