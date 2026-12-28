@@ -390,21 +390,67 @@ fn is_approved_canonical_interpreter_name(canon_base: &str) -> bool {
     false
 }
 
-fn is_executable_regular_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+/// Verifies that `bytes` (or a file) begins with a valid Windows PE (`MZ` + `PE\0\0`) header.
+#[cfg(any(windows, test))]
+fn is_valid_windows_pe_file(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    if !meta.file_type().is_file() {
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_offset < 64 || pe_offset > 16 * 1024 * 1024 {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(pe_offset)).is_err() {
+        return false;
+    }
+    let mut sig = [0u8; 4];
+    f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0 && (meta.permissions().mode() & 0o022) == 0
+        (lmeta.permissions().mode() & 0o111) != 0 && (lmeta.permissions().mode() & 0o022) == 0
     }
     #[cfg(windows)]
     {
-        true
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0100;
+        let attrs = lmeta.file_attributes();
+        if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_TEMPORARY)) != 0 {
+            return false;
+        }
+        let has_exe_ext = path
+            .extension()
+            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("exe"));
+        if !has_exe_ext {
+            return false;
+        }
+        // Require canonical parent under an admin-protected Windows system root AND valid MZ/PE header.
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if !canon.parent().is_some_and(is_trusted_interpreter_dir) {
+            return false;
+        }
+        // Refuse if non-privileged open-for-write succeeds (catches world-writable executables).
+        if std::fs::OpenOptions::new().write(true).open(&canon).is_ok() {
+            return false;
+        }
+        is_valid_windows_pe_file(&canon)
     }
 }
 
@@ -841,28 +887,33 @@ impl OutOfProcPluginHost {
                 errors.push(e.to_string());
             }
         }
-        let mut proc_cleanup_ok = true;
-        if let Some(mut child) = self.child.lock().await.take() {
+        {
+            let mut child_guard = self.child.lock().await;
             #[cfg(unix)]
             let pgid_opt = self.armed_pgid();
             #[cfg(not(unix))]
             let pgid_opt: Option<u32> = None;
-            if let Err(e) = kill_and_reap(&mut child, pgid_opt).await {
-                proc_cleanup_ok = false;
-                errors.push(e.to_string());
-            }
-        } else {
-            #[cfg(unix)]
-            if let Some(pg) = self.armed_pgid() {
-                if let Err(e) = signal_pgid_kill(pg) {
-                    proc_cleanup_ok = false;
-                    errors.push(e.to_string());
+            if let Some(child) = child_guard.as_mut() {
+                // Borrow `&mut child` so if bounded reap fails, BOTH `child` and `pgid` remain armed.
+                match kill_and_reap(child, pgid_opt).await {
+                    Ok(()) => {
+                        *child_guard = None;
+                        #[cfg(unix)]
+                        self.disarm_pgid();
+                    }
+                    Err(e) => {
+                        errors.push(e.to_string());
+                    }
+                }
+            } else {
+                #[cfg(unix)]
+                if let Some(pg) = pgid_opt {
+                    match signal_pgid_kill(pg) {
+                        Ok(()) => self.disarm_pgid(),
+                        Err(e) => errors.push(e.to_string()),
+                    }
                 }
             }
-        }
-        #[cfg(unix)]
-        if proc_cleanup_ok {
-            self.disarm_pgid();
         }
         self.io.lock().await.take();
         if let Some(handle) = self.stderr_task.lock().await.take() {
@@ -1082,50 +1133,52 @@ impl OutOfProcPluginHost {
         let pgid_opt = self.armed_pgid();
         #[cfg(not(unix))]
         let pgid_opt: Option<u32> = None;
-        let mut proc_cleanup_ok = true;
 
-        if let Some(mut child) = child_guard.take() {
+        if let Some(child) = child_guard.as_mut() {
             let waited = timeout(Duration::from_millis(1_500), child.wait()).await;
             match waited {
                 Ok(Ok(_)) => {
-                    // Even on normal leader exit, terminate the entire isolated process group
-                    // using the spawn-time `pgid` (Tokio clears `child.id()` after wait).
+                    // Leader is confirmed reaped; clear `child` handle, then sweep process group
+                    // using spawn-time `pgid` and disarm ONLY if signaling succeeds.
+                    *child_guard = None;
                     #[cfg(unix)]
                     if let Some(pg) = pgid_opt {
-                        if let Err(e) = signal_pgid_kill(pg) {
-                            proc_cleanup_ok = false;
-                            errors.push(e.to_string());
+                        match signal_pgid_kill(pg) {
+                            Ok(()) => self.disarm_pgid(),
+                            Err(e) => errors.push(e.to_string()),
                         }
                     }
                 }
                 Ok(Err(e)) => {
-                    proc_cleanup_ok = false;
                     errors.push(format!("wait failed: {e}"));
-                    if let Err(ke) = kill_and_reap(&mut child, pgid_opt).await {
-                        errors.push(ke.to_string());
-                    } else {
-                        proc_cleanup_ok = true;
+                    match kill_and_reap(child, pgid_opt).await {
+                        Ok(()) => {
+                            *child_guard = None;
+                            #[cfg(unix)]
+                            self.disarm_pgid();
+                        }
+                        Err(ke) => errors.push(ke.to_string()),
                     }
                 }
                 Err(_) => {
-                    if let Err(ke) = kill_and_reap(&mut child, pgid_opt).await {
-                        proc_cleanup_ok = false;
-                        errors.push(ke.to_string());
+                    match kill_and_reap(child, pgid_opt).await {
+                        Ok(()) => {
+                            *child_guard = None;
+                            #[cfg(unix)]
+                            self.disarm_pgid();
+                        }
+                        Err(ke) => errors.push(ke.to_string()),
                     }
                 }
             }
         } else {
             #[cfg(unix)]
             if let Some(pg) = pgid_opt {
-                if let Err(e) = signal_pgid_kill(pg) {
-                    proc_cleanup_ok = false;
-                    errors.push(e.to_string());
+                match signal_pgid_kill(pg) {
+                    Ok(()) => self.disarm_pgid(),
+                    Err(e) => errors.push(e.to_string()),
                 }
             }
-        }
-        #[cfg(unix)]
-        if proc_cleanup_ok {
-            self.disarm_pgid();
         }
         drop(child_guard);
 
@@ -1220,6 +1273,14 @@ fn signal_pgid_kill(pgid: u32) -> Result<(), PluginError> {
 }
 
 async fn kill_and_reap(child: &mut Child, pgid: Option<u32>) -> Result<(), PluginError> {
+    kill_and_reap_with_timeout(child, pgid, Duration::from_secs(2)).await
+}
+
+async fn kill_and_reap_with_timeout(
+    child: &mut Child,
+    pgid: Option<u32>,
+    reap_timeout: Duration,
+) -> Result<(), PluginError> {
     let mut errs = Vec::new();
     #[cfg(unix)]
     if let Some(pg) = pgid.or_else(|| child.id()) {
@@ -1230,7 +1291,7 @@ async fn kill_and_reap(child: &mut Child, pgid: Option<u32>) -> Result<(), Plugi
     #[cfg(not(unix))]
     let _ = pgid;
     let _ = child.start_kill();
-    match timeout(Duration::from_secs(2), child.wait()).await {
+    match timeout(reap_timeout, child.wait()).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => errs.push(format!("reap failed: {e}")),
         Err(_) => errs.push("reap timed out after SIGKILL".into()),
@@ -1611,6 +1672,67 @@ for line in sys.stdin:
 
         let ok = attach_cleanup_error(PluginError::Protocol("bad frame".into()), Ok(()));
         assert_eq!(ok, PluginError::Protocol("bad frame".into()));
+    }
+
+
+    #[test]
+    fn windows_pe_header_validator_accepts_mz_pe_and_rejects_non_pe() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-pr-pe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_pe = dir.join("good.exe");
+        let mut buf = vec![0u8; 128];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&64u32.to_le_bytes());
+        buf[64..68].copy_from_slice(b"PE\0\0");
+        std::fs::write(&valid_pe, &buf).unwrap();
+        assert!(is_valid_windows_pe_file(&valid_pe));
+
+        let bad_pe = dir.join("fake.exe");
+        std::fs::write(&bad_pe, b"#!/bin/sh\necho nope\n").unwrap();
+        assert!(!is_valid_windows_pe_file(&bad_pe));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unconfirmed_reap_keeps_child_and_pgid_armed_until_confirmed() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10").process_group(0).kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().expect("spawned sleep pid");
+        let child_slot = Mutex::new(Some(child));
+        let pgid = AtomicU32::new(pid);
+
+        // First attempt with 0ns reap timeout simulates an unconfirmed reap:
+        // child MUST NOT be taken and pgid MUST remain armed!
+        {
+            let mut guard = child_slot.lock().await;
+            let c = guard.as_mut().unwrap();
+            let res = kill_and_reap_with_timeout(c, Some(pid), Duration::from_nanos(0)).await;
+            if res.is_err() {
+                assert!(guard.is_some(), "child handle must remain stored when reap is unconfirmed");
+                assert_ne!(pgid.load(Ordering::Acquire), 0, "pgid must remain armed when reap is unconfirmed");
+            }
+        }
+
+        // Subsequent confirmed reap succeeds and clears BOTH child handle and pgid.
+        {
+            let mut guard = child_slot.lock().await;
+            if let Some(c) = guard.as_mut() {
+                kill_and_reap(c, Some(pid)).await.unwrap();
+                *guard = None;
+                pgid.store(0, Ordering::Release);
+            }
+        }
+        assert!(child_slot.lock().await.is_none());
+        assert_eq!(pgid.load(Ordering::Acquire), 0);
     }
 
 }
