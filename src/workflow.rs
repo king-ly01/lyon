@@ -112,21 +112,10 @@ pub struct WorkflowRunState {
     pub updated_ms: u64,
 }
 
-pub fn workflows_root() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("lyon-rust").join("workflows");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("lyon-rust")
-                .join("workflows");
-        }
-    }
-    PathBuf::from(".lyon").join("workflows")
+pub fn workflows_root() -> Result<PathBuf> {
+    let config = crate::platform::config_root()?;
+    if !config.is_absolute() { return Err("workflow configuration needs an absolute home directory".into()); }
+    Ok(config.join("workflows"))
 }
 
 fn canonical_ws(p: &Path) -> String {
@@ -169,14 +158,41 @@ fn truncate_output(s: &str) -> String {
     format!("{}...[truncated]", utf8_prefix(s, MAX_NODE_OUTPUT_BYTES))
 }
 
+fn dependency_key(id: &str) -> String {
+    let suffix: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("LYON_WF_DEP_{suffix}")
+}
 fn expand_dep_templates(template: &str, deps: &BTreeMap<String, String>) -> String {
-    let mut out = template.to_string();
-    for (id, val) in deps {
-        let placeholder = format!("{{{{dep.{id}}}}}");
-        if out.contains(&placeholder) {
-            out = out.replace(&placeholder, utf8_prefix(val, 4096));
+    // Scan only the template; dependency output is opaque, never a second template.
+    let mut rest = template;
+    let mut out = String::with_capacity(rest.len());
+    while let Some((prefix, key)) = rest.split_once("{{dep.") {
+        out.push_str(prefix);
+        let Some((id, tail)) = key.split_once("}}") else {
+            out.push_str("{{dep.");
+            rest = key;
+            break;
+        };
+        if let Some(value) = deps.get(id) {
+            out.push_str(utf8_prefix(value, 4096));
+            rest = tail;
+        } else {
+            out.push_str("{{dep.");
+            out.push_str(id);
+            out.push_str("}}");
+            rest = tail;
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -306,7 +322,11 @@ pub fn topological_waves(spec: &WorkflowSpec) -> Result<Vec<Vec<String>>> {
         dependents.entry(n.id.clone()).or_default();
     }
     for n in &spec.nodes {
+        let mut keys = BTreeSet::new();
         for dep in &n.depends_on {
+            if n.kind == NodeKind::Shell && !keys.insert(dependency_key(dep)) {
+                return Err(format!("ambiguous dependency environment for '{}'", n.id).into());
+            }
             if !ids.contains(dep) {
                 return Err(format!("node '{}' depends on unknown node '{dep}'", n.id).into());
             }
@@ -355,14 +375,28 @@ pub fn topological_waves(spec: &WorkflowSpec) -> Result<Vec<Vec<String>>> {
     Ok(waves)
 }
 
+// Persisting a rewritten command would make resume execute a different workflow.
+// Reject credentials in the spec before dispatch, rather than altering the spec.
+fn validate_persistence(spec: &WorkflowSpec) -> Result<()> {
+    let clean = |value: &str| crate::store::redact_output(value) == value;
+    if !clean(&spec.name) || spec.nodes.iter().any(|n| {
+        [&n.id, &n.command, &n.prompt, &n.agent, &n.description].iter().any(|v| !clean(v))
+            || n.depends_on.iter().any(|v| !clean(v))
+    }) {
+        return Err("workflow contains a credential; use an external credential reference".into());
+    }
+    Ok(())
+}
+
 pub fn save_run(dir: &Path, state: &WorkflowRunState) -> Result<()> {
+    validate_persistence(&state.spec)?;
     let mut nodes_map = Map::new();
     for (id, st) in &state.nodes {
         nodes_map.insert(
             id.clone(),
             json!({
                 "status": st.status.as_str(),
-                "output": st.output,
+                "output": crate::store::redact_output(&st.output),
                 "elapsed_ms": st.elapsed_ms,
             }),
         );
@@ -593,6 +627,23 @@ pub(crate) fn new_run(spec: WorkflowSpec, cwd: &Path, policy: SandboxPolicy) -> 
     }
 }
 
+// The runner must yield on I/O. Owning its future here lets timeout cancel it
+// before state is saved, rather than detaching work from a failed node.
+type AgentFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + 'a>>;
+type AgentRunner<'a> = dyn Fn(&WorkflowNode, &str) -> AgentFuture<'static> + Sync + 'a;
+
+fn run_agent(node: &WorkflowNode, prompt: &str, runner: &AgentRunner<'_>) -> Result<String> {
+    let timeout = Duration::from_secs(node.timeout_secs.clamp(1, MAX_TIMEOUT_SECS));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::time::timeout(timeout, runner(node, prompt))
+                .await
+                .map_err(|_| format!("agent timed out after {}s", timeout.as_secs()))?
+        })
+}
+
 /// Check and execute the same snapshot. No approval channel is polled on the terminal thread.
 pub(crate) fn execute(
     dir: &Path,
@@ -600,7 +651,7 @@ pub(crate) fn execute(
     cwd: &Path,
     policy: Permissions,
     approval: Option<(&str, Option<&str>)>,
-    agent_runner: Option<&(dyn Fn(&WorkflowNode, &str) -> Result<String> + Sync)>,
+    agent_runner: Option<&AgentRunner<'_>>,
 ) -> Result<WorkflowRunState> {
     let effective_policy = policy.effective_sandbox().max(initial.sandbox_policy);
     if effective_policy == SandboxPolicy::ReadOnly {
@@ -611,6 +662,7 @@ pub(crate) fn execute(
     }
     initial.sandbox_policy = effective_policy;
     let spec = &initial.spec;
+    validate_persistence(spec)?;
     let waves = topological_waves(spec)?;
     let max_conc = spec.max_concurrency.clamp(1, MAX_CONCURRENCY_LIMIT);
     let node_map: BTreeMap<_, _> = spec
@@ -704,7 +756,7 @@ pub(crate) fn execute(
                         let needs_approval = waiting.contains(node.id.as_str());
                         s.spawn(move || {
                             let start = Instant::now();
-                            let node_state = match node.kind {
+                            let mut node_state = match node.kind {
                                 NodeKind::Approval => NodeRunState {
                                     status: NodeStatus::AwaitingApproval,
                                     output: if node.description.is_empty() {
@@ -715,10 +767,12 @@ pub(crate) fn execute(
                                     elapsed_ms: 0,
                                 },
                                 NodeKind::Agent => {
-                                    let rendered_prompt =
-                                        expand_dep_templates(&node.prompt, dep_ref);
+                                    let declared = node.depends_on.iter()
+                                        .filter_map(|id| dep_ref.get(id).map(|v| (id.clone(), v.clone())))
+                                        .collect();
+                                    let rendered_prompt = expand_dep_templates(&node.prompt, &declared);
                                     match agent_runner {
-                                        Some(runner) => match runner(node, &rendered_prompt) {
+                                        Some(runner) => match run_agent(node, &rendered_prompt, runner) {
                                             Ok(out) => NodeRunState {
                                                 status: NodeStatus::Completed,
                                                 output: truncate_output(out.trim()),
@@ -748,17 +802,9 @@ pub(crate) fn execute(
                                         Ok(mut cmd) => {
                                             for dep in &node.depends_on {
                                                 if let Some(val) = dep_ref.get(dep) {
-                                                    let key = format!(
-                                                        "LYON_WF_DEP_{}",
-                                                        dep.chars()
-                                                            .map(|c| if c.is_ascii_alphanumeric() {
-                                                                c.to_ascii_uppercase()
-                                                            } else {
-                                                                '_'
-                                                            })
-                                                            .collect::<String>()
-                                                    );
-                                                    cmd.env(key, utf8_prefix(val, 4096));
+                                                    let key = dependency_key(dep);
+                                                    let value = val.replace('\0', "\u{fffd}");
+                                                    cmd.env(key, utf8_prefix(&value, 4096));
                                                 }
                                             }
                                             let timeout = Duration::from_secs(
@@ -790,6 +836,7 @@ pub(crate) fn execute(
                                 }
                             };
 
+                            node_state.output = crate::store::redact_output(&node_state.output);
                             if matches!(
                                 node_state.status,
                                 NodeStatus::Failed | NodeStatus::AwaitingApproval
@@ -809,7 +856,14 @@ pub(crate) fn execute(
                     })
                     .collect();
                 for h in handles {
-                    let _ = h.join();
+                    if h.join().is_err() {
+                        let mut slot = save_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(
+                                "workflow node thread panicked; aborting remaining waves".to_string(),
+                            );
+                        }
+                    }
                 }
             });
             if save_err.lock().unwrap().is_some() {
@@ -927,6 +981,169 @@ mod tests {
         )
     }
 
+    #[test]
+    fn batch45_scope() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("wf45-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&base)?;
+        let mut nodes = vec![
+            shell_node("a", vec![], ""),
+            shell_node("b", vec![], ""),
+            shell_node("c", vec!["a"], ""),
+        ];
+        for n in &mut nodes {
+            n.kind = NodeKind::Agent;
+            n.prompt = match n.id.as_str() {
+                "a" => "allowed",
+                "b" => "private",
+                _ => "{{dep.a}} {{dep.b}}",
+            }
+            .into();
+        }
+        let state = new_run(
+            WorkflowSpec {
+                name: "scope".into(),
+                max_concurrency: 2,
+                nodes,
+            },
+            &base,
+            SandboxPolicy::Off,
+        );
+        let result = execute(
+            &base.join("runs"),
+            state,
+            &base,
+            Permissions::default(),
+            None,
+            Some(&|_, prompt| Box::pin(std::future::ready(Ok(prompt.to_owned())))),
+        )?;
+        fs::remove_dir_all(&base)?;
+        assert_eq!(result.nodes["c"].output, "allowed {{dep.b}}");
+        Ok(())
+    }
+    #[test]
+    fn batch45_env_collision() {
+        let spec = WorkflowSpec {
+            name: "collision".into(),
+            max_concurrency: 1,
+            nodes: vec![
+                shell_node("a-b", vec![], "echo one"),
+                shell_node("a_b", vec![], "echo two"),
+                shell_node("c", vec!["a-b", "a_b"], "echo $LYON_WF_DEP_A_B"),
+            ],
+        };
+        assert!(topological_waves(&spec).is_err());
+    }
+    #[test]
+    fn batch45_nul() -> Result<()> {
+        let base =
+            std::env::temp_dir().join(format!("wf45-nul-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&base)?;
+        let spec = WorkflowSpec {
+            name: "nul".into(),
+            max_concurrency: 1,
+            nodes: vec![
+                shell_node("a", vec![], r"printf 'a\000b'"),
+                shell_node("b", vec!["a"], r#"printf '%s' "$LYON_WF_DEP_A""#),
+            ],
+        };
+        let result = execute_or_resume(&base.join("runs"), "run", spec, &base, SandboxPolicy::Off)?;
+        fs::remove_dir_all(&base)?;
+        assert_eq!(result.nodes["b"].status, NodeStatus::Completed);
+        assert_eq!(result.nodes["b"].output, "a\u{fffd}b");
+        Ok(())
+    }
+    #[test]
+    fn workflow_private_outputs57() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("privacy57-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&base)?;
+        let mut node = shell_node("private", vec![], "");
+        node.kind = NodeKind::Agent;
+        node.prompt = "token=SECRETSPEC57".into();
+        let mut run = new_run(WorkflowSpec { name: "private".into(), max_concurrency: 1, nodes: vec![node] },
+                              &base, SandboxPolicy::Off);
+        let id = run.run_id.clone();
+        let dir = base.join("runs");
+        assert!(save_run(&dir, &run).is_err());
+        assert!(!dir.exists());
+        run.spec.nodes[0].prompt = "test".into();
+        execute(&dir, run, &base, Permissions::default(), None, Some(&|_, _| {
+            Box::pin(async { Ok("status: done token=PRIVATE57".into()) })
+        }))?;
+        let output = &load_run(&dir, &id)?.nodes["private"].output;
+        assert!(output.contains("done") && !output.contains("PRIVATE57"));
+        assert!(!fs::read_to_string(run_path(&dir, &id)?)?.contains("PRIVATE57"));
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn agent_timeout_drops_future_before_retry57() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let base = std::env::temp_dir().join(format!("wf57-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&base)?;
+        let dir = base.join("runs");
+        let mut nodes = vec![shell_node("done", vec![], ""), shell_node("slow", vec![], ""),
+            shell_node("after", vec!["done", "slow"], "")];
+        for node in &mut nodes {
+            node.kind = NodeKind::Agent;
+            node.prompt = "test".into();
+            node.timeout_secs = 1;
+        }
+        let run = new_run(WorkflowSpec { name: "deadline".into(), max_concurrency: 2, nodes },
+                          &base, SandboxPolicy::Off);
+        let id = run.run_id.clone();
+        let pending = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls = Mutex::new(Vec::new());
+        let runner = |node: &WorkflowNode, _: &str| -> AgentFuture<'static> {
+            let slow = node.id == "slow" && !calls.lock().unwrap().contains(&node.id);
+            calls.lock().unwrap().push(node.id.clone());
+            let token = pending.clone();
+            let path = base.join(&node.id);
+            Box::pin(async move {
+                if slow {
+                    token.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+                Ok("once".into())
+            })
+        };
+        let start = Instant::now();
+        execute(&dir, run, &base, Permissions::default(), None, Some(&runner))?;
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
+        assert_eq!(std::sync::Arc::strong_count(&pending), 1);
+        let state = load_run(&dir, &id)?;
+        assert_eq!(state.nodes["slow"].status, NodeStatus::Failed);
+        assert!(state.nodes["slow"].output.contains("timed out"));
+        assert!(base.join("done").exists());
+        assert!(!base.join("slow").exists() && !base.join("after").exists());
+        execute(&dir, state, &base, Permissions::default(), None, Some(&runner))?;
+        let final_state = load_run(&dir, &id)?;
+        assert!(final_state.nodes.values().all(|n| n.status == NodeStatus::Completed));
+        assert_eq!(calls.into_inner().unwrap().len(), 4);
+        assert!(base.join("slow").exists() && base.join("after").exists());
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn accept45_cancel() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("wf45-cancel-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&base)?;
+        let mut nodes = vec![shell_node("source",vec![],""),shell_node("next",vec!["source"],"")];
+        for node in &mut nodes { node.kind=NodeKind::Agent; node.prompt="{{dep.source}}".into(); }
+        let run = new_run(WorkflowSpec{name:"cancel".into(),max_concurrency:1,nodes},&base,SandboxPolicy::Off);
+        let calls=Mutex::new(Vec::new());
+        let state=execute(&base.join("runs"),run,&base,Permissions::default(),None,Some(&|node,_|{
+            calls.lock().unwrap().push(node.id.clone()); Box::pin(async { Err("cancelled".into()) })
+        }))?;
+        assert_eq!(calls.into_inner().unwrap(),["source"]);
+        assert_eq!(state.nodes["source"].status,NodeStatus::Failed);
+        assert_ne!(state.nodes["next"].status,NodeStatus::Completed);
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
     fn shell_node(id: &str, deps: Vec<&str>, command: &str) -> WorkflowNode {
         WorkflowNode {
             id: id.into(),
@@ -1078,10 +1295,10 @@ mod tests {
             ],
         };
 
-        let runner = |node: &WorkflowNode, prompt: &str| -> Result<String> {
+        let runner = |node: &WorkflowNode, prompt: &str| -> AgentFuture<'static> {
             assert_eq!(node.agent, "reviewer");
             assert_eq!(prompt, "Review output: hello-dag");
-            Ok("LGTM".into())
+            Box::pin(async { Ok("LGTM".into()) })
         };
 
         let policy = Permissions {
@@ -1185,4 +1402,82 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }
+
+    #[test]
+    fn tri47_panicking_agent_runner_blocks_downstream_approval() {
+        let base = std::env::temp_dir().join(format!("lyon-wf-tri47-{}", now_ms()));
+        let dir = base.join("runs");
+        let work = base.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        let spec = WorkflowSpec {
+            name: "tri47-panic".into(),
+            max_concurrency: 1,
+            nodes: vec![
+                WorkflowNode {
+                    id: "a".into(),
+                    kind: NodeKind::Agent,
+                    depends_on: vec![],
+                    command: String::new(),
+                    prompt: "do work".into(),
+                    agent: "worker".into(),
+                    timeout_secs: 30,
+                    description: "agent A".into(),
+                },
+                WorkflowNode {
+                    id: "b".into(),
+                    kind: NodeKind::Approval,
+                    depends_on: vec!["a".into()],
+                    command: String::new(),
+                    prompt: String::new(),
+                    agent: String::new(),
+                    timeout_secs: 30,
+                    description: "approve B".into(),
+                },
+            ],
+        };
+        let runner = |_: &WorkflowNode, _: &str| -> AgentFuture<'static> {
+            panic!("boom")
+        };
+        let policy = Permissions {
+            sandbox: SandboxPolicy::Off,
+            shell: Level::Allow,
+            ..Permissions::default()
+        };
+
+        let initial = new_run(spec, &work, policy.sandbox);
+        let run_id = initial.run_id.clone();
+        save_run(&dir, &initial).unwrap();
+        let err = execute(
+            &dir,
+            initial,
+            &work,
+            policy,
+            None,
+            Some(&runner),
+        )
+        .expect_err("panicking runner must abort execution");
+        assert!(err.to_string().contains("panicked"), "{err}");
+
+        let persisted = load_run(&dir, &run_id).unwrap();
+        assert_eq!(persisted.nodes["a"].status, NodeStatus::Pending);
+        assert_eq!(persisted.nodes["b"].status, NodeStatus::Pending);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch45_literal() {
+    assert_eq!(
+        expand_dep_templates(
+            "{{dep.a}}",
+            &BTreeMap::from([
+                ("a".into(), "{{dep.b}}".into()),
+                ("b".into(), "unexpected".into())
+            ])
+        ),
+        "{{dep.b}}"
+    );
 }

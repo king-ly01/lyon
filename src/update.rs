@@ -228,7 +228,11 @@ pub async fn check() -> Result<Status> {
 /// Installs the newest release over the running executable; the message for the user.
 pub async fn install_latest() -> Result<String> {
     let exe = std::env::current_exe().map_err(|_| crate::t!("无法确定程序路径"))?;
-    run(client(true)?, true, RELEASES, &exe, true).await
+    let report = run(client(true)?, true, RELEASES, &exe, true).await?;
+    // Upgrade path: clean legacy voice models/runtimes and migrate legacy voice.json.
+    crate::voice::cleanup_legacy_voice_assets_all();
+    let _ = crate::voice::VoiceConfig::load();
+    Ok(report)
 }
 
 /// Removes the updater-created backup that replacing a running Windows executable leaves
@@ -678,23 +682,39 @@ fn unique_previous(exe: &Path) -> PathBuf {
     PathBuf::from(old)
 }
 
-#[cfg(windows)]
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Whether a failed rename is worth retrying: another process briefly holding the file
+/// (typically an antivirus scanner on Windows) reports a permission error, or
+/// `ERROR_SHARING_VIOLATION` (32) / `ERROR_LOCK_VIOLATION` (33), which the standard
+/// library does not map to `PermissionDenied`.
+fn rename_retryable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn retry_rename<F>(mut rename: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
     let delays = [100u64, 200, 400, 800, 1000];
     let mut last_err = None;
     for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(ms));
         }
-        match fs::rename(from, to) {
+        match rename() {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if rename_retryable(&err) => {
                 last_err = Some(err);
             }
             Err(err) => return Err(err),
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+}
+
+#[cfg(windows)]
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_rename(|| fs::rename(from, to))
 }
 
 fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::Result<()> {
@@ -704,24 +724,9 @@ fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::R
             "missing temporary update file",
         ));
     };
-    let delays = [100u64, 200, 400, 800, 1000];
-    let mut last_err = None;
-    for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-        match fs::rename(&path, target) {
-            Ok(()) => {
-                temporary.0 = None;
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+    retry_rename(|| fs::rename(&path, target))?;
+    temporary.0 = None;
+    Ok(())
 }
 /// Marker written next to `exe` after a Windows self-update so startup cleanup only removes
 /// backups created by Lyon's updater and never a user's own `.old` file.
@@ -850,10 +855,90 @@ pub fn default_install_dir() -> PathBuf {
     })
 }
 
+/// Whether `lyon install` should also fetch the built-in voice bundle: `--skip-voice`
+/// or `LYON_SKIP_VOICE=1` opts out; the pinned runtime and model are SHA-256 verified
+/// by `voice::install_builtin_voice` before anything is unpacked.
+fn voice_requested(skip_voice: bool) -> bool {
+    !(skip_voice || std::env::var_os("LYON_SKIP_VOICE").is_some_and(|v| v == "1"))
+}
+
 /// Copies the running executable into `dir` (created when missing) as `lyon`
 /// (`lyon.exe` on Windows) and reports the result. A byte-identical file already in
 /// place is left alone so the command is safe to repeat.
-pub fn install(dir: &Path) -> Result<String> {
+///
+/// `lyon install [--dir DIR] [--skip-voice]`: copies the executable, then (unless
+/// skipped) installs the offline `sensevoice-small` model + `sherpa-onnx` v2.0.4
+/// runtime. Voice is an add-on: a failure is reported, the CLI install still counts.
+pub fn install_with_voice(dir: &Path, skip_voice: bool) -> Result<String> {
+    install_with(dir, skip_voice, voice_installer)
+}
+
+/// Runs the voice installer from synchronous code that may or may not sit inside
+/// a Tokio runtime. Blocking on a future from inside any entered runtime
+/// (`block_in_place` on a current-thread handle, a nested `Runtime::block_on`)
+/// panics, so when a runtime is entered the installer runs on a private OS
+/// thread with its own runtime; otherwise on a private runtime right here.
+fn voice_installer() -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
+    crate::voice::cleanup_legacy_voice_assets_all();
+    let _ = crate::voice::VoiceConfig::load();
+    run_voice_installer(crate::voice::install_builtin_voice)
+}
+
+/// `voice_installer` with the (async) installer injected, so each runtime flavour
+/// is testable without a network.
+/// Runs the voice installer from synchronous code that may or may not sit inside
+/// a Tokio runtime. Entered from a runtime (`lyon install` from a current-thread
+/// or multi-thread handle), `block_in_place`/`Runtime::block_on` would panic
+/// ("cannot start a runtime from within a runtime"); so in that case the
+/// installer runs on a private OS thread with its own runtime, which is valid
+/// from every flavour. No runtime at all: a private runtime right here.
+fn run_voice_installer(
+    install: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>>,
+) -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
+    let on_private_thread = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| std::io::Error::other(crate::t!("无法启动下载运行时：{error}", error)))?
+            .block_on(install())
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::Builder::new()
+            .name("lyon-voice-install".into())
+            .spawn(on_private_thread)
+            .map_err(|error| std::io::Error::other(crate::t!("无法启动下载运行时：{error}", error)))?
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other(crate::t!("无法启动下载运行时：installer thread panicked")).into()));
+    }
+    on_private_thread()
+}
+/// `install_with_voice` with the voice installer injected, so the add-on
+/// semantics are testable without a network: every voice outcome (installed,
+/// unsupported host, or any error) is folded into one report line and the CLI
+/// install still succeeds once the executable is in place.
+fn install_with<F>(dir: &Path, skip_voice: bool, run_voice: F) -> Result<String>
+where
+    F: FnOnce() -> Result<Option<(PathBuf, PathBuf, PathBuf)>>,
+{
+    let report = match copy_executable(dir) {
+        Ok(report) => report,
+        Err(error) => return Err(error),
+    };
+    if !voice_requested(skip_voice) {
+        return Ok(format!("{report}\n{}", crate::t!("已跳过离线语音模型（--skip-voice）")));
+    }
+    let voice_line = match run_voice() {
+        Ok(Some(_)) => crate::t!("已安装离线语音模型（sensevoice-small int8 + sherpa-onnx v2.0.4）").to_owned(),
+        Ok(None) => crate::t!("本平台暂无预编译语音运行时，稍后可在 /voice 中安装").to_owned(),
+        Err(error) => crate::t!(
+            "离线语音模型未安装（{error}），稍后可在 /voice 中重试",
+            error = error
+        ),
+    };
+    Ok(format!("{report}\n{voice_line}"))
+}
+
+fn copy_executable(dir: &Path) -> Result<String> {
     let src = std::env::current_exe().map_err(|_| crate::t!("无法确定程序路径"))?;
     let mut dst = dir.to_path_buf();
     if dst.file_name().is_none_or(|n| n.is_empty()) {
@@ -969,13 +1054,25 @@ mod tests {
         String::from_utf8(request).ok()
     }
 
-    /// A fresh, empty directory below the system temp directory.
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lyon-update-{}-{}",
-            std::process::id(),
-            crate::platform::serial()
-        ));
+    /// A fresh, empty directory below the system temp directory, removed when
+    /// the `InstallDir` guard is dropped, so no test leaves a scratch directory
+    /// behind, not even when an assertion fails.
+    fn scratch() -> InstallDir {
+        InstallDir(scratch_path())
+    }
+
+    fn scratch_path() -> PathBuf {
+        scratch_path_with(None)
+    }
+
+    /// `lyon-update-<pid>-<serial>[-<tag>]`, created, below the system temp directory.
+    fn scratch_path_with(tag: Option<&str>) -> PathBuf {
+        let mut name = format!("lyon-update-{}-{}", std::process::id(), crate::platform::serial());
+        if let Some(tag) = tag {
+            name.push('-');
+            name.push_str(tag);
+        }
+        let dir = std::env::temp_dir().join(name);
         fs::create_dir(&dir).unwrap();
         dir
     }
@@ -991,12 +1088,49 @@ mod tests {
 
     #[test]
     fn install_fixture_removes_its_files_on_drop() {
-        let path = scratch();
+        let path = scratch_path();
         {
             let dir = InstallDir(path.clone());
             fs::write(dir.0.join("lyon"), b"installed").unwrap();
         }
         assert!(!path.try_exists().unwrap());
+    }
+
+    /// BZR-NEW-G1#2: every unit-test scratch directory is owned by an
+    /// `InstallDir`, so a passing test, a failing assertion and a panic all
+    /// leave the temp directory as they found it.
+    #[test]
+    fn bzr_new_g1_2_update_temp_cleanup() {
+        // Only this probe's own directories are counted: sibling tests create and
+        // drop `lyon-update-<pid>-*` scratch directories of their own concurrently.
+        let tag = format!("probe-{}", crate::platform::serial());
+        let leftovers = || -> Vec<PathBuf> {
+            let mut found = Vec::new();
+            for entry in fs::read_dir(std::env::temp_dir()).into_iter().flatten() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("lyon-update-") && name.ends_with(&tag) {
+                    found.push(entry.path());
+                }
+            }
+            found.sort();
+            found
+        };
+        let probe = || scratch_path_with(Some(&tag));
+        let before = leftovers();
+        let dirs = (0..3).map(|_| InstallDir(probe())).collect::<Vec<_>>();
+        assert!(dirs.iter().all(|dir| dir.0.is_dir()));
+        for dir in &dirs {
+            fs::write(dir.0.join("update-check.json"), b"{}").unwrap();
+        }
+        drop(dirs);
+        assert_eq!(leftovers(), before, "dropped guards must remove their directories");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _dir = InstallDir(probe());
+            panic!("a failing test must still clean up");
+        }));
+        assert!(result.is_err(), "the panic is the point of the probe");
+        assert_eq!(leftovers(), before, "an unwinding test must remove its directory");
     }
 
     /// The PATH hint is only shown for a directory missing from the user `Path`.
@@ -1011,31 +1145,160 @@ mod tests {
     /// `install` replaces an older file in place and leaves nothing else behind.
     #[test]
     fn install_replaces_stale_file_and_leaves_no_temp_files() {
-        let fixture = InstallDir(scratch());
+        let fixture = scratch();
         let dir = fixture.0.as_path();
         let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
         let exe = dir.join(name);
         fs::write(&exe, b"old").unwrap();
-        let first = install(dir).unwrap();
+        let first = install_with_voice(dir, true).unwrap();
         assert!(first.contains(&exe.display().to_string()));
         let installed = fs::read(&exe).unwrap();
         assert!(!installed.is_empty() && installed != b"old");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
-        assert_eq!(install(dir).unwrap(), first);
+        assert_eq!(install_with_voice(dir, true).unwrap(), first);
         let mut entries = fs::read_dir(dir).unwrap();
         assert_eq!(entries.next().unwrap().unwrap().file_name(), name.as_ref() as &std::ffi::OsStr);
         assert!(entries.next().is_none());
     }
 
+    /// Windows sharing/lock violations from a scanner holding the file are retried like
+    /// access denied; genuine failures stop at once.
+    #[test]
+    fn rename_retry_treats_sharing_and_lock_violations_as_transient() {
+        let mut errors = std::collections::VecDeque::from([
+            std::io::Error::from_raw_os_error(32),
+            std::io::Error::from_raw_os_error(33),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        ]);
+        let mut attempts = 0;
+        retry_rename(|| {
+            attempts += 1;
+            match errors.pop_front() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 4);
+    }
+
+    /// Failures other than a transient hold are returned without retrying.
+    #[test]
+    fn rename_retry_stops_on_non_transient_error() {
+        let mut attempts = 0;
+        let error = retry_rename(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(2))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.raw_os_error(), Some(2));
+    }
+
     /// A `--dir` ending in a separator still resolves to a directory.
     #[test]
     fn install_accepts_trailing_separator() {
-        let fixture = InstallDir(scratch());
+        let fixture = scratch();
         let dir = fixture.0.as_path();
         let mut text = dir.display().to_string();
         text.push(std::path::MAIN_SEPARATOR);
-        let _ = install(Path::new(&text)).unwrap();
+        let _ = install_with_voice(Path::new(&text), true).unwrap();
         assert!(dir.join(if cfg!(windows) { "lyon.exe" } else { "lyon" }).is_file());
+    }
+
+    /// F3: `lyon install` run from inside a current-thread Tokio runtime (where
+    /// `block_in_place` panics) must not panic: the voice step runs on a private
+    /// runtime and its outcome is still folded into the report, executable intact.
+    #[test]
+    fn voice_step_inside_a_current_thread_runtime_does_not_panic() {
+        let fixture = scratch();
+        let dir = fixture.0.as_path();
+        let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+        fn refused() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>> {
+            Box::pin(async { Err::<_, Box<dyn std::error::Error + Send + Sync>>("download refused".into()) })
+        }
+        fn accepted() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>> {
+            Box::pin(async { Ok(Some((PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")))) })
+        }
+        let owned_dir = dir.to_path_buf();
+        let report = {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                assert_eq!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::CurrentThread);
+                super::install_with(&owned_dir, false, || super::run_voice_installer(refused)).expect("install succeeds despite the voice failure")
+            })
+        };
+        assert!(report.contains("download refused") && report.contains("稍后可在 /voice 中重试"), "{report}");
+        let installed = fs::read(dir.join(name)).unwrap();
+        assert!(!installed.is_empty(), "the executable was installed before the voice step");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "nothing half-installed is left behind");
+        let accepted = {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async { super::run_voice_installer(accepted) })
+        };
+        assert!(accepted.unwrap().is_some(), "a successful installer still returns its value");
+        // The multi-thread flavour is served the same way: no panic, result intact.
+        let multi = {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            rt.block_on(async {
+                assert_eq!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread);
+                super::run_voice_installer(refused).err().unwrap().to_string()
+            })
+        };
+        assert!(multi.contains("download refused"), "{multi}");
+        // No runtime entered at all (the plain CLI path): still no panic.
+        assert!(super::run_voice_installer(refused).err().unwrap().to_string().contains("download refused"));
+    }
+
+    /// Voice is an add-on: a runtime that fails to build, a download error or an
+    /// unsupported host never fails `lyon install` once the executable is in place;
+    /// each outcome is reported on its own line and the executable is intact.
+    #[test]
+    fn install_voice_failure_is_not_fatal_after_executable_is_installed() {
+        let fixture = scratch();
+        let dir = fixture.0.as_path();
+        let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+        let runtime_build_failure = || -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
+            Err(std::io::Error::other("无法启动下载运行时：no reactor").into())
+        };
+        let report = install_with(dir, false, runtime_build_failure).expect("install succeeds despite the voice failure");
+        let installed = fs::read(dir.join(name)).unwrap();
+        assert!(!installed.is_empty(), "the executable was installed before the voice step");
+        assert!(report.contains("无法启动下载运行时"), "{report}");
+        assert!(report.contains("稍后可在 /voice 中重试"), "{report}");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "nothing half-installed is left behind");
+
+        let unsupported = install_with(dir, false, || Ok(None)).unwrap();
+        assert!(unsupported.contains("暂无预编译语音运行时"), "{unsupported}");
+        assert!(fs::read(dir.join(name)).unwrap() == installed, "the executable is untouched");
+
+        let ok = install_with(dir, false, || {
+            Ok(Some((PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c"))))
+        })
+        .unwrap();
+        assert!(ok.contains("已安装离线语音模型"), "{ok}");
+        assert!(fs::read(dir.join(name)).unwrap() == installed);
+        // The runtime handle path (inside a tokio runtime) is exercised by the
+        // production wrapper too: it must also fold the error into the report.
+        let owned_dir = dir.to_path_buf();
+        let report = {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(1).build().unwrap();
+            rt.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    install_with(&owned_dir, false, || {
+                        match tokio::runtime::Handle::try_current() {
+                            Ok(handle) => tokio::task::block_in_place(|| handle.block_on(async { Err::<Option<(PathBuf, PathBuf, PathBuf)>, _>("download refused".into()) })),
+                            Err(_) => unreachable!("spawn_blocking runs inside the runtime"),
+                        }
+                    })
+                })
+                .await
+                .unwrap()
+            })
+            .unwrap()
+        };
+        assert!(report.contains("download refused") && report.contains("稍后可在 /voice 中重试"), "{report}");
+        assert!(fs::read(dir.join(name)).unwrap() == installed);
     }
 
 
@@ -1115,7 +1378,7 @@ mod tests {
     #[tokio::test]
     async fn startup_cache_expires_after_an_hour_and_honors_skip_unless_below_minimum() {
         let dir = scratch();
-        let path = dir.join("update-check.json");
+        let path = dir.0.join("update-check.json");
         let no_request = || async { panic!("unexpected release request") };
         let notice = startup_at(&path, 5000, async {
             Some(json!({"tag_name":"v9.0.0", "body":"Changes\r\nmin_version: 0.0.1"}))
@@ -1158,13 +1421,12 @@ mod tests {
                 .is_none()
         );
         assert!(startup_at(&path, 12201, no_request()).await.is_none());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn startup_preserves_a_skip_saved_during_the_request() {
         let dir = scratch();
-        let path = dir.join("update-check.json");
+        let path = dir.0.join("update-check.json");
         let notice = startup_at(&path, 5000, async {
             save_skip(&path, "9.0.0").unwrap();
             Some(json!({"tag_name":"v9.0.0"}))
@@ -1172,15 +1434,14 @@ mod tests {
         .await;
         assert!(notice.is_none());
         assert_eq!(read_cache(&path).unwrap()["skipped_version"], "9.0.0");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_and_skip_refuse_symbolic_and_hard_links() {
         let dir = scratch();
-        let path = dir.join("update-check.json");
-        let target = dir.join("target");
+        let path = dir.0.join("update-check.json");
+        let target = dir.0.join("target");
         fs::write(&target, b"untouched").unwrap();
         for link in [
             std::os::unix::fs::symlink::<&PathBuf, &PathBuf>,
@@ -1196,7 +1457,6 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), b"untouched");
             fs::remove_file(&path).unwrap();
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1417,20 +1677,19 @@ mod tests {
     #[test]
     fn replace_swaps_the_executable_and_leaves_nothing_behind() {
         let dir = scratch();
-        let exe = dir.join("lyon");
+        let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         replace(&exe, b"new").unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new");
         let mode = fs::metadata(&exe).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
-        assert_eq!(names(&dir), ["lyon"]);
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names(&dir.0), ["lyon"]);
     }
 
     #[tokio::test]
     async fn run_installs_the_new_release_and_leaves_nothing_behind() {
         let dir = scratch();
-        let exe = dir.join("lyon");
+        let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         let asset = asset_name().unwrap();
         let archive = package(asset, "executable", b"new binary");
@@ -1450,7 +1709,7 @@ mod tests {
             .unwrap();
         assert_eq!(message, "已更新至 Lyon v9.9.9，重启 lyon 后生效");
         assert_eq!(fs::read(&exe).unwrap(), b"new binary");
-        let names = names(&dir);
+        let names = names(&dir.0);
         assert!(
             names.iter().all(|name| !name.starts_with(".lyon-update-")),
             "{names:?}"
@@ -1524,7 +1783,6 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1);
         handle.join().unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new binary");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -1598,7 +1856,7 @@ mod tests {
     #[tokio::test]
     async fn run_drops_the_downloads_when_the_checksum_does_not_match() {
         let dir = scratch();
-        let exe = dir.join("lyon");
+        let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         let asset = asset_name().unwrap();
         let archive = package(asset, "executable", b"new binary");
@@ -1630,8 +1888,7 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 3);
         handle.join().unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"old");
-        assert_eq!(names(&dir), ["lyon"]);
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names(&dir.0), ["lyon"]);
     }
 
     #[tokio::test]
@@ -1837,8 +2094,8 @@ mod tests {
     #[test]
     fn cleanup_preserves_user_old_backup_and_only_removes_marked_update_backup() {
         let dir = scratch();
-        let exe = dir.join("lyon");
-        let user_old = dir.join("lyon.old");
+        let exe = dir.0.join("lyon");
+        let user_old = dir.0.join("lyon.old");
         fs::write(&exe, b"new").unwrap();
         fs::write(&user_old, b"manual backup").unwrap();
 
@@ -1863,7 +2120,6 @@ mod tests {
 
         // Repeated cleanup and missing executables are harmless.
         cleanup_pending(&exe);
-        cleanup(&dir.join("missing"));
-        fs::remove_dir_all(&dir).unwrap();
+        cleanup(&dir.0.join("missing"));
     }
 }

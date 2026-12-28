@@ -13,6 +13,7 @@ pub(super) enum Pick {
     Session,
     Profile,
     Skill,
+    Plugins,
     Language,
     Setting(&'static str, &'static str),
     View(&'static str),
@@ -180,17 +181,18 @@ impl Picker {
                 }
                 label.push_str(&title);
                 if running_ids.contains(&id) {
-                    label.push_str(" · ● 运行中");
+                    label.push_str(" · ● ");
+                    label.push_str(crate::t!("运行中"));
                 }
                 if Some(id.as_str()) == current {
                     label.push_str(crate::t!(" · 当前"));
                 }
                 let note: String = id.chars().take(8).collect();
                 Choice {
+                    search: title,
                     key: id,
                     label,
                     note,
-                    ..Default::default()
                 }
             })
             .collect();
@@ -218,7 +220,8 @@ impl Picker {
                 }
                 label.push_str(&title);
                 if running_ids.contains(&id) {
-                    label.push_str(" · ● 运行中");
+                    label.push_str(" · ● ");
+                    label.push_str(crate::t!("运行中"));
                 }
                 if Some(id.as_str()) == current {
                     label.push_str(crate::t!(" · 当前"));
@@ -227,13 +230,13 @@ impl Picker {
                 let count_label = if msg_count == 0 {
                     crate::t!("空会话").to_owned()
                 } else {
-                    format!("{msg_count} 条消息")
+                    crate::t!("{count} 条消息", count = msg_count)
                 };
                 Choice {
                     key: id,
                     label,
                     note: format!("{count_label} · {short}"),
-                    ..Default::default()
+                    search: title,
                 }
             })
             .collect();
@@ -277,96 +280,12 @@ impl Picker {
         }
     }
 
-    pub(super) fn voice_source(current_source: &str) -> Self {
+    pub(super) fn plugins_hub(items: Vec<Choice>) -> Self {
         Self {
-            kind: Pick::Setting("/voice choose", "选择语音模型来源"),
-            query: String::new(),
-            subtitle: "外部模型统一在 /connect 中接入，接入后这里可直接查看并选用".into(),
-            items: vec![
-                Choice {
-                    key: "local".into(),
-                    label: "本地原生小模型".into(),
-                    note: format!(
-                        "{}离线免费 · 零 API Key · SenseVoice-Small (156 MiB) / Whisper 99+ 语种",
-                        if current_source.eq_ignore_ascii_case("local") { "[当前] " } else { "" }
-                    ),
-                    ..Default::default()
-                },
-                Choice {
-                    key: "external".into(),
-                    label: "外部云端语音模型（来自 /connect）".into(),
-                    note: format!(
-                        "{}从 /connect 已接入的供应商与模型中选用（或跳转 /connect 接入新模型）",
-                        if current_source.eq_ignore_ascii_case("external") { "[当前] " } else { "" }
-                    ),
-                    ..Default::default()
-                },
-            ],
-        }
-    }
-
-    pub(super) fn voice_local_models(current: &str) -> Self {
-        Self {
-            kind: Pick::Setting("/voice use-local", "选择本地原生语音小模型"),
-            query: String::new(),
-            subtitle: "选中未安装模型将自动从 Gitee / GitHub 镜像下载到共享目录，一次安装永久离线可用".into(),
-            items: crate::voice::NATIVE_MODELS
-                .iter()
-                .map(|spec| {
-                    let installed = crate::voice::native_model_dir(spec.id).is_some()
-                        && crate::voice::sherpa_bin_path().is_some();
-                    let cur = if spec.id.eq_ignore_ascii_case(current) { "[当前] " } else { "" };
-                    let st = if installed { "已安装" } else { "将自动下载" };
-                    Choice {
-                        key: spec.id.into(),
-                        label: spec.id.into(),
-                        note: format!("{cur}[{st} · ~{} MiB] {}", spec.size_mb, spec.label),
-                        ..Default::default()
-                    }
-                })
-                .collect(),
-        }
-    }
-
-    pub(super) fn voice_external_models(current_key: &str) -> Self {
-        let mut choices = crate::profiles::picker_choices().unwrap_or_default();
-        // Put voice/audio/whisper/transcribe/sensevoice/gemini/gpt-4o candidates first!
-        choices.sort_by_key(|c| {
-            let low = c.model.to_ascii_lowercase();
-            let is_voice = low.contains("whisper")
-                || low.contains("transcrib")
-                || low.contains("sensevoice")
-                || low.contains("audio")
-                || low.contains("speech")
-                || low.contains("paraformer")
-                || low.contains("gemini")
-                || low.contains("gpt-4o");
-            (!is_voice, !c.ready)
-        });
-        let mut items: Vec<Choice> = choices
-            .into_iter()
-            .map(|c| {
-                let cur = if c.key == current_key { "[当前] " } else { "" };
-                let avail = if c.ready { "✓" } else { "✗" };
-                Choice {
-                    key: c.key.clone(),
-                    label: c.model,
-                    note: format!("{cur}{} · {} · {avail}", c.profile, c.host),
-                    search: c.key,
-                }
-            })
-            .collect();
-        items.push(Choice {
-            key: "__connect__".into(),
-            label: "+ 前往 /connect 接入新的外部供应商/模型".into(),
-            note: "所有外部模型统一在 /connect 接入，接完后回到 /voice model 即可选用".into(),
-            ..Default::default()
-        });
-        Self {
-            kind: Pick::Setting("/voice use-external", "选择外部语音模型（来自 /connect）"),
-            query: String::new(),
-            subtitle: "仅展示 /connect 已接入的模型；外部不可用时自动回落本地原生小模型".into(),
+            kind: Pick::Plugins,
             items,
+            query: String::new(),
+            subtitle: String::new(),
         }
     }
 
@@ -375,18 +294,34 @@ impl Picker {
         Self {
             kind: Pick::Setting("/voice lang", "语音识别语言"),
             query: String::new(),
-            subtitle: "默认 auto 支持多国语言自动识别与中英混说；也可锁定指定语种".into(),
+            subtitle: if crate::i18n::current() == crate::i18n::Lang::ZhCn {
+                "默认 auto 支持多国语言自动识别与中英混说；也可锁定指定语种".into()
+            } else {
+                format!("auto · {}", crate::t!("自动检测"))
+            },
             items: crate::voice::VOICE_LANGUAGES
                 .iter()
-                .map(|&(code, desc)| Choice {
-                    key: code.into(),
-                    label: code.into(),
-                    note: if code.eq_ignore_ascii_case(&cur) {
-                        format!("[当前] {desc}")
+                .map(|&(code, desc)| {
+                    let desc = if crate::i18n::current() == crate::i18n::Lang::ZhCn {
+                        desc
                     } else {
-                        desc.into()
-                    },
-                    ..Default::default()
+                        match code {
+                            "auto" => crate::t!("自动检测"),
+                            "zh" => "简体中文",
+                            "zh-TW" => "繁體中文",
+                            _ => desc.split(" (").next().unwrap_or(desc),
+                        }
+                    };
+                    Choice {
+                        key: code.into(),
+                        label: code.into(),
+                        note: if code.eq_ignore_ascii_case(&cur) {
+                            crate::t!("[当前] {detail}", detail = desc)
+                        } else {
+                            desc.into()
+                        },
+                        ..Default::default()
+                    }
                 })
                 .collect(),
         }
@@ -493,9 +428,7 @@ impl Picker {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, item)| {
-                    let bare = item.label.strip_prefix(PIN).unwrap_or(&item.label);
-                    bare.strip_suffix(crate::t!(" · 当前"))
-                        .unwrap_or(bare)
+                    item.search
                         .to_lowercase()
                         .contains(title.trim())
                         .then_some(index)
@@ -584,6 +517,7 @@ impl Picker {
             Pick::Session => format!("/resume {key}"),
             Pick::Profile => format!("/models {key}"),
             Pick::Skill => format!("/skills {key}"),
+            Pick::Plugins => key.to_owned(),
             Pick::Language => format!("/language {key}"),
             Pick::Setting(command, _) => format!("{command} {key}"),
             Pick::View(_) | Pick::Help { .. } => unreachable!(),
@@ -623,6 +557,7 @@ impl Picker {
                 }
             }
             Pick::Skill => crate::t!("选择技能").to_owned(),
+            Pick::Plugins => crate::t!("插件与扩展检索中心（输入关键词过滤）").to_owned(),
             Pick::Language => crate::t!("Language · 选择界面语言").to_owned(),
             Pick::Setting(_, title) | Pick::View(title) => crate::i18n::text(title).to_owned(),
             Pick::Help { .. } => unreachable!("handled above"),
@@ -647,6 +582,7 @@ impl Picker {
             Pick::Session => crate::t!("恢复"),
             Pick::Profile => crate::t!("切换"),
             Pick::Skill => crate::t!("填入"),
+            Pick::Plugins => crate::t!("打开"),
             Pick::Language => crate::t!("切换"),
             Pick::Setting("/effort", _) => crate::t!("确认"),
             Pick::Setting(_, _) => crate::t!("应用"),
@@ -678,5 +614,109 @@ impl Picker {
                 ("cancel", &cancel),
             ],
         )
+    }
+}
+
+#[cfg(test)]
+mod tri13_tests {
+    use super::*;
+
+    fn ids(picker: &mut Picker, query: &str) -> Vec<String> {
+        picker.query = query.to_owned();
+        picker
+            .matches()
+            .into_iter()
+            .map(|index| picker.items[index].key.clone())
+            .collect()
+    }
+
+    /// `title:` only matches the raw title: the running, current and pin
+    /// markers live in the label and must not be searchable as a title.
+    #[test]
+    fn tri13_title_search_ignores_status_markers() {
+        let running = std::collections::HashSet::from(["a1".to_owned()]);
+        let pinned = std::collections::BTreeSet::from(["a1".to_owned(), "b2".to_owned()]);
+        let mut picker = Picker::sessions_with_counts(
+            vec![
+                ("a1".to_owned(), "修复登录".to_owned(), 3),
+                ("b2".to_owned(), "写文档".to_owned(), 0),
+                ("c3".to_owned(), "另一会话".to_owned(), 1),
+                ("d4".to_owned(), "登录失败排查".to_owned(), 2),
+            ],
+            Some("a1"),
+            &pinned,
+            &running,
+        );
+        assert!(picker.items[0].label.contains("运行中"), "fixture carries the marker");
+        assert!(picker.items[0].label.contains(PIN.trim()), "fixture carries the pin");
+        assert!(ids(&mut picker, "title:运行中").is_empty(), "running marker is not a title");
+        assert!(ids(&mut picker, "title:当前").is_empty(), "current marker is not a title");
+        assert!(ids(&mut picker, "title:●").is_empty());
+        assert!(ids(&mut picker, "title:📌").is_empty(), "pin is not a title");
+        assert_eq!(ids(&mut picker, "title:修复登录"), ["a1"], "real title still matches");
+        assert_eq!(ids(&mut picker, "title:写文档"), ["b2"]);
+        assert_eq!(ids(&mut picker, "title:另一"), ["c3"]);
+        assert_eq!(ids(&mut picker, "TITLE:修复"), ["a1"], "query case is ignored");
+        assert_eq!(ids(&mut picker, "运行中"), ["a1"], "plain search keeps matching the marker");
+        assert_eq!(ids(&mut picker, "当前"), ["a1"]);
+        assert!(ids(&mut picker, "title:a1").is_empty(), "ids are not titles");
+
+        assert_eq!(
+            ids(&mut picker, "title:会话"),
+            ["c3"],
+            "the count note is not a title"
+        );
+        assert_eq!(
+            ids(&mut picker, "title:登录"),
+            ["a1", "d4"],
+            "matches keep list order, not label rank"
+        );
+        assert_eq!(
+            picker.chosen(0).map(|choice| choice.key.clone()),
+            Some("a1".to_owned()),
+            "selection maps through the filtered list"
+        );
+        assert_eq!(
+            picker.chosen(1).map(|choice| choice.label.clone()),
+            Some("登录失败排查".to_owned()),
+            "a non-zero index skips the unmatched rows between the matches"
+        );
+        assert_eq!(picker.entries()[1].0, "登录失败排查", "rows follow the same mapping");
+        assert!(picker.chosen(2).is_none(), "out-of-range selection is none");
+        picker.query = "title:写文档".to_owned();
+        assert_eq!(
+            picker.chosen(0).map(|choice| choice.label.clone()),
+            Some(format!("{PIN}写文档")),
+            "the matched row keeps its pin marker"
+        );
+        picker.query = "title:不存在".to_owned();
+        assert!(picker.chosen(0).is_none(), "nothing to choose with no matches");
+        assert!(picker.entries().is_empty(), "no rows with no matches");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn localized_pickers_preserve_raw_titles_and_keys() {
+    for lang in crate::i18n::ALL {
+        let _guard = crate::i18n::scoped(lang);
+        let running = crate::t!("运行中");
+        let mut p = Picker::sessions_with_counts(
+            vec![("id".into(), "raw".into(), 7), ("other".into(), running.into(), 0)],
+            Some("id"), &Default::default(), &["id".into()].into(),
+        );
+        assert!(p.items[0].label.contains(running));
+        assert!(p.items[0].note.contains('7'));
+        p.query = format!("title:{running}");
+        assert_eq!(p.matches(), vec![1]);
+        let langs = Picker::voice_languages("auto");
+        assert_eq!(langs.items[0].key, "auto");
+        if !matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw) {
+            for menu in [langs] {
+                let Pick::Setting(_, title) = menu.kind else { panic!() };
+                assert_ne!(crate::i18n::text(title), title);
+                assert!(!menu.subtitle.contains("自动"));
+            }
+        }
     }
 }

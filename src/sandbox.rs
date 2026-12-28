@@ -375,6 +375,18 @@ mod linux {
         if deny_network {
             cmd = seccomp::restrict(cmd)?;
         }
+        // LNX-P0-5: no privilege may be gained past this exec, whatever bwrap, the shell or a
+        // set-id descendant would otherwise be allowed. The probe and the real shell take the
+        // same hook, so a backend that answers here is a backend that answers in a session.
+        // SAFETY: prctl is async-signal-safe and changes only the child's own credentials.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         cmd.args(["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]);
         if policy == SandboxPolicy::WorkspaceWrite {
             if private_tmp()? {
@@ -413,6 +425,41 @@ mod linux {
             assert!(args.iter().any(|a| *a == "--ro-bind"));
             assert_eq!(args.iter().any(|a| *a == "--bind-fd"), mode == SandboxPolicy::WorkspaceWrite);
         }
+    }
+
+    /// LNX-P0-5: the bwrap command, probe and session alike, enters with
+    /// `PR_SET_NO_NEW_PRIVS`, so a set-id binary inside the namespace cannot lift
+    /// privileges even when the filesystem carries one.
+    #[test]
+    fn lnx_p0_5_rust_bwrap_probe() {
+        let Some(bin) = bwrap() else {
+            eprintln!("bwrap unavailable here; nothing to probe");
+            return;
+        };
+        let root = platform::open_absolute_dir(Path::new("/")).unwrap();
+        let roots = [(Path::new("/"), &root)];
+        // The same constructor serves the probe ("exit 0") and every read-only shell.
+        let mut probe = wrapped(bin, "exit 0", SandboxPolicy::ReadOnly, &roots, false).unwrap();
+        let (ok, _) = tests::run(&mut probe);
+        assert!(ok, "probe no longer passes once NO_NEW_PRIVS is set");
+        let mut status = wrapped(bin, "grep NoNewPrivs /proc/self/status", SandboxPolicy::ReadOnly, &roots, false).unwrap();
+        let (ok, text) = tests::run(&mut status);
+        assert!(ok, "{text}");
+        assert!(text.lines().any(|line| line.trim() == "NoNewPrivs:\t1"), "{text}");
+        // The flag is read from a child that the shell started: it is inherited across
+        // the exec chain bwrap -> sh -> grep, which is what NO_NEW_PRIVS guarantees.
+        let (path, dir) = tests::temp_root("lnx-p0-5");
+        let out = path.join("status");
+        let text = format!("sh -c 'grep -E \"^(NoNewPrivs|Uid):\" /proc/self/status' > {}", out.display());
+        let mut command = wrapped(bin, &text, SandboxPolicy::WorkspaceWrite, &[(path.as_path(), &dir)], false).unwrap();
+        let (_, output) = tests::run(&mut command);
+        let written = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&path);
+        assert!(written.contains("NoNewPrivs:\t1"), "probe={output:?} written={written:?}");
+        let real_uid = unsafe { libc::getuid() };
+        let uid_line = written.lines().find(|line| line.starts_with("Uid:")).unwrap_or_default();
+        let fields: Vec<&str> = uid_line.split_whitespace().collect();
+        assert!(fields.len() >= 2 && fields[1].parse::<u32>() == Ok(real_uid), "{written:?}");
     }
 
     const VERSION: u32 = 1;
@@ -543,7 +590,7 @@ mod linux {
 
         /// A fresh directory below the system temp directory, opened the way the shell
         /// tool opens a workspace.
-        fn temp_root(tag: &str) -> (PathBuf, Dir) {
+        pub(super) fn temp_root(tag: &str) -> (PathBuf, Dir) {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "lyon-sbx-{tag}-{}-{}",
@@ -555,8 +602,10 @@ mod linux {
             (path, dir)
         }
 
-        fn run(command: &mut Command) -> (bool, String) {
-            let output = command.output().unwrap();
+        /// Runs the child in the C locale: bash and coreutils translate `Permission denied`
+        /// under a zh_CN environment, and the assertions below read that text.
+        pub(super) fn run(command: &mut Command) -> (bool, String) {
+            let output = command.env("LC_ALL", "C").output().unwrap();
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             (output.status.success(), text)
@@ -717,7 +766,7 @@ else: raise AssertionError('network enabled')
             drop(file);
             for background in [false, true] {
                 let mut cmd = wrapped(probe.to_str().unwrap(), "true", SandboxPolicy::WorkspaceWrite, &[(&ws, &dir)], true).unwrap();
-                if background { seccomp::keep_task_group(&mut cmd).unwrap(); }
+                if background { seccomp::keep_task_session(&mut cmd).unwrap(); }
                 let out = cmd.output().unwrap();
                 assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             }

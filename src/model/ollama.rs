@@ -1,9 +1,9 @@
 //! Ollama native chat: `/api/chat` answering newline-delimited JSON, display-only
 //! thinking, tool calls with synthesized ids and `/api/tags` for the model list.
 #[cfg(test)]
-use super::{Api, history::Call};
+use super::history::Call;
 use super::{
-    Result,
+    Api, EffortMode, Result, detect_effort_spec,
     history::{self, CONTEXT_UPDATE, CONTINUED, Group, Ids, Part},
     wire::{self, Options, Out, Reply, Secrets},
 };
@@ -21,7 +21,7 @@ pub(super) fn encode(
     model: &str,
     groups: &[Group],
     tools: &[Value],
-    effort: Effort,
+    effort: Option<Effort>,
     options: &Options,
     probe_tokens: Option<u32>,
 ) -> Result<Value> {
@@ -93,17 +93,16 @@ pub(super) fn encode(
         body["tools"] =
             Value::Array(definitions.into_iter().map(|tool| json!({"type": "function", "function": tool})).collect());
     }
-    if wire::thinking_on(effort) {
-        if model.to_ascii_lowercase().contains("gpt-oss") {
-            let level = match effort {
-                Effort::Minimal | Effort::Low => "low",
-                Effort::Medium => "medium",
-                Effort::High | Effort::XHigh | Effort::Max => "high",
-                Effort::None => "low",
-            };
-            body["think"] = json!(level);
-        } else {
-            body["think"] = json!(true);
+    if let Some(effort) = effort {
+        let spec = detect_effort_spec(Api::Ollama, model, None);
+        match spec.mode {
+            EffortMode::Binary if spec.source == "family" || wire::thinking_on(effort) => {
+                body["think"] = json!(wire::thinking_on(effort));
+            }
+            EffortMode::Levels if wire::thinking_on(effort) => {
+                body["think"] = json!(spec.display_label(spec.clamp(effort)));
+            }
+            _ => {}
         }
     }
     let mut tuning = serde_json::Map::new();
@@ -130,6 +129,8 @@ pub(super) struct State<'a> {
     calls: BTreeMap<usize, Value>,
     usage: wire::Counters<2>,
     done: bool,
+    /// The model stopped at its output limit; the text it produced is kept.
+    cut: bool,
     secrets: &'a Secrets,
 }
 
@@ -141,6 +142,7 @@ impl<'a> State<'a> {
             calls: BTreeMap::new(),
             usage: Default::default(),
             done: false,
+            cut: false,
             secrets,
         }
     }
@@ -169,6 +171,10 @@ impl<'a> State<'a> {
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             match value.get("done_reason").and_then(Value::as_str) {
                 None | Some("stop") | Some("tool_calls") => self.done = true,
+                Some("length") if !self.out.content.trim().is_empty() => {
+                    self.cut = true;
+                    self.done = true;
+                }
                 Some(_) => {
                     let code = wire::error_code(value, &["/done_reason"]).unwrap_or_default();
                     return Err(format!("model response incomplete or rejected ({code})").into());
@@ -212,6 +218,11 @@ impl<'a> State<'a> {
             None => (self.calls.keys().next_back().map_or(0, |last| last + 1), call.get("id").and_then(Value::as_str)),
         };
         let (id, _) = self.ids.resolve(ordinal, upstream);
+        // Repeated indexed snapshots were handled above. Different calls in
+        // this reply must never dispatch with the same canonical id.
+        if self.calls.values().any(|seen| seen["id"] == id) {
+            return Err("invalid tool call".into());
+        }
         self.calls.insert(ordinal, json!({"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}));
         Ok(())
     }
@@ -226,6 +237,7 @@ impl<'a> State<'a> {
         self.out.end_thought(tx).await?;
         self.out.flush(tx).await?;
         let mut message = json!({"role": "assistant", "content": self.out.content});
+        if self.cut { message["lyon_truncated"] = Value::Bool(true); }
         if !calls.is_empty() { message["tool_calls"] = Value::Array(calls); }
         self.secrets.reject(&message)?;
         self.out.emitted = true;
@@ -267,6 +279,23 @@ mod tests {
     }
 
     #[test]
+    fn effort_wire_distinguishes_explicit_off_from_no_setting() {
+        let groups = [Group::User(vec![Part::Text("hi".into())])];
+        for (model, effort, expect) in [
+            ("qwen3:8b", None, None),
+            ("qwen3:8b", Some(Effort::None), Some(json!(false))),
+            ("qwen3:8b", Some(Effort::High), Some(json!(true))),
+            ("llama3", Some(Effort::High), None),
+            ("custom", Some(Effort::None), None),
+            ("gpt-oss:20b", Some(Effort::None), None),
+            ("gpt-oss:20b", Some(Effort::Max), Some(json!("high"))),
+        ] {
+            let body = encode(model, &groups, &[], effort, &Options::default(), None).unwrap();
+            assert_eq!(body.get("think"), expect.as_ref(), "{model} {effort:?}");
+        }
+    }
+
+    #[test]
     fn body_carries_tuning_only_when_asked() {
         let groups = vec![
             Group::Prefix(vec!["S1".into(), "S2".into()]),
@@ -302,8 +331,8 @@ mod tests {
             keep_alive: Some("10m".into()),
             ..Default::default()
         };
-        let body = encode("llama3", &groups, &tools, Effort::High, &options, Some(1)).unwrap();
-        assert_eq!(body["model"], "llama3");
+        let body = encode("qwen3", &groups, &tools, Some(Effort::High), &options, Some(1)).unwrap();
+        assert_eq!(body["model"], "qwen3");
         assert_eq!(body["stream"], true);
         assert_eq!(body["think"], true);
         assert_eq!(body["options"], json!({"num_ctx": 8192, "num_predict": 1}));
@@ -330,7 +359,7 @@ mod tests {
             "llama3",
             &groups,
             &[],
-            Effort::None,
+            None,
             &Options::default(),
             None,
         )
@@ -346,7 +375,7 @@ mod tests {
                 "llama3",
                 &groups,
                 &[],
-                Effort::None,
+                Some(Effort::None),
                 &Options {
                     keep_alive: Some("0".into()),
                     ..Default::default()
@@ -356,6 +385,18 @@ mod tests {
             .unwrap()["keep_alive"],
             0
         );
+    }
+
+    #[test]
+    fn duplicate_upstream_id_on_distinct_calls_is_rejected() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let secrets = Secrets::new(None);
+        let mut state = State::new(&secrets, Ids::new(Api::Ollama, &[]), None, Instant::now());
+        let call = json!({"id":"same","function":{"name":"read","arguments":{"path":"x"}}});
+        let rt = runtime();
+        rt.block_on(state.call(&call, &tx)).unwrap();
+        assert!(rt.block_on(state.call(&call, &tx)).is_err());
+        assert_eq!(state.calls.len(), 1);
     }
 
     #[test]
@@ -439,10 +480,9 @@ mod tests {
                 )
                 .await
         });
-        assert_eq!(
-            length.unwrap_err().to_string(),
-            "model response incomplete or rejected (length)"
-        );
+        let cut = length.expect("MODEL-09 keeps truncated reply").expect("final reply");
+        assert_eq!(cut.message["content"], "x");
+        assert_eq!(cut.message["lyon_truncated"], true);
         let error = runtime().block_on(async {
             let mut state = State::new(&secrets, Ids::new(Api::Ollama, &[]), None, Instant::now());
             state

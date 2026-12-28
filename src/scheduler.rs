@@ -142,11 +142,20 @@ impl Policy {
     }
 }
 
+/// Minimum spacing between the starts of two overlapping or queued requests against one provider in `auto` mode.
+const START_PACE: Duration = Duration::from_millis(100);
+
 struct State {
     active: usize,
     limit: usize,
     successes: usize,
     cooldown: Option<Instant>,
+    /// When the next request against this provider may start; set by every paced start.
+    next_start: Option<Instant>,
+    contended: bool,
+    /// A rate limit's wait: nothing starts against this provider before then, free slots
+    /// notwithstanding. Separate from `cooldown`, which only limits growth.
+    blocked_until: Option<Instant>,
 }
 
 pub struct Gate {
@@ -165,6 +174,9 @@ impl Gate {
                 limit: policy.start(),
                 successes: 0,
                 cooldown: None,
+                next_start: None,
+                contended: false,
+                blocked_until: None,
             }),
             changed: Notify::new(),
             policy,
@@ -180,11 +192,16 @@ impl Gate {
         if self.policy.mode == "auto" && low_memory() {
             let mut state = self.state.lock().unwrap();
             state.limit = state.limit.min(2);
-            state.cooldown = Some(Instant::now() + Duration::from_secs(5));
+            let pause = Instant::now() + Duration::from_secs(5);
+            state.cooldown = Some(state.cooldown.map_or(pause, |current| current.max(pause)));
             state.successes = 0;
         }
     }
 
+    /// Waits for a free slot. The `notified()` is created before the state is checked because
+    /// a `Notify` wakes it for every `notify_waiters()` back to its creation, not to its first
+    /// poll: a slot released while this task is between the check and the wait is not lost.
+    /// Every path that frees or adds capacity ends in `notify_waiters()`.
     pub async fn acquire(self: &Arc<Self>) -> Slot {
         loop {
             let wake = self.changed.notified();
@@ -199,14 +216,75 @@ impl Gate {
         }
     }
 
-    pub fn throttled(&self) {
+    /// `acquire` for the requests to one provider in `auto` mode. A start additionally waits
+    /// for the provider's start pace and for any wait a rate limit asked for, so requests
+    /// submitted together, or released by an expiring limit, do not reach the provider in one
+    /// burst. Every check and update happens under the lock; the waiting happens outside it,
+    /// on a timer when the state says when to look again, otherwise on the same `Notify` as
+    /// `acquire`, so a slot released meanwhile is not lost. Other modes are `acquire`.
+    pub async fn acquire_paced(self: &Arc<Self>) -> Slot {
+        if self.policy.mode != "auto" {
+            return self.acquire().await;
+        }
+        loop {
+            let wake = self.changed.notified();
+            let look_again = {
+                let mut state = self.state.lock().unwrap();
+                let now = Instant::now();
+                if state.blocked_until.is_some_and(|until| until <= now) {
+                    state.blocked_until = None;
+                }
+                // A serial tool loop has no concurrent burst to smooth. Once a
+                // second caller queues (even if cancelled), keep the full pace
+                // until the burst drains. Never bypass a provider's cooldown.
+                if state.active > 0 || state.blocked_until.is_some() {
+                    state.contended = true;
+                }
+                let pace = if state.contended || state.cooldown.is_some_and(|t| t > now) {
+                    state.next_start
+                } else { None };
+                let wait_until = match (state.blocked_until, pace) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                match wait_until.filter(|at| *at > now) {
+                    Some(at) => Some(at),
+                    None if state.active < state.limit => {
+                        state.active += 1;
+                        if state.active == 1 { state.contended = false; }
+                        state.next_start = Some(now + START_PACE);
+                        return Slot(self.clone());
+                    }
+                    None => None,
+                }
+            };
+            match look_again {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => wake.await,
+            }
+        }
+    }
+
+    /// A provider rate limit that asks to wait `duration`: `acquire_paced` starts nothing
+    /// against this provider before then, even with free slots, and a later limit only ever
+    /// extends the wait. The concurrency halves and growth pauses as after `throttled`.
+    pub fn throttled_for(&self, duration: Duration) {
         if self.policy.mode != "auto" {
             return;
         }
+        let now = Instant::now();
+        let until = now + duration;
         let mut state = self.state.lock().unwrap();
         state.limit = (state.limit / 2).max(1);
-        state.cooldown = Some(Instant::now() + Duration::from_secs(2));
+        state.blocked_until = Some(state.blocked_until.map_or(until, |current| current.max(until)));
+        let growth_pause = (now + Duration::from_secs(2)).max(until);
+        state.cooldown = Some(state.cooldown.map_or(growth_pause, |current| current.max(growth_pause)));
+        self.changed.notify_waiters();
         state.successes = 0;
+    }
+
+    pub fn throttled(&self) {
+        self.throttled_for(Duration::from_secs(2));
     }
 
     pub fn success(&self) {
@@ -230,7 +308,11 @@ impl Gate {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().active -= 1;
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active -= 1;
         self.0.changed.notify_waiters();
     }
 }
@@ -303,7 +385,11 @@ impl Reservation {
     fn release(&mut self) {
         if self.held {
             self.held = false;
-            let mut spend = self.budget.1.lock().unwrap();
+            let mut spend = self
+                .budget
+                .1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
         }
     }
@@ -387,5 +473,425 @@ mod tests {
         );
         let spend = budget.1.lock().unwrap();
         assert_eq!((spend.in_flight, spend.tokens, spend.requests), (0, 800, 3));
+    }
+
+    /// `acquire` creates its waiter before it looks at the state and polls it only afterwards,
+    /// so a `Slot` dropped in between (`Slot::drop`'s `notify_waiters()`) must still reach the
+    /// waiter's first poll. The gap sits inside one poll of `acquire`, so only another thread can
+    /// release into it; here it is reproduced step by step with a no-op waker, without a runtime
+    /// or a timer. Tokio documents this for `notify_waiters()`, the only method the gate uses;
+    /// `enable()` exists for `notify_one()`, which it never calls.
+    #[test]
+    fn a_release_between_creating_the_waiter_and_its_first_poll_is_not_lost() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let changed = Notify::new();
+        let mut wake = pin!(changed.notified());
+        changed.notify_waiters();
+        assert!(
+            matches!(wake.as_mut().poll(&mut cx), Poll::Ready(())),
+            "the release before the first poll was lost"
+        );
+
+        // The same release must reach the unpolled waiter while others are already parked.
+        let changed = Notify::new();
+        let mut parked = pin!(changed.notified());
+        assert!(matches!(parked.as_mut().poll(&mut cx), Poll::Pending));
+        let mut late = pin!(changed.notified());
+        changed.notify_waiters();
+        assert!(matches!(parked.as_mut().poll(&mut cx), Poll::Ready(())));
+        assert!(
+            matches!(late.as_mut().poll(&mut cx), Poll::Ready(())),
+            "the release before the first poll was lost"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slot_released_before_a_waiter_runs_admits_that_waiter() {
+        let gate = Gate::new(Policy::fixed(1));
+        let held = gate.acquire().await;
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire().await }
+        });
+        // The spawned task has not been polled once: release the only slot first.
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the release before the first poll was lost")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_waiter_leaves_the_gate_as_full_as_it_found_it() {
+        let gate = Gate::new(Policy::fixed(2));
+        let held = [gate.acquire().await, gate.acquire().await];
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let gate = gate.clone();
+            waiters.spawn(async move {
+                tokio::time::timeout(Duration::from_millis(5), gate.acquire())
+                    .await
+                    .is_err()
+            });
+        }
+        let mut cancelled = 0;
+        while let Some(result) = waiters.join_next().await {
+            assert!(result.unwrap(), "the gate was full, so the waiter had to time out");
+            cancelled += 1;
+        }
+        assert_eq!(cancelled, 16);
+        {
+            let state = gate.state.lock().unwrap();
+            assert_eq!((state.active, state.limit), (2, 2), "a cancelled waiter keeps nothing");
+        }
+        drop(held);
+        let again = [gate.acquire().await, gate.acquire().await];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), gate.acquire())
+                .await
+                .is_err(),
+            "cancelled waiters must not leave admission behind"
+        );
+        drop(again);
+        assert_eq!(gate.state.lock().unwrap().active, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn under_pressure_only_real_capacity_is_admitted_and_growth_wakes_a_waiter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn settle() {
+            // A waiter woken before this point runs before the caller resumes.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::new(Policy::default());
+        let mut held = Vec::new();
+        for _ in 0..gate.limit() {
+            held.push(gate.acquire().await);
+        }
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let gate = gate.clone();
+            let admitted = admitted.clone();
+            waiters.spawn(async move {
+                let slot = tokio::time::timeout(Duration::from_secs(2), gate.acquire())
+                    .await
+                    .expect("a parked waiter was never woken");
+                admitted.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                drop(slot);
+            });
+        }
+        settle().await;
+        assert_eq!(admitted.load(Ordering::SeqCst), 0);
+
+        // The limit halves under the four held slots: releases down to it admit nobody.
+        gate.throttled();
+        assert_eq!(gate.limit(), 2);
+        for active in [3, 2] {
+            drop(held.pop());
+            settle().await;
+            let state = gate.state.lock().unwrap();
+            assert_eq!((state.active, admitted.load(Ordering::SeqCst)), (active, 0));
+        }
+        // One real free slot admits exactly one of the woken waiters; the rest park again.
+        drop(held.pop());
+        settle().await;
+        assert_eq!(
+            (gate.state.lock().unwrap().active, admitted.load(Ordering::SeqCst)),
+            (2, 1)
+        );
+
+        // Growth through `success` admits a parked waiter without any release.
+        gate.state.lock().unwrap().cooldown = None;
+        gate.success();
+        gate.success();
+        settle().await;
+        assert_eq!(
+            (gate.limit(), gate.state.lock().unwrap().active, admitted.load(Ordering::SeqCst)),
+            (3, 3, 2)
+        );
+
+        waiters.abort_all();
+        while waiters.join_next().await.is_some() {}
+        drop(held.pop());
+        assert_eq!(gate.state.lock().unwrap().active, 0);
+    }
+
+    /// The shape at the call sites: many waiters at once, slots turning over under them, no
+    /// timeout around the wait. A lost wakeup shows up as the deadline expiring.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiters_contending_for_turning_over_slots_are_all_admitted() {
+        let gate = Gate::new(Policy::fixed(3));
+        for _ in 0..4 {
+            let start = Arc::new(tokio::sync::Barrier::new(64 + 1));
+            let mut waiters = tokio::task::JoinSet::new();
+            for _ in 0..64 {
+                let gate = gate.clone();
+                let start = start.clone();
+                waiters.spawn(async move {
+                    start.wait().await;
+                    let slot = tokio::time::timeout(Duration::from_secs(5), gate.acquire())
+                        .await
+                        .expect("a waiter lost its wakeup");
+                    {
+                        let state = gate.state.lock().unwrap();
+                        assert!(
+                            state.active <= state.limit,
+                            "{} active for a limit of {}",
+                            state.active,
+                            state.limit
+                        );
+                    }
+                    tokio::task::yield_now().await;
+                    drop(slot);
+                });
+            }
+            start.wait().await;
+            let mut finished = 0;
+            while let Some(result) = waiters.join_next().await {
+                result.unwrap();
+                finished += 1;
+            }
+            assert_eq!(finished, 64);
+            assert_eq!(gate.state.lock().unwrap().active, 0);
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(20);
+    /// Well under `START_PACE`, yet loose enough for a loaded machine.
+    const PROMPT: Duration = Duration::from_millis(50);
+    const LATE: Duration = Duration::from_millis(95);
+    const BOUND: Duration = Duration::from_secs(3);
+
+    async fn tri54_paced(gate: &Arc<Gate>) -> (Instant, Slot) {
+        let slot = tokio::time::timeout(BOUND, gate.acquire_paced())
+            .await
+            .expect("a paced waiter was never admitted");
+        (Instant::now(), slot)
+    }
+
+    /// Four paced waiters that must each give up within `SHORT`, taking no slot.
+    async fn tri54_waiters_give_up(gate: &Arc<Gate>) {
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            waiters.spawn(async move {
+                tokio::time::timeout(SHORT, gate.acquire_paced()).await.is_err()
+            });
+        }
+        while let Some(result) = waiters.join_next().await {
+            assert!(result.unwrap(), "a waiter was admitted");
+        }
+    }
+
+    fn tri54_state(gate: &Gate) -> (usize, Option<Instant>, Option<Instant>, Option<Instant>) {
+        let s = gate.state.lock().unwrap();
+        (s.active, s.next_start, s.blocked_until, s.cooldown)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serial_completion_skips_burst_spacing_but_not_throttling() {
+        let gate = Gate::new(Policy::default());
+        let began = Instant::now();
+        for _ in 0..10 { drop(gate.acquire_paced().await); }
+        assert!(began.elapsed() < PROMPT);
+        gate.throttled_for(Duration::from_secs(1));
+        assert!(tokio::time::timeout(SHORT, gate.acquire_paced()).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tri54_auto_requests_to_one_provider_start_paced() {
+        let gate = Gate::new(Policy::default());
+        let began = Instant::now();
+        let (a, b, c, d) = tokio::join!(
+            tri54_paced(&gate),
+            tri54_paced(&gate),
+            tri54_paced(&gate),
+            tri54_paced(&gate)
+        );
+        let mut starts = [a.0, b.0, c.0, d.0];
+        starts.sort();
+        assert!(starts[0] - began < START_PACE, "the first starts at once: {starts:?}");
+        for pair in starts.windows(2) {
+            assert!(pair[1] - pair[0] >= LATE, "later requests wait for the pace: {starts:?}");
+        }
+        assert_eq!(gate.state.lock().unwrap().active, 4, "all four hold their slot");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tri54_fixed_mode_has_no_pace_and_no_provider_wait() {
+        let gate = Gate::new(Policy::fixed(3));
+        let began = Instant::now();
+        let held = tokio::join!(tri54_paced(&gate), tri54_paced(&gate), tri54_paced(&gate));
+        for at in [held.0.0, held.1.0, held.2.0] {
+            assert!(at - began < PROMPT, "a fixed slot waits for no pace: {:?}", at - began);
+        }
+        gate.throttled_for(Duration::from_secs(10));
+        assert_eq!(tri54_state(&gate), (3, None, None, None));
+        drop(held.2);
+        let released = Instant::now();
+        let (again_at, again) = tri54_paced(&gate).await;
+        assert!(
+            again_at - released < PROMPT,
+            "a freed fixed slot is refilled at once: {:?}",
+            again_at - released
+        );
+        assert_eq!(gate.state.lock().unwrap().active, 3);
+        drop((held.0, held.1, again));
+        assert_eq!(tri54_state(&gate), (0, None, None, None));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tri54_providers_are_paced_independently() {
+        let (a, b) = (Gate::new(Policy::default()), Gate::new(Policy::default()));
+        let (_, first) = tri54_paced(&a).await;
+        assert!(tokio::time::timeout(SHORT, a.acquire_paced()).await.is_err());
+        let (at, other) = tri54_paced(&b).await;
+        assert!(at < first_pace(&a), "a wait on one provider holds the other");
+        drop((first, other));
+        a.throttled_for(Duration::from_secs(10));
+        let (_, again) = tri54_paced(&b).await;
+        drop(again);
+        let s = tri54_state(&b);
+        assert_eq!((s.0, s.2, s.3), (0, None, None), "no wait or pause leaks across: {s:?}");
+        assert!(s.1.is_some(), "a provider keeps only its own pace");
+    }
+
+    fn first_pace(gate: &Gate) -> Instant {
+        gate.state.lock().unwrap().next_start.unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tri54_throttled_for_holds_free_slots_until_the_latest_deadline() {
+        let gate = Gate::new(Policy::default());
+        let before = Instant::now();
+        gate.throttled_for(Duration::from_secs(10));
+        assert_eq!(gate.limit(), 2);
+        let first_deadline = tri54_state(&gate).2;
+        assert!(
+            first_deadline.unwrap() >= before + Duration::from_secs(10),
+            "the first limit's full wait is kept"
+        );
+        assert!(
+            tokio::time::timeout(SHORT, gate.acquire_paced()).await.is_err(),
+            "a free slot is not a start during the wait"
+        );
+        gate.throttled_for(Duration::from_millis(100));
+        assert_eq!(
+            tri54_state(&gate),
+            (0, None, first_deadline, first_deadline),
+            "a shorter limit shortens neither the wait nor the pause"
+        );
+        // Bring the ten-second wait near, with room for a queue; nothing else changes.
+        let near = Instant::now() + Duration::from_millis(30);
+        gate.state.lock().unwrap().blocked_until = Some(near);
+        gate.state.lock().unwrap().limit = 4;
+        let (a, b, c) = tokio::join!(tri54_paced(&gate), tri54_paced(&gate), tri54_paced(&gate));
+        let mut starts = [a.0, b.0, c.0];
+        starts.sort();
+        assert!(starts[0] >= near, "admitted before the limit's wait ended");
+        for pair in starts.windows(2) {
+            assert!(pair[1] - pair[0] >= LATE, "the queue restarts at the pace: {starts:?}");
+        }
+        assert_eq!(tri54_state(&gate).2, None, "an expired wait is dropped");
+        drop((a.1, b.1, c.1));
+        assert_eq!(gate.state.lock().unwrap().active, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tri54_cancelled_paced_waiters_leave_no_admission_behind() {
+        let gate = Gate::new(Policy::default());
+        let held = tokio::join!(gate.acquire(), gate.acquire(), gate.acquire(), gate.acquire());
+        tri54_waiters_give_up(&gate).await;
+        assert_eq!(tri54_state(&gate), (4, None, None, None));
+        drop(held);
+        let (_, first) = tri54_paced(&gate).await;
+        let pace = first_pace(&gate);
+        tri54_waiters_give_up(&gate).await;
+        assert_eq!(tri54_state(&gate).1, Some(pace), "a cancelled waiter keeps no pace");
+        drop(first);
+        let (next_at, next) = tri54_paced(&gate).await;
+        assert!(next_at >= pace);
+        drop(next);
+        assert_eq!(gate.state.lock().unwrap().active, 0);
+    }
+    /// Poisoned mutexes must still release their slot and reservation during unwind.
+    /// The double panic aborts the process, so the regression runs in a child.
+    #[tokio::test]
+    async fn fs_p2_g3_c04_scheduler_poisoned_drop_cleans_up_in_child() {
+        const NAME: &str =
+            "scheduler::tests::fs_p2_g3_c04_scheduler_poisoned_drop_cleans_up_in_child";
+        if std::env::var_os("LYON_TEST_FS_P2_G3_C04_SCHEDULER").is_some() {
+            let gate = Gate::new(Policy::fixed(1));
+            let slot = gate.acquire().await;
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _state = gate.state.lock().unwrap();
+                panic!("poison scheduler gate state");
+            }));
+            assert!(poisoned.is_err());
+            assert!(gate.state.is_poisoned());
+            let unwind = std::thread::spawn(move || {
+                let _slot = slot;
+                panic!("unwind through Slot::drop");
+            });
+            assert!(unwind.join().is_err());
+            let state = gate.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(state.active, 0, "a poisoned Slot::drop must still release the slot");
+
+            let budget = Budget(Policy { tokens: 100, ..Policy::default() }, Arc::default());
+            let reservation = budget.request(50).unwrap();
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _spend = budget.1.lock().unwrap();
+                panic!("poison scheduler budget");
+            }));
+            assert!(poisoned.is_err());
+            assert!(budget.1.is_poisoned());
+            let unwind = std::thread::spawn(move || {
+                let _reservation = reservation;
+                panic!("unwind through Reservation::drop");
+            });
+            assert!(unwind.join().is_err());
+            let spend = budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(spend.in_flight, 0, "a poisoned Reservation::drop must still release the estimate");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("LYON_TEST_FS_P2_G3_C04_SCHEDULER", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "poisoned scheduler drop aborted or failed in child: {stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("test {NAME} ... ok")) && stdout.contains("1 passed"),
+            "the child test did not run exactly once; stdout: {stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_p2_g3_c04_scheduler_normal_drop_control() {
+        let gate = Gate::new(Policy::fixed(1));
+        let slot = gate.acquire().await;
+        drop(slot);
+        assert_eq!(gate.state.lock().unwrap().active, 0);
+
+        let budget = Budget(Policy { tokens: 100, ..Policy::default() }, Arc::default());
+        let reservation = budget.request(50).unwrap();
+        drop(reservation);
+        assert_eq!(budget.1.lock().unwrap().in_flight, 0);
     }
 }

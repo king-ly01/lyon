@@ -20,7 +20,6 @@ const KEY_DIR: &str = "keys";
 const MODEL_CACHE_FILE: &str = "model-cache.json";
 const MODEL_CACHE_LIMIT: u64 = 2 * 1024 * 1024;
 const MODEL_CACHE_TTL_SECS: u64 = 300;
-const MODEL_CACHE_MAX_MODELS: usize = 512;
 const PROBE_CACHE_FILE: &str = "model_probe.json";
 const PROBE_CACHE_LIMIT: u64 = 256 * 1024;
 /// How long a probe result stands in for a live check of the same profile and model.
@@ -66,8 +65,9 @@ pub const PROVIDERS: &[Provider] = &[
     preset("custom", "自定义 OpenAI 兼容端点", "", None, &[]),
 ];
 
-pub fn can_reuse(provider: &Provider, base: &str) -> bool {
-    reusable(provider, base.trim().trim_end_matches('/')).is_ok_and(|key| key.is_some())
+pub fn can_reuse(provider: &Provider, base: &str, api: Api) -> bool {
+    let pin = (provider.api.is_some() || provider.id == "custom-native").then_some(api);
+    reusable(provider, base.trim().trim_end_matches('/'), pin).is_ok_and(|key| key.is_some())
 }
 
 enum Credential {
@@ -698,7 +698,6 @@ fn load_model_cache_at(path: &Path) -> ModelCache {
             .collect();
         models.sort();
         models.dedup();
-        models.truncate(MODEL_CACHE_MAX_MODELS);
         if !models.is_empty() {
             out.insert(
                 normalize_endpoint_key(url),
@@ -731,7 +730,6 @@ fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String], v1:
     entry.models = clean;
     entry.models.sort();
     entry.models.dedup();
-    entry.models.truncate(MODEL_CACHE_MAX_MODELS);
     entry.updated_at = now_secs();
     let mut endpoints = Map::new();
     for (url, item) in cache {
@@ -745,6 +743,9 @@ fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String], v1:
         );
     }
     let bytes = serde_json::to_vec_pretty(&json!({ "endpoints": endpoints }))?;
+    if bytes.len() as u64 > MODEL_CACHE_LIMIT {
+        return Err("model cache exceeds 2 MiB; previous snapshot retained".into());
+    }
     platform::atomic_config(path, &bytes)
 }
 
@@ -759,7 +760,7 @@ pub fn set_effort(profile: Option<&str>, effort: Effort) -> Result<()> {
     set_model_effort(profile, None, effort)
 }
 
-/// Saves `effort` for `(profile, model)` (and updates `profile.effort` as fallback),
+/// Saves `effort` for `(profile, model)` (only a model-less edit changes the profile default),
 /// or saves the global preference when `profile` is `None`.
 pub fn set_model_effort(profile: Option<&str>, model: Option<&str>, effort: Effort) -> Result<()> {
     if let Some(name) = profile {
@@ -823,19 +824,19 @@ const RESERVED_ENV: &[&str] = &[
 
 type ChildEnv = Vec<(String, String)>;
 static EXTRA_ENV: std::sync::LazyLock<std::sync::RwLock<ChildEnv>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(resolve_child_env(None, std::env::current_dir().ok().as_deref())));
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(resolve_child_env(None, std::env::current_dir().ok().as_deref(), false)));
 
-pub fn set_env_profile(name: Option<&str>, workspace: &Path) {
-    let env = resolve_child_env(name, Some(workspace));
+pub fn set_env_profile(name: Option<&str>, workspace: &Path, allow_tmp: bool) {
+    let env = resolve_child_env(name, Some(workspace), allow_tmp);
     *EXTRA_ENV.write().unwrap() = env;
 }
 
 pub fn extra_env() -> ChildEnv { EXTRA_ENV.read().unwrap().clone() }
 
-fn resolve_child_env(active: Option<&str>, workspace: Option<&Path>) -> ChildEnv {
+fn resolve_child_env(active: Option<&str>, workspace: Option<&Path>, allow_tmp: bool) -> ChildEnv {
     let Ok(config) = load() else { return Vec::new() };
     let profile = active.or(config.last_profile.as_deref()).or(config.default.as_deref());
-    child_env(&config, profile, workspace, platform::home().as_deref())
+    child_env(&config, profile, workspace, platform::home().as_deref(), allow_tmp)
 }
 
 /// The global `env` under the profile's own, without the reserved names, then
@@ -846,6 +847,7 @@ fn child_env(
     profile: Option<&str>,
     workspace: Option<&Path>,
     home: Option<&Path>,
+    allow_tmp: bool,
 ) -> Vec<(String, String)> {
     let profile = profile.and_then(|name| config.profiles.get(name));
     let mut merged = config.env.clone();
@@ -866,7 +868,7 @@ fn child_env(
         .map(|(name, value)| (name, expand_value(&value, workspace, home)))
         .collect();
     let tmpdir = profile.and_then(|profile| profile.tmpdir.as_deref()).or(config.tmpdir.as_deref());
-    if let Some(dir) = tmpdir.and_then(|raw| expand_path(raw, workspace, home)).filter(|dir| writable_dir(dir)) {
+    if allow_tmp && let Some(dir) = tmpdir.and_then(|raw| expand_path(raw, workspace, home)).filter(|dir| writable_dir(dir)) {
         let dir = dir.to_string_lossy().into_owned();
         out.extend(["TMPDIR", "TMP", "TEMP"].map(|name| (name.to_owned(), dir.clone())));
     }
@@ -1331,7 +1333,7 @@ fn prepare_with_options(
     let input = input.trim();
     // SigV4 signs with the ambient AWS credentials: a saved key is never lent to it.
     let secret = if input.is_empty() {
-        if wire::resolve_auth(api, &options) == wire::AuthMode::Sigv4 { None } else { reusable(provider, &base_url)? }
+        if wire::resolve_auth(api, &options) == wire::AuthMode::Sigv4 { None } else { reusable(provider, &base_url, pinned)? }
     } else if let Some(name) = input.strip_prefix('$') {
         if !valid_env(name) {
             return Err("key input must be a literal key or $ENVIRONMENT_VARIABLE_NAME".into());
@@ -1375,12 +1377,12 @@ fn normalize_base(provider: &Provider, base: &str) -> Result<String> {
     Ok(base.to_owned())
 }
 
-fn reusable(provider: &Provider, base_url: &str) -> Result<Option<Secret>> {
+fn reusable(provider: &Provider, base_url: &str, pin: Option<Api>) -> Result<Option<Secret>> {
     let config = load()?;
     Ok(config.profiles.iter().find_map(|(name, profile)| {
         // A key is lent only within the same protocol family, so a native preset
         // never picks up what a compatible endpoint at the same address saved.
-        let same_family = match (provider.api, profile.api) {
+        let same_family = match (pin, profile.api) {
             (None, None) => true,
             (Some(preset), Some(saved)) => preset == saved,
             _ => false,
@@ -1437,6 +1439,9 @@ impl Pending {
         if model.is_empty() || model.chars().any(char::is_control) {
             return Err("model must be nonempty printable text".into());
         }
+        if model.starts_with('/') {
+            return Err("模型 ID 不能以 / 开头（如需执行命令请先按 Esc 退出向导）".into());
+        }
         let path = config_path()?;
         let _lock = platform::config_lock(&path)?;
         let mut config = read(&path)?;
@@ -1474,13 +1479,34 @@ impl Pending {
         );
         if config.default.is_none() { config.default = Some(name.clone()); }
         let bytes = config.bytes()?;
-        if let Some((file, key)) = new_key { store_key(&file, key.as_bytes())?; }
-        let resolved = config.resolve(&name, credential)?;
-        write(&path, &bytes)?;
+        // Roll back only this attempt's new key. The config lock also protects
+        // name allocation, and a failed post-rename sync may mean it is referenced.
+        let commit = || -> Result<Model> {
+            if let Some((file, key)) = &new_key { store_key(file, key.as_bytes())?; }
+            let resolved = config.resolve(&name, credential)?;
+            write(&path, &bytes)?;
+            Ok(resolved)
+        };
+        let resolved = commit().inspect_err(|_| {
+            if let Some((file, key)) = &new_key
+                && read(&path).is_ok_and(|current| !current.profiles.contains_key(&name))
+                && let Some(parent) = file.parent()
+                && let Some(leaf) = file.file_name()
+                && let Ok(dir) = platform::open_absolute_dir(parent)
+                && let Ok(Some((stored, _))) = dir.open_file(leaf)
+            {
+                let mut value = Vec::new();
+                if stored.take(KEY_FILE_LIMIT + 1).read_to_end(&mut value).is_ok() && value == key.as_bytes() {
+                    let _ = dir.remove(leaf);
+                }
+            }
+        })?;
         drop(_lock);
         if !discovered.is_empty() {
-            let scope = cache_scope(&config.profiles[&name].base_url, resolved.key.as_deref());
-            let _ = save_cached_models(&scope, &discovered, false);
+            let profile = &config.profiles[&name];
+            if let Some(endpoint) = scope(profile.api_for(model), &profile.base_url, resolved.key.as_deref(), &profile.options) {
+                let _ = save_cached_models(&endpoint, &discovered, false);
+            }
         }
         Ok(resolved)
     }
@@ -1525,6 +1551,8 @@ fn read(path: &Path) -> Result<Config> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(test)]
+    if std::env::var_os("LYON_TEST_REJECT_PROFILE52").is_some() { return Err("injected profile write failure".into()); }
     platform::atomic_config(path, bytes).map_err(|_| "could not write profiles configuration".into())
 }
 
@@ -1606,10 +1634,12 @@ fn credential(key: &str) -> Result<String> {
 fn file_credential(value: &str) -> Result<String> {
     let path = match value.strip_prefix("~/") {
         Some(rest) => {
-            let home = std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .ok_or("HOME is required to expand ~ in profile key_file")?;
-            PathBuf::from(home).join(rest.trim_start_matches('/'))
+            let home = platform::home().ok_or("home directory required to expand ~ in profile key_file")?;
+            let relative = Path::new(rest.trim_start_matches('/'));
+            if relative.components().any(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir)) {
+                return Err("invalid path after ~/ in profile key_file".into());
+            }
+            home.join(relative)
         }
         None => PathBuf::from(value),
     };
@@ -1630,7 +1660,7 @@ fn file_credential(value: &str) -> Result<String> {
         return Err("profile key_file must not exceed 4096 bytes".into());
     }
     let text = String::from_utf8(bytes).map_err(|_| "profile key_file must be valid UTF-8")?;
-    Ok(text.trim_matches(['\r', '\n']).to_owned())
+    Ok(text.trim_ascii().to_owned())
 }
 
 impl Credential {
@@ -1909,9 +1939,13 @@ impl Config {
 
     fn set_model_effort(&mut self, name: &str, model: Option<&str>, effort: Effort) -> Result<()> {
         let entry = self.profiles.get_mut(name).ok_or("profile not found")?;
-        entry.effort = Some(effort);
-        if let Some(mid) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        if let Some(mid) = model.map(str::trim) {
+            if mid.is_empty() || mid.chars().any(char::is_control) {
+                return Err("model must be nonempty printable text".into());
+            }
             entry.model_efforts.insert(mid.to_owned(), effort);
+        } else {
+            entry.effort = Some(effort);
         }
         Ok(())
     }
@@ -1949,15 +1983,13 @@ impl Config {
         endpoint: impl FnOnce() -> Result<Model>,
     ) -> Option<Result<Model>> {
         let spec = spec.trim();
+        let names_profile = self.profiles.contains_key(spec);
+        let names_member = spec.strip_prefix('@').unwrap_or(spec)
+            .split_once('/')
+            .is_some_and(|(name, _)| self.profiles.contains_key(name));
+        if names_profile || names_member { return None; }
         Some(match primary.profile.as_deref() {
-            Some(profile) => {
-                let names_profile = self.profiles.contains_key(spec);
-                let names_member = spec.strip_prefix('@').unwrap_or(spec)
-                    .split_once('/')
-                    .is_some_and(|(name, _)| self.profiles.contains_key(name));
-                if names_profile || names_member { return None; }
-                self.resolve_with_model(profile, spec, credential)
-            }
+            Some(profile) => self.resolve_with_model(profile, spec, credential),
             None => endpoint(),
         })
     }
@@ -1999,9 +2031,8 @@ impl Config {
             .copied()
             .or(profile.effort)
             .or(self.effort);
-        model.effort = explicit.unwrap_or_else(|| {
-            if reasoning_model(chosen_model) { Effort::High } else { Effort::None }
-        });
+        if api != Api::Ollama && reasoning_model(chosen_model) { model.effort = Effort::High; }
+        model.apply_effort(explicit);
         Ok(model)
     }
 }
@@ -2031,6 +2062,26 @@ mod tests {
         #[cfg(not(unix))]
         let _ = mode;
         path.to_path_buf()
+    }
+
+    #[test]
+    fn round40_model_efforts_do_not_change_defaults() -> Result<()> {
+        let p = json!({"base_url":"http://127.0.0.1:8123/v1", "model":"gpt-5", "effort":"low"});
+        let mut cfg = parse(json!({"profiles":{"a":p,"b":p}}))?;
+        cfg.set_model_effort("a", Some(" gpt-5 "), Effort::Minimal)?;
+        let mut cfg = parse(cfg.to_value())?;
+        assert_eq!(cfg.profiles["a"].effort, Some(Effort::Low));
+        assert_eq!(cfg.profiles["a"].model_efforts["gpt-5"], Effort::Minimal);
+        assert!(cfg.profiles["b"].model_efforts.is_empty());
+        let saved = cfg.to_value();
+        for invalid in [" ", "a\nb"] {
+            assert!(cfg.set_model_effort("a", Some(invalid), Effort::Max).is_err());
+            assert_eq!(cfg.to_value(), saved);
+        }
+        cfg.set_model_effort("a", None, Effort::Medium)?;
+        assert_eq!(cfg.profiles["a"].effort, Some(Effort::Medium));
+        assert_eq!(cfg.profiles["a"].model_efforts["gpt-5"], Effort::Minimal);
+        Ok(())
     }
 
     #[test]
@@ -2737,6 +2788,29 @@ mod tests {
     }
 
     #[test]
+    fn tri48_fallback_beside_without_primary_profile_resolves_aliases() {
+        let config = parse(json!({"profiles":{
+            "other":{"base_url":"https://other.org/v1", "model":"c"}
+        }}))
+        .unwrap();
+        let plain = Model::new("https://example.org/v1", None, "a").unwrap();
+        for spec in ["other", "other/c"] {
+            assert!(
+                config
+                    .fallback_beside(&plain, spec, || unreachable!("left to resolve_spec"))
+                    .is_none(),
+                "{spec}"
+            );
+        }
+        let beside = config
+            .fallback_beside(&plain, "b", || Model::new("https://example.org/v1", None, "b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(beside.name, "b");
+        assert!(beside.profile.is_none());
+    }
+
+    #[test]
     fn effort_round_trips_at_both_levels_and_is_omitted_when_absent() {
         let bare =
             parse(json!({"profiles":{"local":{"base_url":"http://127.0.0.1/v1", "model":"test"}}}))
@@ -3258,7 +3332,7 @@ mod tests {
                         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
                     )
                 } else if responses {
-                    "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n"
+                    "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
                 } else if head.starts_with("GET ") {
                     r#"{"object":"list","data":[{"id":"b-model"},{"id":"a-model"},{"id":"a-model"}]}"#
                 } else {
@@ -3387,6 +3461,35 @@ mod tests {
         let openai = provider("openai");
         let custom = provider("custom");
         match case.as_str() {
+            "round46_native" => {
+                let (address, requests) = model_server(1);
+                let base = format!("http://{address}/v1");
+                let mut pending = prepare_native(provider("custom-native"), &base, "fixture-key46", Api::Anthropic, Options::default()).unwrap();
+                pending.list().await.unwrap();
+                let (head, _) = captured(&requests);
+                assert!(head.starts_with("GET /v1/models"));
+                assert!(!config.exists());
+                pending.save("a-model").unwrap();
+                let saved = load().unwrap();
+                assert!(can_reuse(provider("custom-native"), &base, Api::Anthropic));
+                assert!(!can_reuse(provider("custom-native"), &base, Api::Gemini));
+                let repeated = prepare_native(provider("custom-native"), &base, "", Api::Anthropic, Options::default()).unwrap();
+                assert!(matches!(repeated.secret, Some(Secret::Reference(Credential::File(_)))));
+                let key = saved.profiles["custom-native"].cache_key().unwrap();
+                assert!(key.starts_with("native-"));
+                let cache = load_model_cache();
+                assert_eq!(cache.len(), 1);
+                assert!(cache[&key].models.iter().any(|s| s == "b-model"));
+                assert!(!std::fs::read_to_string(model_cache_path().unwrap()).unwrap().contains("fixture-key46"));
+                assert!(requests.try_recv().is_err());
+                for (id, api) in [("gemini", Api::Gemini), ("ollama", Api::Ollama), ("anthropic", Api::Anthropic)] {
+                    let mut pending = prepare_native(provider(id), &base, "test-key46", api, Options::default()).unwrap();
+                    pending.discovered = vec![format!("{id}-model")];
+                    pending.save("selected").unwrap();
+                    let key = load().unwrap().profiles[id].cache_key().unwrap();
+                    assert_eq!(load_model_cache()[&key].models, [format!("{id}-model")]);
+                }
+            }
             "refresh_v1" => {
                 let (address, requests) = model_server(4);
                 let live = prepare(custom, &format!("http://{address}"), "fixture-token")
@@ -3536,8 +3639,8 @@ mod tests {
                     .unwrap()
                     .save("m1")
                     .unwrap();
-                assert!(can_reuse(openai, "https://api.openai.com/v1/"));
-                assert!(!can_reuse(openai, "https://api.openai.com.example.org/v1"));
+                assert!(can_reuse(openai, "https://api.openai.com/v1/", Api::Chat));
+                assert!(!can_reuse(openai, "https://api.openai.com.example.org/v1", Api::Chat));
                 let reused = prepare(openai, "https://api.openai.com/v1/", "")
                     .unwrap()
                     .save("m2")
@@ -3849,6 +3952,78 @@ mod tests {
                     "failed edits write nothing"
                 );
             }
+            "effort_model" => {
+                // Per-model reasoning effort: public edit -> on-disk `model_efforts` ->
+                // read back through the real loader for that model only.
+                prepare(openai, "https://api.openai.com/v1", "sk-effort-model")
+                    .unwrap()
+                    .save("gpt-4o")
+                    .unwrap();
+                assert!(contents()["profiles"]["openai"].get("model_efforts").is_none());
+                let before = std::fs::read(&config).unwrap();
+                assert_eq!(
+                    set_model_effort(Some("missing"), Some("gpt-5"), Effort::Low)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "profile not found"
+                );
+                assert_eq!(
+                    set_model_effort(Some("bad name"), Some("gpt-5"), Effort::Low)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "invalid profile name"
+                );
+                assert_eq!(
+                    set_model_effort(Some("openai"), Some("\u{1b}"), Effort::Low)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "model must be nonempty printable text"
+                );
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    before,
+                    "the rejected edits above wrote nothing"
+                );
+                set_model_effort(Some("openai"), Some("gpt-5"), Effort::Minimal).unwrap();
+                assert_eq!(contents()["profiles"]["openai"]["model_efforts"]["gpt-5"], "minimal");
+                assert!(
+                    contents()["profiles"]["openai"].get("effort").is_none(),
+                    "per-model edit must not touch the profile default"
+                );
+                set_effort(Some("openai"), Effort::Medium).unwrap();
+                assert_eq!(contents()["profiles"]["openai"]["effort"], "medium");
+                assert_eq!(
+                    contents()["profiles"]["openai"]["model_efforts"]["gpt-5"],
+                    "minimal",
+                    "profile edit must keep model overrides"
+                );
+                let by_model = resolve_spec("openai/gpt-5", None).unwrap();
+                assert_eq!(by_model.profile.as_deref(), Some("openai"));
+                assert_eq!(
+                    by_model.effort,
+                    Effort::Minimal,
+                    "per-model setting must win over the profile default"
+                );
+                let other = resolve_spec("openai/gpt-4o", None).unwrap();
+                assert_eq!(
+                    other.effort,
+                    Effort::Medium,
+                    "another model falls back to the profile default"
+                );
+                set_model_effort(Some("openai"), None, Effort::Low).unwrap();
+                assert_eq!(contents()["profiles"]["openai"]["effort"], "low");
+                assert_eq!(contents()["profiles"]["openai"]["model_efforts"]["gpt-5"], "minimal");
+                // Only Unix has mode bits to keep private.
+                #[cfg(unix)]
+                {
+                    let mode =
+                        |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode(&config), 0o600);
+                }
+            }
             _ => panic!("unknown case"),
         }
     }
@@ -3857,6 +4032,7 @@ mod tests {
     fn interactive_flow_runs_in_isolated_children() {
         let root = key_dir("interactive");
         for case in [
+            "round46_native",
             "refresh_v1",
             "direct",
             "direct_no_proxy",
@@ -3870,6 +4046,7 @@ mod tests {
             "links",
             "no_writes",
             "effort",
+            "effort_model",
         ] {
             let home = root.join(case);
             std::fs::create_dir_all(&home).unwrap();
@@ -3947,6 +4124,22 @@ mod tests {
         assert!(rows.iter().any(|r|r.current && r.profile=="b"));
         assert!(rows.iter().any(|r|r.default && r.profile=="vendor"));
         assert!(!rows.iter().any(|r|r.profile=="b" && r.model=="vendor/id"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round46_cache_tail_and_budget() {
+        let dir = key_dir("cache-tail46");
+        let path = dir.join(MODEL_CACHE_FILE);
+        let mut ids = (0..650).map(|n| format!("a-{n}")).collect::<Vec<_>>();
+        ids.push("x-ai/last".into());
+        save_cached_models_at(&path, "fixture", &ids, false).unwrap();
+        let cache = load_model_cache_at(&path);
+        assert_eq!(cache["fixture"].models.len(), 651);
+        assert_eq!(cache["fixture"].models.last().unwrap(), "x-ai/last");
+        let before = std::fs::read(&path).unwrap();
+        assert!(save_cached_models_at(&path, "fixture", &["x".repeat(MODEL_CACHE_LIMIT as usize)], false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4167,7 +4360,10 @@ mod tests {
         fn get<'a>(map: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
             map.get(name).map(String::as_str)
         }
-        let alpha = env_map(child_env(&config, Some("alpha"), Some(&workspace), Some(&home)));
+        let restricted = env_map(child_env(&config, Some("alpha"), Some(&workspace), Some(&home), false));
+        assert!(!home.join("lyon-alpha").exists());
+        assert!(!restricted.contains_key("TMPDIR"));
+        let alpha = env_map(child_env(&config, Some("alpha"), Some(&workspace), Some(&home), true));
         assert_eq!(get(&alpha, "SHARED"), Some("profile"));
         assert_eq!(get(&alpha, "PLAIN"), Some("as-is"));
         assert_eq!(get(&alpha, "NO_COLOR"), Some("1"));
@@ -4188,7 +4384,7 @@ mod tests {
             assert!(!alpha.contains_key(refused), "{refused} must not be injected");
         }
 
-        let beta = env_map(child_env(&config, Some("beta"), Some(&workspace), Some(&home)));
+        let beta = env_map(child_env(&config, Some("beta"), Some(&workspace), Some(&home), true));
         assert_eq!(get(&beta, "SHARED"), Some("global"));
         assert_eq!(get(&beta, "EDITOR"), None);
         let global_tmp = workspace.join("lyon-global");
@@ -4196,11 +4392,11 @@ mod tests {
         let global_tmp = global_tmp.to_string_lossy().into_owned();
         assert_eq!(get(&beta, "TMPDIR"), Some(global_tmp.as_str()));
 
-        let global = env_map(child_env(&config, None, Some(&workspace), Some(&home)));
+        let global = env_map(child_env(&config, None, Some(&workspace), Some(&home), true));
         assert_eq!(get(&global, "SHARED"), Some("global"));
         assert_eq!(get(&global, "TMPDIR"), Some(global_tmp.as_str()));
 
-        let missing_home = env_map(child_env(&config, Some("alpha"), Some(&workspace), None));
+        let missing_home = env_map(child_env(&config, Some("alpha"), Some(&workspace), None, true));
         assert_eq!(get(&missing_home, "TOOLS"), Some("~/tools"));
         assert!(!missing_home.contains_key("TMPDIR"));
 
@@ -4511,4 +4707,72 @@ mod tests {
         address.base_url = "not a url".into();
         assert_eq!(address.api_for("gpt-5"), Api::Chat);
     }
+}
+#[cfg(all(test, unix))]
+#[test]
+fn batch45_key_padding() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("key45-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .mode(0o600)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut f, b" \ttest_key \r\n").unwrap();
+    drop(f);
+    let key = file_credential(path.to_str().unwrap());
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(key.unwrap(), "test_key");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn round46_key_boundaries() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = std::env::temp_dir().join(format!("credential46-{}", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p).unwrap();
+    let read = || file_credential(p.to_str().unwrap());
+    for bytes in [b"abc".as_slice(), b"  abc\t\r\n", b"\tabc "] {
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(read().unwrap(), "abc");
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+    }
+    std::fs::write(&p, vec![b'a'; 4096]).unwrap();
+    assert_eq!(read().unwrap().len(), 4096);
+    for bytes in [vec![b'a'; 4097], vec![255]] {
+        std::fs::write(&p, bytes).unwrap();
+        assert!(read().is_err());
+    }
+    std::fs::remove_file(p).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn profile52_private_key() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("LYON52_PRIVATE").is_none() {
+        let root = std::env::temp_dir().join(format!("lyon52-private-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "profiles::profile52_private_key"]).env_clear().env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root).env("LYON52_PRIVATE", "1").status().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let file = platform::home().unwrap().join("fixture");
+    std::fs::write(&file,"fixture52-key\n").unwrap();
+    for mode in [0o600, 0o644, 0o600] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        if mode == 0o600 { assert_eq!(file_credential("~/fixture").unwrap(), "fixture52-key"); }
+        else { assert!(file_credential("~/fixture").is_err()); }
+    }
+    assert!(file_credential("~/missing").is_err());
+    let preset = PROVIDERS.iter().find(|p| p.id == "custom-native").unwrap();
+    let base = "http://127.0.0.1:1/v1";
+    prepare_native(preset, base, "fixture52-key", Api::Anthropic, Options::default()).unwrap().save("fixture").unwrap();
+    assert!(can_reuse(preset, base, Api::Anthropic));
+    assert!(!can_reuse(preset, base, Api::Gemini));
+    assert!(!can_reuse(preset, "http://127.0.0.1:2/v1", Api::Anthropic));
 }

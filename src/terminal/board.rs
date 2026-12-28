@@ -6,6 +6,7 @@ pub(super) struct Board {
     selected: usize,
     detail: bool,
     pub cancel: Option<u64>,
+    queued: usize,
 }
 impl Board {
     pub fn active(&self) -> bool {
@@ -18,6 +19,9 @@ impl Board {
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         self.rows = rows;
         true
+    }
+    pub(super) fn set_queued(&mut self, queued: usize) -> bool {
+        std::mem::replace(&mut self.queued, queued) != queued
     }
     pub fn key(&mut self, k: KeyEvent) -> bool {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('a') {
@@ -42,6 +46,9 @@ impl Board {
                     .filter(|a| a.status == "running")
                     .map(|a| a.id)
             }
+            // Ctrl+C on an open board closes it like Esc, before the idle
+            // double-Ctrl+C exit: it must never quit the process.
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.open = false,
             _ => (),
         }
         true
@@ -51,17 +58,37 @@ impl Board {
         if !self.active() || budget == 0 {
             return vec![];
         }
-        let count = |status: &str| self.rows.iter().filter(|s| s.status == status).count();
+        let count = |statuses: &[&str]| {
+            self.rows
+                .iter()
+                .filter(|s| statuses.contains(&s.status.as_str()))
+                .count()
+        };
+        let failed = count(&["failed", "cancelled", "error", "partial"]);
+        let tools_done: usize = self.rows.iter().map(|s| s.tools_done).sum();
         let hint = if self.open {
             "↑↓ Enter · x 取消 · Esc"
         } else {
             "Ctrl+A 看板"
         };
-        let mut lines = vec![format!(
-            "Agents · {} running · {} done  [{hint}]",
-            count("running"),
-            count("done")
-        )];
+        let mut lines = Vec::new();
+        if !(self.open && budget == 1) {
+            let mut head = format!(
+                "Agents · {} running",
+                count(&["running"])
+            );
+            if self.queued > 0 {
+                head.push_str(&format!(" · {} queued", self.queued));
+            }
+            head.push_str(&format!(" · {} done", count(&["done"])));
+            if failed > 0 {
+                head.push_str(&format!(" · {failed} failed"));
+            }
+            if tools_done > 0 {
+                head.push_str(&format!(" · {tools_done} tools"));
+            }
+            lines.push(format!("{head}  [{hint}]"));
+        }
         let detail = self.open && self.detail;
         let n = budget
             .saturating_sub(1 + usize::from(detail) * 2)
@@ -89,9 +116,9 @@ impl Board {
             let status = if a.status == "running" {
                 spin
             } else {
-                a.status
+                a.status.as_str()
             };
-            let phase = a.current_tool.as_deref().unwrap_or(a.phase);
+            let phase = a.current_tool.as_deref().unwrap_or(a.phase.as_str());
             lines.push(format!(
                 "{branch} {status} {}   {}   {phase}   {} tools · {:.1}s",
                 a.role, a.model, a.tools_done, a.elapsed_secs
@@ -124,6 +151,75 @@ impl Board {
 mod tests {
     use super::*;
     #[test]
+    fn unfinished_board_releases_draft_on_turn_end() {
+        let mut state = State::default();
+        state.insert("next prompt");
+        state.board.update(vec![crate::engine::Snapshot {
+            id: 7, role: "review".into(), model: "local".into(), phase: "tool".into(),
+            current_tool: None, tools_done: 0, elapsed_secs: 1., status: "running".into(), tail: String::new(),
+        }]);
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        state.key(ctrl_a);
+        state.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(state.board.cancel, Some(7));
+
+        SessionPeer::None.finish_turn(&mut state, Vec::new());
+        state.key(ctrl_a);
+        assert_eq!(state.cursor, 0, "Ctrl+A should move to the start of the draft");
+        assert_eq!(state.draft, "next prompt");
+        assert!(state.board.rows.is_empty() && !state.board.active());
+        assert_eq!(state.board.cancel, None);
+    }
+
+    #[test]
+    fn successful_turn_keeps_finished_history_for_the_board() {
+        let mut state = State::default();
+        let done = crate::engine::Snapshot {
+            id: 1, role: "review".into(), model: "local".into(), phase: "finished".into(),
+            current_tool: None, tools_done: 1, elapsed_secs: 1., status: "done".into(), tail: String::new(),
+        };
+        let stale = crate::engine::Snapshot { id: 2, status: "running".into(), ..done.clone() };
+        SessionPeer::None.finish_turn(&mut state, vec![stale, done.clone()]);
+        assert!(!state.board.active());
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(state.board.open);
+        assert_eq!(state.board.rows, vec![done]);
+    }
+
+    fn tri09_snapshots() -> Vec<crate::engine::Snapshot> {
+        (0..2)
+            .map(|id| crate::engine::Snapshot {
+                id,
+                role: format!("review{id}"),
+                model: "local".into(),
+                phase: "tool".into(),
+                current_tool: None,
+                tools_done: 1,
+                elapsed_secs: 1.,
+                status: "running".into(),
+                tail: String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tri09_single_line_budget_keeps_selected_item_visible() {
+        let mut state = State::default();
+        state.board.update(tri09_snapshots());
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        for (code, role) in [(KeyCode::Down, "review1"), (KeyCode::Up, "review0")] {
+            state.key(KeyEvent::new(code, KeyModifiers::NONE));
+            let lines = state.board.lines(80, 6);
+            assert_eq!(lines.len(), 1, "budget is one line: {lines:?}");
+            assert!(
+                lines[0].contains("▶") && lines[0].contains(role),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
+    #[test]
     fn board_keys_and_inline_resize() {
         let mut state = State::default();
         state.board.update(
@@ -132,11 +228,11 @@ mod tests {
                     id,
                     role: format!("review{id}"),
                     model: "local".into(),
-                    phase: "tool",
+                    phase: "tool".into(),
                     current_tool: Some("read_file".into()),
                     tools_done: 1,
                     elapsed_secs: 12.3,
-                    status: "running",
+                    status: "running".into(),
                     tail: "unsafe\x1b[2J tail".into(),
                 })
                 .collect(),
@@ -161,5 +257,94 @@ mod tests {
         assert_eq!(state.board.cancel, Some(1));
         state.key(key(KeyCode::Esc));
         assert!(!state.board.open);
+    }
+
+    /// FS-P2-G1-C03: on an idle board Ctrl+C closes the board like the mcp,
+    /// permissions, connect, picker and search panels, and never reaches the
+    /// double-Ctrl+C exit. A second Ctrl+C then behaves as plain idle.
+    #[test]
+    fn fs_p2_g1_c03_ctrl_c_closes_idle_board() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut state = State::default();
+        state.board.update((0..2).map(|id| crate::engine::Snapshot {
+            id,
+            role: "review".into(),
+            model: "local".into(),
+            phase: "tool".into(),
+            current_tool: None,
+            tools_done: 0,
+            elapsed_secs: 1.0,
+            status: "done".into(),
+            tail: String::new(),
+        }).collect());
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(state.board.open, "Ctrl+A opens the idle board");
+        assert!(!state.has_modal_or_menu() || state.board.open);
+        for _ in 0..3 {
+            assert!(matches!(state.key(ctrl_c), Action::None), "Ctrl+C on the board must not exit");
+            assert!(!state.board.open, "Ctrl+C closes the board");
+            assert_eq!(state.last_ctrl_c_at, None, "a panel close never arms the exit timer");
+            state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            assert!(state.board.open);
+        }
+        // With the board closed and nothing running, Ctrl+C is the idle path
+        // again: the close never arms the timer, the next press does.
+        state.key(ctrl_c);
+        assert!(!state.board.open);
+        assert_eq!(state.last_ctrl_c_at, None, "closing the board never arms the exit timer");
+        assert!(matches!(state.key(ctrl_c), Action::None));
+        assert!(state.last_ctrl_c_at.is_some(), "idle Ctrl+C arms the exit timer");
+    }
+
+    #[test]
+    fn board_header_lists_failed_queued_and_tools() {
+        let mut state = State::default();
+        let row = |id: u64, status: &str, tools: usize| crate::engine::Snapshot {
+            id,
+            role: "review".into(),
+            model: "local".into(),
+            phase: "tool".into(),
+            current_tool: None,
+            tools_done: tools,
+            elapsed_secs: 1.0,
+            status: status.to_owned(),
+            tail: String::new(),
+        };
+        state.board.update(vec![
+            row(1, "running", 2),
+            row(2, "done", 3),
+            row(3, "failed", 1),
+            row(4, "cancelled", 0),
+            row(5, "error", 1),
+        ]);
+        assert!(state.board.set_queued(2));
+        assert!(!state.board.set_queued(2));
+        let lines = state.board.lines(100, 24);
+        let head = strip_ansi_line(&lines[0]);
+        assert!(head.contains("1 running"), "{head}");
+        assert!(head.contains("2 queued") && head.contains("1 done"), "{head}");
+        assert!(head.contains("3 failed"), "{head}");
+        assert!(head.contains("7 tools"), "{head}");
+        assert!(head.contains("Ctrl+A"), "{head}");
+    }
+
+    #[test]
+    fn board_header_counts_partial_as_failed() {
+        let mut b = Board::default();
+        b.open = true;
+        b.update(vec![crate::engine::Snapshot {
+            id: 1,
+            role: "qa".into(),
+            model: "glm-5.4".into(),
+            phase: "partial".into(),
+            current_tool: None,
+            tools_done: 2,
+            elapsed_secs: 1.5,
+            status: "partial".into(),
+            tail: String::new(),
+        }]);
+        let lines = b.lines(100, 12);
+        assert!(!lines.is_empty());
+        assert!(lines[0].contains("1 failed"), "board header should count partial as failed: {}", lines[0]);
     }
 }

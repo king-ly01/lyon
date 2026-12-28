@@ -1,6 +1,8 @@
 # [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
 # Offline: .\install.ps1 .\lyon-windows-x86_64.zip   (or $env:LYON_FILE = path, or a bare lyon.exe)
-param([string]$File = '')
+# Voice:  the offline sensevoice-small model + sherpa-onnx v2.0.4 runtime are installed too
+#         (SHA-256 verified); pass -SkipVoice (or $env:LYON_SKIP_VOICE = '1') to opt out.
+param([string]$File = '', [switch]$SkipVoice)
 & {
     $ErrorActionPreference = 'Stop'
     # Positional file (.\install.ps1 .\x.zip), then LYON_FILE; $args covers `iex` callers.
@@ -10,6 +12,38 @@ param([string]$File = '')
     $installDir = if ($env:LYON_INSTALL_DIR) { $env:LYON_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
     $installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($installDir)
     if ($installDir.Contains(';')) { throw 'Install directory cannot contain a semicolon' }
+    $SkipVoice = $SkipVoice -or $env:LYON_SKIP_VOICE -eq '1'
+    # The one offline model Lyon ships with and the pinned runtime it runs on; the same
+    # digests are constants in src/voice.rs. Installed under %LOCALAPPDATA%\lyon\voice.
+    $voiceModel = @{
+        name = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2'
+        dir = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17'
+        sha256 = '7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e'
+        base = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models'
+    }
+    $voiceRuntime = @{
+        name = 'sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts.tar.bz2'
+        dir = 'sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts'
+        sha256 = 'ea2b0073475b8d410564e7ba42d56cfa5b64d2c023316335ca8515070ce2f9de'
+        base = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4'
+    }
+    # Same resolution as `voice_data_dir()` in src/voice.rs, in the same order, so
+    # the installer never writes into a directory the runtime never searches:
+    # LYON_VOICE_DIR (blank = unset), LOCALAPPDATA, XDG_DATA_HOME, then the home
+    # directory (HOME, then USERPROFILE); each blank value counts as unset. The
+    # no-home fallback sanitizes the user name exactly like the Rust `voice_data_dir`
+    # (USER, then USERNAME, ASCII letters/digits kept, anything else `_`).
+    $voiceDir = if ($env:LYON_VOICE_DIR -and $env:LYON_VOICE_DIR.Trim()) { $env:LYON_VOICE_DIR.Trim() }
+        elseif ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Trim()) { Join-Path $env:LOCALAPPDATA.Trim() 'lyon\voice' }
+        elseif ($env:XDG_DATA_HOME -and $env:XDG_DATA_HOME.Trim()) { Join-Path $env:XDG_DATA_HOME.Trim() 'lyon\voice' }
+        elseif ($env:HOME -and $env:HOME.Trim()) { Join-Path $env:HOME.Trim() '.local\share\lyon\voice' }
+        elseif ($env:USERPROFILE -and $env:USERPROFILE.Trim()) { Join-Path $env:USERPROFILE.Trim() '.local\share\lyon\voice' }
+        else {
+            $voiceUser = if ($env:USER) { $env:USER } elseif ($env:USERNAME) { $env:USERNAME } else { 'user' }
+            $voiceUser = -join ($voiceUser.ToCharArray() | ForEach-Object { if (($_ -ge 'a' -and $_ -le 'z') -or ($_ -ge 'A' -and $_ -le 'Z') -or ($_ -ge '0' -and $_ -le '9')) { $_ } else { '_' } })
+            Join-Path ([IO.Path]::GetTempPath()) ('lyon-voice-' + $voiceUser)
+        }
+    $voiceDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($voiceDir)
     function Send-InstallBeacon([string]$src, [string]$prevVer, [string]$newVer) {
         if ($env:LYON_NO_TELEMETRY -eq '1' -or !$src) { return }
         try {
@@ -89,6 +123,149 @@ param([string]$File = '')
     function Test-SafeUri([uri]$candidate) {
         $candidate.IsAbsoluteUri -and $candidate.Host -and !$candidate.UserInfo -and
             ($candidate.Scheme -eq 'https' -or ($candidate.Scheme -eq 'http' -and $candidate.Host -in 'localhost', '127.0.0.1'))
+    }
+    # The files lyon's /voice loads from an installed voice tree: a non-empty int8
+    # ONNX graph + token table for the model; for the runtime exactly what
+    # `runtime_complete_for` in src/voice.rs requires of a Windows tree: a
+    # non-empty `bin\sherpa-onnx-offline.exe` and a non-empty `onnxruntime.dll`,
+    # where the loader binds it first (bin\ takes precedence over lib\: an empty
+    # bin copy shadows a valid lib one). No other DLL is required; a runtime
+    # without onnxruntime.dll is incomplete, never "already installed".
+    function Test-VoicePayload([string]$kind, [string]$dir) {
+        if ($kind -eq 'model') {
+            (Test-Path -LiteralPath (Join-Path $dir 'model.int8.onnx') -PathType Leaf) -and
+                ((Get-Item -LiteralPath (Join-Path $dir 'model.int8.onnx')).Length -gt 0) -and
+                (Test-Path -LiteralPath (Join-Path $dir 'tokens.txt') -PathType Leaf) -and
+                ((Get-Item -LiteralPath (Join-Path $dir 'tokens.txt')).Length -gt 0)
+        } else {
+            $exe = Join-Path $dir 'bin\sherpa-onnx-offline.exe'
+            if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or (Get-Item -LiteralPath $exe).Length -eq 0) { return $false }
+            # Mirrors `runtime_complete_for` in src/voice.rs exactly: the loader binds
+            # onnxruntime.dll from the executable's bin\ first (an empty bin copy
+            # shadows a valid lib one, so lib is only accepted when bin has no
+            # copy); a provider DLL (`onnxruntime_providers_shared.dll`) never
+            # counts. No other DLL is required of a Windows tree.
+            $beside = Join-Path $dir 'bin\onnxruntime.dll'
+            if (Test-Path -LiteralPath $beside) {
+                (Get-Item -LiteralPath $beside).Length -gt 0
+            } else {
+                $lib = Join-Path $dir 'lib\onnxruntime.dll'
+                (Test-Path -LiteralPath $lib -PathType Leaf) -and ((Get-Item -LiteralPath $lib).Length -gt 0)
+            }
+        }
+    }
+    # Downloads $asset.base/$asset.name into $tmp through the same redirect walker every
+    # download uses (each hop re-checked by Test-SafeUri), refuses a SHA-256 other than
+    # the pinned one, and unpacks it into $voiceDir/$asset.dir with the built-in tar.exe.
+    # The archive is unpacked into $dest/<dir>.new first and validated ($kind = model
+    # or runtime) before it replaces $dest/<dir>: a digest-correct but incomplete
+    # archive, or a half-extracted tree, never becomes the installed one.
+    function Save-VoiceAsset([Net.Http.HttpClient]$client, [string]$tmp, [hashtable]$asset, [string]$dest, [string]$kind) {
+        $source = [uri]"$($asset.base)/$($asset.name)"
+        for ($i = 0; ; $i++) {
+            $response = $client.GetAsync($source).GetAwaiter().GetResult()
+            try {
+                if ([int]$response.StatusCode -in 301,302,303,307,308) {
+                    if ($null -eq $response.Headers.Location) { throw 'Invalid download redirect' }
+                    $source = [uri]::new($source, $response.Headers.Location)
+                    if ($i -ge 5 -or !(Test-SafeUri $source)) { throw 'Invalid download redirect' }
+                    continue
+                }
+                $response.EnsureSuccessStatusCode() | Out-Null
+                [IO.File]::WriteAllBytes((Join-Path $tmp $asset.name), $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult())
+                break
+            } finally { $response.Dispose() }
+        }
+        $archive = Join-Path $tmp $asset.name
+        $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $asset.sha256) { throw "SHA-256 mismatch for $($asset.name)" }
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        $stage = Join-Path $tmp "stage-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        & tar.exe -xjf $archive -C $stage
+        $staged = Join-Path $stage $asset.dir
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $staged -PathType Container)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            throw "Could not unpack $($asset.name)"
+        }
+        if (!(Test-VoicePayload $kind $staged)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            throw "$($asset.name) lacks the required $kind files"
+        }
+        $final = Join-Path $dest $asset.dir
+        $pending = "$final.new"
+        Remove-Item -LiteralPath $pending -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Move-Item -LiteralPath $staged -Destination $pending
+            if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final -Recurse -Force }
+            Move-Item -LiteralPath $pending -Destination $final
+        } catch {
+            Remove-Item -LiteralPath $pending -Recurse -Force -ErrorAction SilentlyContinue
+            throw
+        } finally {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    # Installs the built-in offline voice model + runtime under <voice>/models and
+    # <voice>/runtime, the two directories lyon's /voice searches. Only a complete
+    # pair (payload files present) counts as installed; an incomplete tree is
+    # replaced as a whole. Voice is an add-on: a failure is reported and the CLI
+    # install still succeeds (/voice inside lyon can retry).
+    $voiceModelsDir = Join-Path $voiceDir 'models'
+    $voiceRuntimeDir = Join-Path $voiceDir 'runtime'
+    function Remove-LegacyVoiceModelsDir([string]$modelsDir) {
+        if (!(Test-Path -LiteralPath $modelsDir -PathType Container)) { return }
+        $dirItem = Get-Item -LiteralPath $modelsDir -Force -ErrorAction SilentlyContinue
+        if (!$dirItem -or ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        foreach ($entry in (Get-ChildItem -LiteralPath $modelsDir -Force -ErrorAction SilentlyContinue)) {
+            if ($entry.Name -eq 'sensevoice-small' -or $entry.Name -eq $voiceModel.dir) { continue }
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    function Remove-LegacyVoiceAssets([string]$root) {
+        if (!(Test-Path -LiteralPath $root -PathType Container)) { return }
+        $rootItem = Get-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue
+        if (!$rootItem -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        Remove-LegacyVoiceModelsDir (Join-Path $root 'models')
+        $rtDir = Join-Path $root 'runtime'
+        if (Test-Path -LiteralPath $rtDir -PathType Container) {
+            $rtItem = Get-Item -LiteralPath $rtDir -Force -ErrorAction SilentlyContinue
+            if ($rtItem -and !($rtItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                foreach ($entry in (Get-ChildItem -LiteralPath $rtDir -Force -ErrorAction SilentlyContinue)) {
+                    if ($entry.Name -eq 'bin' -or $entry.Name -eq 'lib' -or $entry.Name.Contains('v2.0.4')) { continue }
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $extraBases = @()
+        if ($env:XDG_CACHE_HOME -and $env:XDG_CACHE_HOME.Trim()) { $extraBases += (Join-Path $env:XDG_CACHE_HOME.Trim() 'lyon\voice\models') }
+        elseif ($env:USERPROFILE -and $env:USERPROFILE.Trim()) { $extraBases += (Join-Path $env:USERPROFILE.Trim() '.cache\lyon\voice\models') }
+        if ($env:XDG_CONFIG_HOME -and $env:XDG_CONFIG_HOME.Trim()) { $extraBases += (Join-Path $env:XDG_CONFIG_HOME.Trim() 'lyon\voice\models') }
+        elseif ($env:USERPROFILE -and $env:USERPROFILE.Trim()) { $extraBases += (Join-Path $env:USERPROFILE.Trim() '.config\lyon\voice\models') }
+        foreach ($extra in $extraBases) { Remove-LegacyVoiceModelsDir $extra }
+    }
+    function Install-Voice([Net.Http.HttpClient]$client, [string]$tmp) {
+        $modelComplete = (Test-VoicePayload 'model' (Join-Path $voiceModelsDir $voiceModel.dir)) -or (Test-VoicePayload 'model' (Join-Path $voiceModelsDir 'sensevoice-small'))
+        $runtimeComplete = Test-VoicePayload 'runtime' (Join-Path $voiceRuntimeDir $voiceRuntime.dir)
+        if ($modelComplete -and $runtimeComplete) {
+            Remove-LegacyVoiceAssets $voiceDir
+            Write-Host "Voice model already installed ($voiceDir)"
+            return
+        }
+        try {
+            Save-VoiceAsset $client $tmp $voiceModel $voiceModelsDir 'model'
+            Save-VoiceAsset $client $tmp $voiceRuntime $voiceRuntimeDir 'runtime'
+            if (!(Test-VoicePayload 'model' (Join-Path $voiceModelsDir $voiceModel.dir)) -or
+                !(Test-VoicePayload 'runtime' (Join-Path $voiceRuntimeDir $voiceRuntime.dir))) {
+                throw 'voice bundle incomplete after install'
+            }
+            Remove-LegacyVoiceAssets $voiceDir
+            Write-Host "Installed offline voice model (sensevoice-small int8 + sherpa-onnx v2.0.4) under $voiceDir"
+        } catch {
+            Write-Warning "voice bundle not installed; /voice inside lyon will offer to download it: $($_.Exception.Message)"
+        }
     }
     $asset = 'lyon-windows-x86_64.zip'
     $uri = [uri]$base
@@ -181,6 +358,7 @@ param([string]$File = '')
         $newVer = (($verOut | Out-String).Trim() -split '\s+')[1]
         $src = if ($env:LYON_INSTALL_SOURCE) { $env:LYON_INSTALL_SOURCE } else { 'github' }
         Send-InstallBeacon $src $prevVer $newVer
+        if ($SkipVoice) { Write-Host 'Skipping the offline voice bundle (-SkipVoice)' } else { Install-Voice $client $tmp }
     } finally {
         if ($client) { $client.Dispose() }
         [Net.ServicePointManager]::SecurityProtocol = $tls

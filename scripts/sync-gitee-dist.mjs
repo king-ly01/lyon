@@ -17,6 +17,7 @@
 // Optional env:
 //   GITEE_BRANCH      default: "main"
 //   GITEE_USERNAME    default: owner part of GITEE_DIST_REPO
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -97,9 +98,10 @@ curl -fsSL ${rawBase}/get.sh | sh
 }
 
 function runGit(args, { cwd, env, redact = [] }) {
+  const { GITEE_TOKEN, LYON_DIST_PASSWORD, LYON_DIST_USERNAME, GIT_ASKPASS, ...baseEnv } = process.env;
   const res = spawnSync('git', args, {
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env },
+    env: { ...baseEnv, GIT_TERMINAL_PROMPT: '0', ...env },
     encoding: 'utf8',
   });
   if (res.status !== 0) {
@@ -160,10 +162,15 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
       cloneUrlOverride: env.GITEE_CLONE_URL_OVERRIDE || '',
     });
 
-    const pushUrl = pushOverride
-      ? pushOverride
-      : `https://${encodeURIComponent(username)}:${encodeURIComponent(token)}@gitee.com/${slug}.git`;
+    const pushUrl = pushOverride || `https://gitee.com/${slug}.git`;
+    const auth = {};
+    if (!pushOverride) {
+      const helper = path.join(stageDir, '.git', 'lyon-askpass');
+      Object.assign(auth, { GIT_ASKPASS: helper, LC_ALL: 'C', LYON_DIST_USERNAME: username, LYON_DIST_PASSWORD: token });
+    }
     const pushBaseArgs = [
+      '-c', 'credential.helper=',
+      '-c', 'http.followRedirects=false',
       '-c', 'http.version=HTTP/1.1',
       '-c', 'http.postBuffer=524288000',
       '-c', 'pack.compression=0',
@@ -176,35 +183,63 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
     // 1. Push incrementally to a staging ref so `main` stays 100% atomic (never half-synced
     //    missing macOS/Windows archives while Gitee is uploading). Once all archives land,
     //    atomically flip `refs/heads/${branch}` in <1s and delete the staging ref.
-    const stagingRef = `refs/heads/staging-sync`;
+    const stagingRef = `refs/heads/staging-sync-${randomUUID()}`;
+    function send(...args) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          runGit([...pushBaseArgs, ...args], { cwd: stageDir, env: auth, redact });
+          return;
+        } catch (error) {
+          if (attempt >= 2 || !/HTTP (?:429|5\d\d)|timed out|connection reset|returned error: (?:429|5\d\d)/i.test(error.message)) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250 * 2 ** attempt);
+        }
+      }
+    }
     runGit(['init', '-b', branch], { cwd: stageDir });
+    if (auth.GIT_ASKPASS) {
+      writeFileSync(auth.GIT_ASKPASS, `#!/bin/sh
+case "$1" in
+  Username*) printf '%s\\n' "$LYON_DIST_USERNAME" ;;
+  Password*) printf '%s\\n' "$LYON_DIST_PASSWORD" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+    }
     runGit(['config', 'user.name', 'Lyon Release Bot'], { cwd: stageDir });
     runGit(['config', 'user.email', 'release-bot@users.noreply.github.com'], { cwd: stageDir });
     runGit(['add', '-A'], { cwd: stageDir });
     runGit(['commit', '-m', `release: Lyon ${tag} (installers & checksums)`], { cwd: stageDir });
     let t0 = Date.now();
-    runGit([...pushBaseArgs, '--force', pushUrl, `HEAD:${stagingRef}`], { cwd: stageDir, redact });
-    console.log(`  staged scripts & SHA256SUMS in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-
-    // 2. Push one platform archive (~5-8 MB) per commit to stagingRef so Gitee never throttles.
-    for (const name of archives) {
-      const src = path.join(distDir, name);
-      const mb = (statSync(src).size / (1024 * 1024)).toFixed(1);
-      copyFileSync(src, path.join(stageDir, name));
-      runGit(['add', name], { cwd: stageDir });
-      runGit(['commit', '-m', `release: Lyon ${tag} (${name})`], { cwd: stageDir });
-      t0 = Date.now();
-      runGit([...pushBaseArgs, pushUrl, `HEAD:${stagingRef}`], { cwd: stageDir, redact });
-      console.log(`  staged ${name} (${mb} MiB) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-    }
-
-    // 3. Atomic swap: publish complete tree (all platforms + scripts) to `branch` in one instant ref update.
-    t0 = Date.now();
-    runGit([...pushBaseArgs, '--force', pushUrl, `HEAD:refs/heads/${branch}`], { cwd: stageDir, redact });
+    let primaryError;
     try {
-      runGit([...pushBaseArgs, pushUrl, `:${stagingRef}`], { cwd: stageDir, redact });
-    } catch {
-      // Non-fatal if remote disallows deleting staging branch
+      send('--force', pushUrl, `HEAD:${stagingRef}`);
+      console.log(`  staged scripts & SHA256SUMS in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+
+      // 2. Push one platform archive (~5-8 MB) per commit to stagingRef so Gitee never throttles.
+      for (const name of archives) {
+        const src = path.join(distDir, name);
+        const mb = (statSync(src).size / (1024 * 1024)).toFixed(1);
+        copyFileSync(src, path.join(stageDir, name));
+        runGit(['add', name], { cwd: stageDir });
+        runGit(['commit', '-m', `release: Lyon ${tag} (${name})`], { cwd: stageDir });
+        t0 = Date.now();
+        send(pushUrl, `HEAD:${stagingRef}`);
+        console.log(`  staged ${name} (${mb} MiB) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+      }
+
+      // 3. Atomic swap: publish complete tree (all platforms + scripts) to `branch` in one instant ref update.
+      t0 = Date.now();
+      send('--force', pushUrl, `HEAD:refs/heads/${branch}`);
+    } catch (error) {
+      primaryError = error;
+      throw error;
+    } finally {
+      try {
+        send(pushUrl, `:${stagingRef}`);
+      } catch (cleanup) {
+        if (!primaryError) throw cleanup;
+        primaryError.message += `; staging cleanup failed: ${cleanup.message}`;
+      }
     }
     console.log(`  published complete ${tag} to ${branch} atomically in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 

@@ -28,6 +28,7 @@ pub(super) struct Record {
 #[derive(Clone)]
 pub(super) struct Entry {
     pub id: String,
+    pub audit_pending: bool,
     pub status: Status,
     pub code: Option<i32>,
     pub started_at: u64,
@@ -80,7 +81,7 @@ pub(super) fn claim(dir: &Path, session: &str) -> crate::Result<Owner> {
 }
 
 /// Persist interruptions before reporting them so a failed save cannot replay audits.
-pub(super) fn load(dir: &Path, session: &str, mut recovered: impl FnMut(&Entry)) -> crate::Result<Record> {
+pub(super) fn load(dir: &Path, session: &str, mut recovered: impl FnMut(&Entry, bool) -> bool) -> crate::Result<Record> {
     let path = path(dir, session).ok_or("invalid task session")?;
     let Some(file) = crate::platform::open_config(&path)? else { return Ok(Record::default()) };
     let mut bytes = Vec::new();
@@ -90,21 +91,30 @@ pub(super) fn load(dir: &Path, session: &str, mut recovered: impl FnMut(&Entry))
     }
     let value: Value = serde_json::from_slice(&bytes)?;
     let mut record = parse(&value).ok_or("unsupported task record; refusing to reset task IDs")?;
-    let mut lost = Vec::new();
+    let mut changed = false;
+    let mut owed = Vec::new();
     for (index, entry) in record.tasks.iter_mut().enumerate() {
         if entry.status == Status::Running {
             entry.status = Status::Interrupted;
             entry.code = None;
             entry.finished_at = None;
-            lost.push(index);
+            entry.audit_pending = true;
+            changed = true;
+            owed.push((index, true));
+        } else if entry.audit_pending {
+            owed.push((index, false));
         }
     }
-    if !lost.is_empty() {
-        save(dir, session, &record)?;
-        for index in lost {
-            recovered(&record.tasks[index]);
+    if changed { save(dir, session, &record)?; }
+    let mut paid = false;
+    for (index, newly_lost) in owed {
+        let entry = &mut record.tasks[index];
+        if recovered(entry, newly_lost) {
+            entry.audit_pending = false;
+            paid = true;
         }
     }
+    if paid { save(dir, session, &record)?; }
     Ok(record)
 }
 
@@ -116,7 +126,9 @@ pub(super) fn save(dir: &Path, session: &str, record: &Record) -> crate::Result<
         "next": record.next,
         "tasks": record.tasks.iter().map(Entry::json).collect::<Vec<_>>(),
     });
-    crate::platform::atomic_config(&path, value.to_string().as_bytes())
+    let bytes = value.to_string();
+    if bytes.len() as u64 > MAX_BYTES { return Err("background record full".into()); }
+    crate::platform::atomic_config(&path, bytes.as_bytes())
 }
 
 /// `None` unless the file is this version's layout; an entry that is malformed is
@@ -152,18 +164,21 @@ fn number(id: &str) -> Option<u64> {
 
 impl Entry {
     pub(super) fn json(&self) -> Value {
-        json!({
+        let mut data = json!({
             "id": self.id,
             "status": self.status.as_str(),
             "exit_code": self.code,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-        })
+        });
+        if self.audit_pending { data["audit_pending"] = json!(true); }
+        data
     }
 
     /// `None` unless every field is there and of its kind.
     fn parse(value: &Value) -> Option<Self> {
         Some(Self {
+            audit_pending: value["audit_pending"] == true,
             id: value["id"].as_str()?.to_owned(),
             status: Status::parse(value["status"].as_str()?)?,
             code: match &value["exit_code"] {
@@ -213,19 +228,21 @@ mod tests {
         save(&dir, "s", &Record {
             next: 4,
             tasks: vec![
-                Entry { id: "task-1".into(), status: Status::Exited, code: Some(0), started_at: 1, finished_at: Some(2) },
-                Entry { id: "task-2".into(), status: Status::Running, code: None, started_at: 3, finished_at: None },
-                Entry { id: "task-3".into(), status: Status::Killed, code: None, started_at: 4, finished_at: Some(5) },
+                Entry { audit_pending: false, id: "task-1".into(), status: Status::Exited, code: Some(0), started_at: 1, finished_at: Some(2) },
+                Entry { audit_pending: false, id: "task-2".into(), status: Status::Running, code: None, started_at: 3, finished_at: None },
+                Entry { audit_pending: false, id: "task-3".into(), status: Status::Killed, code: None, started_at: 4, finished_at: Some(5) },
                 // A running entry that somehow kept a code or a finish time claims neither.
-                Entry { id: "task-4".into(), status: Status::Running, code: Some(9), started_at: 6, finished_at: Some(7) },
+                Entry { audit_pending: false, id: "task-4".into(), status: Status::Running, code: Some(9), started_at: 6, finished_at: Some(7) },
             ],
         }).unwrap();
         let mut reported = Vec::new();
-        let record = load(&dir, "s", |entry| {
+        let record = load(&dir, "s", |entry, lost| {
+            assert!(lost && entry.audit_pending);
             let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("s.json")).unwrap()).unwrap();
             assert_eq!(on_disk["tasks"][1]["status"], "interrupted", "reported before the rewrite");
             assert_eq!(on_disk["tasks"][3]["status"], "interrupted", "reported before the rewrite");
             reported.push(entry.clone());
+            true
         }).unwrap();
         let ids: Vec<_> = reported.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["task-2", "task-4"]);
@@ -238,7 +255,7 @@ mod tests {
         assert_eq!(record.tasks.len(), 4);
         assert_eq!(record.tasks[0].status, Status::Exited);
         assert_eq!(record.tasks[0].code, Some(0));
-        let after = load(&dir, "s", |_| panic!("a recovered task is reported twice")).unwrap();
+        let after = load(&dir, "s", |_, _| panic!("a recovered task is reported twice")).unwrap();
         let statuses: Vec<_> = after.tasks.iter().map(|e| e.status).collect();
         assert_eq!(statuses, [Status::Exited, Status::Interrupted, Status::Killed, Status::Interrupted]);
         // Numbers still move past every id named.
@@ -257,13 +274,13 @@ mod tests {
         let dir = root.join("background");
         save(&dir, "s", &Record {
             next: 2,
-            tasks: vec![Entry { id: "task-1".into(), status: Status::Interrupted, code: None, started_at: 1, finished_at: None }],
+            tasks: vec![Entry { audit_pending: false, id: "task-1".into(), status: Status::Interrupted, code: None, started_at: 1, finished_at: None }],
         }).unwrap();
         let before = std::fs::read(dir.join("s.json")).unwrap();
-        let record = load(&dir, "s", |_| panic!("nothing was lost")).unwrap();
+        let record = load(&dir, "s", |_, _| panic!("nothing was lost")).unwrap();
         assert_eq!(record.tasks[0].status, Status::Interrupted);
         assert_eq!(std::fs::read(dir.join("s.json")).unwrap(), before);
-        assert_eq!(load(&dir, "missing", |_| panic!("nothing was lost")).unwrap().tasks.len(), 0);
+        assert_eq!(load(&dir, "missing", |_, _| panic!("nothing was lost")).unwrap().tasks.len(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -318,6 +335,7 @@ mod tests {
                 id: "task-2".into(),
                 status: Status::Killed,
                 code: None,
+                audit_pending: false,
                 started_at: 10,
                 finished_at: Some(20),
             }],

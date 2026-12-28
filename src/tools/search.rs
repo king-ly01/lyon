@@ -1,4 +1,6 @@
-use super::{Tools, decode_entities, html_to_text, is_public, tag_at, web_body, web_url};
+use super::{
+    Tools, comment_end, decode_entities, html_to_text, is_public, tag_at, web_body, web_url,
+};
 use crate::progress::{credential_bearing, redact, redact_shapes};
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -113,20 +115,139 @@ async fn request(source: Source<'_>, query: &str, limit: usize) -> Result<Vec<u8
     web_body(response).await.map_err(|_| "unreadable response".to_owned())
 }
 
+fn href_attr(mut attrs: &str) -> Option<&str> {
+    while !attrs.is_empty() {
+        attrs = attrs.trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'));
+        let end = attrs
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '>'))
+            .unwrap_or(attrs.len());
+        let (name, rest) = attrs.split_at(end);
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(tail) = tail.strip_prefix('=') else {
+            attrs = tail;
+            continue;
+        };
+        let tail = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(quote @ ('\'' | '"')) = tail.chars().next() else {
+            let end = tail
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(tail.len());
+            attrs = &tail[end..];
+            continue;
+        };
+        let (value, rest) = tail[1..].split_once(quote)?;
+        if name.eq_ignore_ascii_case("href") {
+            return Some(value);
+        }
+        attrs = rest;
+    }
+    None
+}
+
+fn raw_text(name: &str) -> bool {
+    ["script", "style", "textarea", "title"]
+        .into_iter()
+        .any(|raw| name.eq_ignore_ascii_case(raw))
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLOSING_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_closing_scan(bytes: usize) {
+    CLOSING_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
+}
+
+#[cfg(test)]
+fn closing_scan_bytes() -> usize {
+    CLOSING_SCAN_BYTES.with(|count| count.get())
+}
+
+fn closing_a(html: &str) -> Option<(&str, &str)> {
+    #[cfg(test)]
+    CLOSING_SCAN_BYTES.with(|count| count.set(0));
+    let mut from = 0;
+    while let Some(at) = html[from..].find('<') {
+        let start = from + at;
+        let tail = &html[start..];
+        if let Some(after) = comment_end(tail) {
+            #[cfg(test)]
+            count_closing_scan(tail.len() - after.len());
+            from = html.len() - after.len();
+            continue;
+        }
+        let Some(tag) = tag_at(tail) else {
+            #[cfg(test)]
+            count_closing_scan(1);
+            from = start + 1;
+            continue;
+        };
+        #[cfg(test)]
+        count_closing_scan(tag.end);
+        let after_tag = &tail[tag.end..];
+        if !tag.closing {
+            let after = if tag.delimited && raw_text(tag.name) {
+                let after = super::raw_end(after_tag, tag.name).unwrap_or_default();
+                #[cfg(test)]
+                count_closing_scan(after_tag.len() - after.len());
+                after
+            } else {
+                after_tag
+            };
+            from = html.len() - after.len();
+            continue;
+        }
+        if tag.delimited
+            && tag.name.eq_ignore_ascii_case("a")
+            && tail.as_bytes().get(tag.end - 1) == Some(&b'>')
+        {
+            let close = &tail[2 + tag.name.len()..tag.end - 1];
+            if close.bytes().all(|b| b.is_ascii_whitespace()) {
+                return Some((&html[..start], after_tag));
+            }
+        }
+        from = html.len() - after_tag.len();
+    }
+    None
+}
+
 fn site_links(base: &Url, html: &str, query: &str, limit: usize) -> Vec<String> {
     let terms: Vec<_> = query.split_whitespace().filter(|s| !s.starts_with("site:") && s.len() >= 3)
         .take(12).map(str::to_lowercase).collect();
     let mut hits = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for chunk in html.split("<a ").skip(1) {
-        let Some((attrs, body)) = chunk.split_once('>') else { continue };
-        let Some((_, href)) = attrs.split_once("href=") else { continue };
-        let Some(q @ ('"' | '\'')) = href.chars().next() else { continue };
-        let Some((path, _)) = href[1..].split_once(q) else { continue };
-        let Some((text, _)) = body.split_once("</a>") else { continue };
+    let mut rest = html;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        if let Some(after) = comment_end(rest) {
+            rest = after;
+            continue;
+        }
+        let Some(tag) = tag_at(rest) else {
+            rest = &rest[1..];
+            continue;
+        };
+        let (open, after) = rest.split_at(tag.end);
+        rest = after;
+        if !tag.delimited {
+            continue;
+        }
+        if !tag.closing && raw_text(tag.name) {
+            rest = super::raw_end(rest, tag.name).unwrap_or_default();
+            continue;
+        }
+        if tag.closing || !tag.name.eq_ignore_ascii_case("a") {
+            continue;
+        }
+        let Some(path) = href_attr(&open[1 + tag.name.len()..]) else { continue };
+        let Some((text, after)) = closing_a(rest) else { break };
+        rest = after;
         let Ok(url) = base.join(&decode_entities(path)) else { continue };
         if url.origin() != base.origin() || url.path() == "/" || credential_bearing(url.as_str(), None)
-            || destination(url.as_str()).as_ref() != Some(&url) {
+            || destination(url.as_str()).as_ref() != Some(&url)
+        {
             continue;
         }
         let title = html_to_text(text).replace(['\r','\n'], " ");
@@ -307,20 +428,27 @@ fn html_results(mut html: &str, mut add: impl FnMut(&str, &str, &str) -> bool) {
     let mut pending: Option<(&str, String)> = None;
     while let Some(at) = html.find('<') {
         html = &html[at..];
+        if let Some(after) = comment_end(html) {
+            html = after;
+            continue;
+        }
         let Some(tag) = tag_at(html) else {
             html = &html[1..];
             continue;
         };
         let (open, rest) = html.split_at(tag.end);
         html = rest;
+        if !tag.delimited {
+            continue;
+        }
         if tag.name.eq_ignore_ascii_case("h2") {
             heading = !tag.closing;
         }
-        if tag.closing {
+        if !tag.closing && raw_text(tag.name) {
+            html = super::raw_end(html, tag.name).unwrap_or_default();
             continue;
         }
-        if tag.name == "script" || tag.name == "style" {
-            html = super::raw_end(html, tag.name).unwrap_or_default();
+        if tag.closing {
             continue;
         }
         if tag.name.eq_ignore_ascii_case("a") && (heading || open.contains("result__a")) {
@@ -329,16 +457,10 @@ fn html_results(mut html: &str, mut add: impl FnMut(&str, &str, &str) -> bool) {
             {
                 return;
             }
-            let Some((_, attr)) = open.split_once("href=") else {
+            let Some(link) = href_attr(&open[1 + tag.name.len()..]) else {
                 continue;
             };
-            let Some(quote @ ('\'' | '"')) = attr.chars().next() else {
-                continue;
-            };
-            let Some((link, _)) = attr[1..].split_once(quote) else {
-                continue;
-            };
-            if let Some((title, after)) = html.split_once("</a>") {
+            if let Some((title, after)) = closing_a(html) {
                 pending = Some((title, decode_entities(link)));
                 html = after;
             } else {
@@ -347,8 +469,11 @@ fn html_results(mut html: &str, mut add: impl FnMut(&str, &str, &str) -> bool) {
         } else if (tag.name == "p" || open.contains("result__snippet"))
             && let Some((title, link)) = pending.take()
         {
-            let end = if tag.name == "p" { "</p>" } else { "</a>" };
-            let (snippet, after) = html.split_once(end).unwrap_or_default();
+            let (snippet, after) = if tag.name == "p" {
+                html.split_once("</p>").unwrap_or_default()
+            } else {
+                closing_a(html).unwrap_or_default()
+            };
             html = after;
             if add(title, &link, snippet) {
                 return;
@@ -364,12 +489,282 @@ fn html_results(mut html: &str, mut add: impl FnMut(&str, &str, &str) -> bool) {
 mod tests {
     use super::*;
     use std::future::ready;
+    use std::time::Instant;
 
     #[test]
     fn scoped_search_keeps_authoritative_links_only() {
         let base = Url::parse("https://example.org/").unwrap();
         let html = r#"<a href="/v2">Tool release</a><a href="//other.org/x">Tool release</a><a href="/v2">Tool release</a>"#;
         assert_eq!(site_links(&base, html, "site:example.org Tool", 5), ["1. Tool release\n   https://example.org/v2"]);
+    }
+
+    #[test]
+    fn site_links_require_real_href_attributes() {
+        let base = Url::parse("https://example.org/").unwrap();
+        for attrs in [
+            r#"data-href="/decoy" href="/guide?lang=en&amp;view=full""#,
+            r#"data-href='/decoy' HREF = '/guide?lang=en&amp;view=full'"#,
+        ] {
+            let html = format!(r#"<a {attrs}>Tool guide</a><a xhref="/other">Tool other</a>"#);
+            assert_eq!(
+                site_links(&base, &html, "site:example.org Tool", 5),
+                ["1. Tool guide\n   https://example.org/guide?lang=en&view=full"]
+            );
+        }
+    }
+
+    #[test]
+    fn html_results_require_real_href_attributes() {
+        let mut found = Vec::new();
+        html_results(
+            r#"<h2><a data-href="https://example.org/decoy" HREF = 'https://example.org/guide?lang=en&amp;view=full'>Tool guide</a></h2>"#,
+            |title, link, _| {
+                found.push((title.to_owned(), link.to_owned()));
+                false
+            },
+        );
+        assert_eq!(
+            found,
+            [("Tool guide".to_owned(), "https://example.org/guide?lang=en&view=full".to_owned())]
+        );
+    }
+
+    fn non_content_anchor_fragments() -> Vec<String> {
+        let anchor = r#"<a HREF = "https://example.org/ghost">Tool</a>"#;
+        let mut fragments = vec![
+            format!("<!-- note > {anchor} -->"),
+            format!("<!-- {anchor} -->"),
+        ];
+        for name in ["script", "style", "textarea", "title"] {
+            fragments.push(format!("<{name}>const t = '{anchor}';</{name}>"));
+            let upper = name.to_ascii_uppercase();
+            fragments.push(format!("<{upper}>const t = '{anchor}';</{upper}>"));
+        }
+        fragments
+    }
+
+    #[test]
+    fn site_links_skip_comments_and_raw_text() {
+        let base = Url::parse("https://example.org/").unwrap();
+        for fragment in non_content_anchor_fragments() {
+            assert!(
+                site_links(&base, &fragment, "site:example.org Tool", 5).is_empty(),
+                "{fragment}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_results_skip_comments_and_raw_text() {
+        for fragment in non_content_anchor_fragments() {
+            let mut found = Vec::new();
+            html_results(&format!("<h2>{fragment}</h2>"), |_, link, _| {
+                found.push(link.to_owned());
+                false
+            });
+            assert!(found.is_empty(), "{fragment}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn html_results_keep_the_result_after_an_uppercase_closer() {
+        let mut found = Vec::new();
+        html_results(
+            r#"<h2><a HREF = "https://example.org/one">Tool one</A></h2><h2><a href="https://example.org/two">Tool two</a></h2>"#,
+            |title, link, _| {
+                found.push((title.to_owned(), link.to_owned()));
+                false
+            },
+        );
+        assert_eq!(
+            found,
+            [
+                ("Tool one".to_owned(), "https://example.org/one".to_owned()),
+                ("Tool two".to_owned(), "https://example.org/two".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn site_links_accept_anchor_tag_boundaries() {
+        let base = Url::parse("https://example.org/").unwrap();
+        for html in [
+            "<a\nhref=\"/guide\">Tool guide</a>",
+            "<A HREF=\"/guide\">Tool guide</A>",
+            "<A HREF=\"/guide\">Tool guide</A >",
+        ] {
+            assert_eq!(
+                site_links(&base, html, "site:example.org Tool", 5),
+                ["1. Tool guide\n   https://example.org/guide"]
+            );
+        }
+    }
+
+    #[test]
+    fn html_results_accept_anchor_tag_boundaries() {
+        for anchor in [
+            "<a\nhref=\"https://example.org/guide\">Tool guide</a>",
+            "<A HREF=\"https://example.org/guide\">Tool guide</A>",
+            "<A HREF=\"https://example.org/guide\">Tool guide</A >",
+        ] {
+            let mut found = Vec::new();
+            html_results(&format!("<h2>{anchor}</h2>"), |title, link, _| {
+                found.push((title.to_owned(), link.to_owned()));
+                false
+            });
+            assert_eq!(
+                found,
+                [("Tool guide".to_owned(), "https://example.org/guide".to_owned())]
+            );
+        }
+    }
+
+    fn assert_link_in_both_scanners(html: &str, link: &str, title: &str) {
+        let base = Url::parse("https://example.org/").unwrap();
+        let url = base.join(link).unwrap().to_string();
+        assert_eq!(
+            site_links(&base, html, "site:example.org Tool", 5),
+            [format!("1. {title}\n   {url}")]
+        );
+        let mut found = Vec::new();
+        html_results(&format!("<h2>{html}</h2>"), |got_title, got_link, _| {
+            found.push((html_to_text(got_title).replace('\n', " "), got_link.to_owned()));
+            false
+        });
+        assert_eq!(found, [(title.to_owned(), link.to_owned())]);
+    }
+
+    fn assert_no_link_in_both_scanners(html: &str) {
+        let base = Url::parse("https://example.org/").unwrap();
+        assert!(site_links(&base, html, "site:example.org Tool", 5).is_empty(), "{html}");
+        let mut found = Vec::new();
+        html_results(&format!("<h2>{html}</h2>"), |title, link, _| {
+            found.push((title.to_owned(), link.to_owned()));
+            false
+        });
+        assert!(found.is_empty(), "{html}: {found:?}");
+    }
+
+    #[test]
+    fn closing_a_ignores_a_closer_inside_a_comment() {
+        assert_link_in_both_scanners(
+            r#"<a href="https://example.org/guide"><!-- </A > -->Tool guide</a>"#,
+            "https://example.org/guide",
+            "Tool guide",
+        );
+    }
+
+    #[test]
+    fn closing_a_ignores_a_closer_inside_a_quoted_attribute() {
+        assert_link_in_both_scanners(
+            r#"<a href="/guide"><span title="</A >">Tool guide</span></a>"#,
+            "/guide",
+            "Tool guide",
+        );
+    }
+
+    #[test]
+    fn tag_name_requires_a_delimiter() {
+        for html in [
+            r#"<a:widget HREF="/ghost">Tool</a:widget></a>"#,
+            r#"<abbr HREF="/ghost">Tool</abbr>"#,
+            r#"<article HREF="/ghost">Tool</article>"#,
+            r#"<a1 HREF="/ghost">Tool</a1>"#,
+        ] {
+            assert_no_link_in_both_scanners(html);
+        }
+    }
+
+    #[test]
+    fn raw_text_opener_requires_a_name_boundary() {
+        assert_link_in_both_scanners(
+            r#"<script:widget></script:widget><a href="/guide">Tool</a>"#,
+            "/guide",
+            "Tool",
+        );
+    }
+
+    #[test]
+    fn empty_comment_closes_abruptly() {
+        for html in [
+            r#"<!--><a href="/guide">Tool</a>"#,
+            r#"<!---><a href="/guide">Tool</a>"#,
+        ] {
+            assert_link_in_both_scanners(html, "/guide", "Tool");
+        }
+        assert_no_link_in_both_scanners(r#"<!-- x -- y > <a href="/ghost">Tool</a> -->"#);
+    }
+
+    #[test]
+    fn raw_text_block_ends_at_the_real_gt_of_its_end_tag() {
+        // A quoted attribute value on the end tag may hold `>`.
+        assert_no_link_in_both_scanners(
+            r#"<script></script data-note="><a HREF='/ghost'>Tool</a>">"#,
+        );
+        // The scan resumes after the end tag's real `>`.
+        assert_link_in_both_scanners(
+            r#"<script></script data-note="><a HREF='/ghost'>Tool</a>"><a href="/guide">Tool guide</a>"#,
+            "/guide",
+            "Tool guide",
+        );
+    }
+
+    #[test]
+    fn abrupt_comment_inside_an_anchor_keeps_the_title() {
+        for html in [
+            r#"<a href="/guide"><!-->Tool guide</a>"#,
+            r#"<a href="/guide"><!--->Tool guide</a>"#,
+        ] {
+            assert_link_in_both_scanners(html, "/guide", "Tool guide");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_output_keeps_the_title_and_drops_the_link_behind_the_end_tag() {
+        let html = br#"<h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc&amp;rut=x"><!-->A &amp; B</a></h2><script></script data-note="><a class="result__a" href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fghost&amp;rut=x'>Ghost</a>">"#;
+        let result = search([Source::Duck], 5, |_| ready(Ok(html.to_vec())))
+            .await
+            .unwrap();
+        assert_eq!(result, "1. A & B\n   https://example.org/doc\n   ");
+    }
+
+    #[test]
+    fn closing_scan_is_linear_in_a_comment() {
+        let body = format!(
+            "<!-- {}{}-->Tool</a>",
+            "</b ".repeat(20_000),
+            "x".repeat(120 * 1024)
+        );
+        let result = closing_a(&body);
+        let scanned = closing_scan_bytes();
+        assert!(
+            scanned <= body.len() * 2,
+            "scanned {scanned} bytes for {} bytes of input",
+            body.len()
+        );
+        let (title, after) = result.unwrap();
+        assert_eq!(html_to_text(title), "Tool");
+        assert_eq!(after, "");
+    }
+
+    #[test]
+    fn closing_scan_is_linear_in_raw_text() {
+        // Every `</b ` inside the script is a candidate its name rejects at a bounded cost;
+        // only the real closer gets its quote-aware `>` scanned.
+        let body = format!(
+            "<script>{}{}</script>Tool</a>",
+            "</b ".repeat(40_000),
+            "x".repeat(120 * 1024)
+        );
+        let started = Instant::now();
+        let (title, after) = closing_a(&body).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!((html_to_text(title), after), ("Tool".to_owned(), ""));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "scanned {} bytes in {elapsed:?}",
+            body.len()
+        );
     }
 
     #[tokio::test]

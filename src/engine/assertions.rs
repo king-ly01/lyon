@@ -12,7 +12,7 @@ const MAX_CHECKS: usize = 16;
 const DIGEST_LIMIT: u64 = 64 * 1024 * 1024;
 const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 const REGEX_LIMIT: usize = 1 << 20;
-static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+pub(super) static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
 const MISSING: &str = "missing";
 const UNREADABLE: &str = "unreadable";
@@ -396,7 +396,11 @@ fn process_running(name: &str) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
     let uid = rustix::process::geteuid().as_raw();
     for entry in std::fs::read_dir("/proc").ok()? {
-        let entry = entry.ok()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
         if !entry
             .file_name()
             .as_encoded_bytes()
@@ -413,7 +417,13 @@ fn process_running(name: &str) -> Option<bool> {
         let Ok(comm) = std::fs::read(path.join("comm")) else {
             continue;
         };
-        if comm.strip_suffix(b"\n") != Some(name.as_bytes()) {
+        // Linux comm is limited to 15 bytes, possibly ending inside UTF-8.
+        // A shared prefix alone must never prove executable identity.
+        let bytes = name.as_bytes();
+        if comm.strip_suffix(b"\n") != Some(&bytes[..bytes.len().min(15)]) {
+            continue;
+        }
+        if bytes.len() > 15 && !std::fs::read_link(path.join("exe")).is_ok_and(|exe| exe.file_name() == Some(std::ffi::OsStr::new(name))) {
             continue;
         }
         let Ok(stat) = std::fs::read(path.join("stat")) else {
@@ -990,5 +1000,33 @@ mod tests {
         ] {
             assert!(parse(&json!([check])).is_err(), "{check}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process52_full_name() {
+    use std::process::{Command, Stdio};
+    let name = format!("lyon52-long-proc-{}", std::process::id());
+    let exe = std::env::temp_dir().join(&name);
+    std::fs::hard_link(std::env::current_exe().unwrap(), &exe).or_else(|_| {
+        let mut f = std::fs::File::create_new(&exe)?;
+        std::io::copy(&mut std::fs::File::open(std::env::current_exe()?)?, &mut f)?;
+        std::fs::set_permissions(&exe, std::fs::metadata(std::env::current_exe()?)?.permissions())
+    }).unwrap();
+    let mut child = Command::new(&exe).args(["--exact", "engine::assertions::process52_wait"]).env("LYON52_WAIT", "1").stdin(Stdio::piped()).spawn().unwrap();
+    let hit = process_running(&name);
+    let miss = process_running(&format!("{name}-other"));
+    drop(child.stdin.take());
+    let ok = child.wait().unwrap().success();
+    std::fs::remove_file(exe).unwrap();
+    assert!(ok && hit == Some(true) && miss == Some(false));
+    assert_eq!(process_running(&name), Some(false));
+}
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process52_wait() {
+    if std::env::var_os("LYON52_WAIT").is_some() {
+        std::io::stdin().read_line(&mut String::new()).unwrap();
     }
 }

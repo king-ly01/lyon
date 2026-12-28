@@ -30,6 +30,9 @@ use crate::{Result, model::Model};
 const BODY_LIMIT: usize = 1024 * 1024;
 const PROMPT_LIMIT: usize = 64 * 1024;
 const RESULT_LIMIT: usize = 256 * 1024;
+/// Time allowed for the single `failed` report sent once the job deadline has
+/// already passed. It gets one attempt: no retry and no renewed lease.
+const FAILURE_REPORT_ALLOWANCE: Duration = Duration::from_secs(3);
 
 #[derive(clap::Subcommand)]
 pub enum Cluster {
@@ -60,6 +63,9 @@ pub enum Cluster {
         /// Target directory (LYON_INSTALL_DIR overrides the default)
         #[arg(long, value_name = "DIR")]
         dir: Option<std::path::PathBuf>,
+        /// Do not install the built-in offline voice model (sensevoice-small + sherpa-onnx v2.0.4)
+        #[arg(long)]
+        skip_voice: bool,
     },
 }
 
@@ -107,9 +113,11 @@ pub async fn run(cmd: Cluster, model: Option<Model>) -> Result<()> {
             let token = std::env::var("LYON_CLUSTER_WORKER_TOKEN")
                 .map_err(|_| "missing LYON_CLUSTER_WORKER_TOKEN")?;
             let worker = Worker::new(&broker, token, model.ok_or("worker requires a model")?)?;
+            let terminate = crate::platform::terminate()?;
             tokio::select! {
                 result = worker.run() => result,
                 _ = tokio::signal::ctrl_c() => Ok(()),
+                _ = terminate => Ok(()),
             }
         }
         Cluster::Install { .. } => Err("lyon install runs before the broker starts".into()),
@@ -453,6 +461,17 @@ async fn complete(
     Ok(Json(json!({"accepted":true})))
 }
 
+// Client errors that retrying cannot fix. Timeouts, rate limits, conflicts,
+// server errors and network failures are transient and worth another attempt.
+fn rejected(status: StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+        )
+}
+
+#[derive(Clone)]
 struct Worker {
     client: Client,
     base: Url,
@@ -537,15 +556,7 @@ impl Worker {
                     if error
                         .downcast_ref::<reqwest::Error>()
                         .and_then(reqwest::Error::status)
-                        .is_some_and(|s| {
-                            s.is_client_error()
-                                && !matches!(
-                                    s,
-                                    StatusCode::CONFLICT
-                                        | StatusCode::TOO_MANY_REQUESTS
-                                        | StatusCode::REQUEST_TIMEOUT
-                                )
-                        })
+                        .is_some_and(rejected)
                     {
                         return Err(error);
                     }
@@ -583,42 +594,195 @@ impl Worker {
             .as_u64()
             .filter(|s| (1..=3600).contains(s))
             .ok_or("invalid deadline")?;
-        let mut beats = tokio::time::interval(Duration::from_secs(heartbeat));
-        beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let result = async {
+        // Every request and every sleep below ends at this one deadline.
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        let mut beats = Heartbeat::start(self, id, Duration::from_secs(heartbeat), deadline);
+        // `None` means the broker refused the lease during model work.
+        let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             let completion = model_text(&self.model, prompt);
             tokio::pin!(completion);
-            loop {
-                tokio::select! {
-                    result = &mut completion => break result,
-                    _ = beats.tick() => {
-                        self.post(&format!("worker/jobs/{id}/heartbeat"), &json!({})).await?;
-                    }
-                }
+            tokio::select! {
+                biased;
+                // The broker refused the lease (cancelled, expired or deleted):
+                // stop polling the model. Nothing is reported for the job.
+                _ = beats.cancelled() => None,
+                result = &mut completion => Some(result),
             }
+        })
+        .await;
+        // A refusal is final in every phase: the broker already closed the job,
+        // so no result is posted for it, not even one the model just finished.
+        if beats.refused() {
+            return Ok(());
+        }
+        let (value, until, retry) = match result {
+            Ok(Some(Ok(text))) => (json!({"status":"succeeded","text":text}), deadline, true),
+            Ok(Some(Err(_))) => (json!({"status":"failed"}), deadline, true),
+            Ok(None) => return Ok(()),
+            // The deadline passed during model execution. Nothing renews the
+            // lease any more, so report `failed` once within a short allowance
+            // instead of retrying; the broker may already answer NOT_FOUND.
+            Err(_) => (
+                json!({"status":"failed"}),
+                Instant::now() + FAILURE_REPORT_ALLOWANCE,
+                false,
+            ),
         };
-        let result = tokio::time::timeout(Duration::from_secs(timeout), result).await;
-        let value = match result {
-            Ok(Ok(text)) => json!({"status":"succeeded","text":text}),
-            _ => json!({"status":"failed"}),
-        };
-        self.deliver(id, value).await
+        self.deliver(id, &value, until, &mut beats, retry).await
     }
 
-    async fn deliver(&self, id: &str, value: Value) -> Result<()> {
-        let response = self
-            .client
-            .post(self.base.join(&format!("worker/jobs/{id}/result"))?)
-            .bearer_auth(&self.token)
-            .json(&value)
-            .send()
-            .await
-            .map_err(|_| "broker result failed")?;
-        let job_gone = response.status() == StatusCode::NOT_FOUND;
-        if !response.status().is_success() && !job_gone {
-            return Err("broker rejected result".into());
+    // A transient failure must not drop a finished result: retry, with the lease
+    // kept renewed, until the job deadline. NOT_FOUND means the broker already
+    // closed the job (cancelled, expired or deleted), which ends delivery like
+    // acceptance does; so does a refusal observed in any phase, before the next
+    // request goes out. `retry` is false for the single `failed` report sent
+    // after the deadline; it gets exactly one attempt.
+    async fn deliver(
+        &self,
+        id: &str,
+        value: &Value,
+        deadline: Instant,
+        beats: &mut Heartbeat,
+        retry: bool,
+    ) -> Result<()> {
+        let url = self.base.join(&format!("worker/jobs/{id}/result"))?;
+        let mut delay = Duration::from_secs(1);
+        loop {
+            if beats.refused() {
+                return Ok(());
+            }
+            // The body is serialized while the request is built, before the
+            // clock is consulted, so that cost cannot land between the
+            // deadline check below and the first poll of the send.
+            let request = self
+                .client
+                .post(url.clone())
+                .bearer_auth(&self.token)
+                .json(value)
+                .build()?;
+            // No request starts at or after the deadline. Refusal and the clock
+            // are checked again after serialization, immediately before the
+            // send is first polled. The send is bounded by that absolute
+            // timestamp, so one still in flight is dropped there rather than
+            // answered late.
+            if beats.refused() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("broker result failed".into());
+            }
+            let sent = tokio::select! {
+                biased;
+                _ = beats.cancelled() => return Ok(()),
+                sent = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    self.client.execute(request),
+                ) => sent,
+            };
+            // The request is polled before the timer, so a response that is
+            // ready at the deadline can outlast it. The clock decides again
+            // before any answer is accepted; a late one counts as none.
+            let status = match sent {
+                Ok(Ok(response)) if Instant::now() < deadline => Some(response.status()),
+                _ => None,
+            };
+            match status {
+                Some(status) if status.is_success() || status == StatusCode::NOT_FOUND => {
+                    return Ok(())
+                }
+                Some(status) if rejected(status) => return Err("broker rejected result".into()),
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                return Err("broker result failed".into());
+            }
+            if !retry {
+                return Err("broker result failed".into());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(deadline)
+                        .min(tokio::time::Instant::now() + delay),
+                ) => {}
+                _ = beats.cancelled() => return Ok(()),
+            }
+            delay = (delay * 2).min(Duration::from_secs(5));
         }
-        Ok(())
+    }
+}
+
+/// Renews a job lease from its own task, so it continues during model execution,
+/// result backoff and an in-flight result send without waiting on any of them.
+/// One dropped heartbeat is not a lost lease: the broker keeps the job for
+/// three intervals. Only a definitive refusal (cancelled, expired or deleted)
+/// ends the job early, and once observed it stays in force for every later
+/// phase: nothing more is sent for the job.
+struct Heartbeat {
+    cancelled: tokio::sync::watch::Receiver<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Heartbeat {
+    fn start(worker: &Worker, id: &str, every: Duration, deadline: Instant) -> Self {
+        let (refuse, cancelled) = tokio::sync::watch::channel(false);
+        let worker = worker.clone();
+        let id = id.to_owned();
+        let task = tokio::spawn(async move {
+            let mut beats = tokio::time::interval(every);
+            beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), beats.tick())
+                .await
+                .is_ok()
+            {
+                let path = format!("worker/jobs/{id}/heartbeat");
+                let body = json!({});
+                // A heartbeat still in flight at the deadline is dropped there.
+                match tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    worker.post(&path, &body),
+                )
+                .await
+                {
+                    Ok(Err(error))
+                        if error
+                            .downcast_ref::<reqwest::Error>()
+                            .and_then(reqwest::Error::status)
+                            .is_some_and(rejected) =>
+                    {
+                        let _ = refuse.send(true);
+                        break;
+                    }
+                    Ok(Err(_)) => eprintln!("Worker 心跳失败，任务继续执行"),
+                    _ => {}
+                }
+            }
+        });
+        Self { cancelled, task }
+    }
+
+    /// Whether the broker definitively refused the lease in this or an earlier
+    /// phase. The refusal stays visible to every later wait, so a job closed
+    /// during model work is never delivered afterwards.
+    fn refused(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    /// Resolves once the broker definitively refused the lease, including a
+    /// refusal an earlier phase already observed. Never resolves when the task
+    /// ended without a refusal (the deadline passed).
+    async fn cancelled(&mut self) {
+        if self.refused() {
+            return;
+        }
+        if self.cancelled.changed().await.is_err() && !self.refused() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -628,16 +792,7 @@ async fn model_text(model: &Model, prompt: &str) -> Result<String> {
     let completion = model.complete(&messages, &[], &tx);
     tokio::pin!(completion);
     let mut text = String::new();
-    let mut append = |event| -> Result<()> {
-        let crate::progress::Event::Delta(chunk) = event else {
-            return Ok(());
-        };
-        if text.len() + chunk.len() > RESULT_LIMIT {
-            return Err("cluster result too large".into());
-        }
-        text.push_str(&chunk);
-        Ok(())
-    };
+    let mut overflow = false;
     loop {
         tokio::select! {
             result = &mut completion => {
@@ -645,14 +800,54 @@ async fn model_text(model: &Model, prompt: &str) -> Result<String> {
                 if message.get("tool_calls").is_some_and(|calls| calls.as_array().is_none_or(|v| !v.is_empty())) {
                     return Err("cluster workers do not execute tools".into());
                 }
+                // Progress still queued belongs to this reply: keep it for the
+                // fallback in `final_text`, bounded the same way.
                 while let Ok(event) = rx.try_recv() {
-                    append(event)?;
+                    overflow |= !append(&mut text, event);
                 }
-                return Ok(text);
+                return final_text(&message, &text, overflow);
             }
-            Some(event) = rx.recv() => append(event)?,
+            Some(event) = rx.recv() => overflow |= !append(&mut text, event),
         }
     }
+}
+
+// The final message is the authoritative reply: the model layer assembles it
+// in content order, while progress deltas arrive in stream order (Bedrock
+// sends blocks by index, not in order). So the message wins whenever it
+// carries text, whatever the deltas hold, and the deltas cannot fail it. It is
+// sanitized before the size check, so control characters never count against
+// the cap. Only a message without string content falls back to the deltas.
+fn final_text(message: &Value, deltas: &str, overflow: bool) -> Result<String> {
+    if let Some(content) = message["content"].as_str() {
+        let safe: String = content
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        return if safe.len() > RESULT_LIMIT {
+            Err("cluster result too large".into())
+        } else {
+            Ok(safe)
+        };
+    }
+    if overflow {
+        return Err("cluster result too large".into());
+    }
+    Ok(deltas.to_owned())
+}
+
+// Deltas arrive already sanitized; this only bounds the accumulated reply. A
+// delta that would cross the bound is dropped and reported rather than being
+// an error: the final message decides whether the reply is too large.
+fn append(text: &mut String, event: crate::progress::Event) -> bool {
+    let crate::progress::Event::Delta(chunk) = event else {
+        return true;
+    };
+    if text.len() + chunk.len() > RESULT_LIMIT {
+        return false;
+    }
+    text.push_str(&chunk);
+    true
 }
 
 #[cfg(test)]
@@ -1139,5 +1334,2117 @@ mod tests {
         assert!(result["text"].is_null());
         task.abort();
         model_task.abort();
+    }
+}
+#[cfg(test)]
+mod cluster235_qa {
+    use super::*;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const QA_ALICE: &str = "alice-qa-token-000000000000000000";
+    const QA_W1: &str = "worker-qa-token-00000000000000000";
+
+    fn qa_broker() -> Arc<Broker> {
+        Broker::new(
+            &json!({"alice": QA_ALICE}).to_string(),
+            &json!({"w1": QA_W1}).to_string(),
+            Limits {
+                jobs: 8,
+                pending: 4,
+                per_user: 4,
+                lease: Duration::from_secs(3),
+                timeout: Duration::from_secs(60),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn qa_serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base, task)
+    }
+
+    fn qa_model(base: &str) -> Model {
+        Model::without_proxy(&format!("{base}/v1"), None, "mock").unwrap()
+    }
+
+    fn qa_authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {QA_W1}"))
+    }
+
+    async fn qa_request(
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn qa_post(base: &str, path: &str, token: &str, body: Value) -> reqwest::Response {
+        qa_request(base, reqwest::Method::POST, path, token, body).await
+    }
+
+    fn json_answer(content: &'static str) -> impl IntoResponse {
+        Json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}
+            }]
+        }))
+    }
+
+    #[tokio::test]
+    async fn cluster235_non_streamed_json_content() {
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { json_answer("non-streamed answer") }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let (base, task) = qa_serve(router(qa_broker())).await;
+        assert!(
+            qa_post(&base, "/jobs", QA_ALICE, json!({"prompt": "non-streamed"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        let result: Value =
+            qa_request(&base, reqwest::Method::GET, "/jobs/1", QA_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["text"], "non-streamed answer");
+        task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_retried_model_returns_clean_final_text() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let seen = seen.clone();
+                async move {
+                    let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"message": "busy"}})),
+                        )
+                            .into_response();
+                    }
+                    let stream = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"clean \"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"final\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], stream).into_response()
+                }
+            }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let (base, task) = qa_serve(router(qa_broker())).await;
+        assert!(
+            qa_post(&base, "/jobs", QA_ALICE, json!({"prompt": "retry"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        let result: Value =
+            qa_request(&base, reqwest::Method::GET, "/jobs/1", QA_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["text"], "clean final");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_partial_delta_cut_is_not_retried() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let stream = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial \"},\"finish_reason\":null}]}\n\n",
+                        "data: {broken\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], stream).into_response()
+                }
+            }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let (base, task) = qa_serve(router(qa_broker())).await;
+        assert!(
+            qa_post(&base, "/jobs", QA_ALICE, json!({"prompt": "partial"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        let result: Value =
+            qa_request(&base, reqwest::Method::GET, "/jobs/1", QA_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(result["text"].is_null());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_transient_heartbeat_then_success() {
+        let beats = Arc::new(AtomicUsize::new(0));
+        let beat_seen = beats.clone();
+        let result_body = Arc::new(Mutex::new(None::<Value>));
+        let recorded = result_body.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(move |headers: HeaderMap| {
+                    let beat_seen = beat_seen.clone();
+                    async move {
+                        if !qa_authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let n = beat_seen.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({"error": "busy"})),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({"active": true})).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let recorded = recorded.clone();
+                    async move {
+                        if !qa_authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let value: Value = serde_json::from_slice(&body).unwrap();
+                        *recorded.lock().await = Some(value);
+                        Json(json!({"accepted": true})).into_response()
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                json_answer("after transient heartbeat")
+            }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "heartbeat",
+            "heartbeat_seconds": 1,
+            "timeout_seconds": 10
+        });
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let value = result_body.lock().await.clone().expect("result submitted");
+        assert_eq!(value, json!({"status": "succeeded", "text": "after transient heartbeat"}));
+        assert!(beats.load(Ordering::SeqCst) >= 2);
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_definitive_heartbeat_404_on_cancellation() {
+        let (base, task) = qa_serve(router(qa_broker())).await;
+        assert!(
+            qa_post(&base, "/jobs", QA_ALICE, json!({"prompt": "cancel"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { std::future::pending::<Json<Value>>().await }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        assert!(
+            qa_post(&base, "/jobs/1/cancel", QA_ALICE, json!({}))
+                .await
+                .status()
+                .is_success()
+        );
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let result: Value =
+            qa_request(&base, reqwest::Method::GET, "/jobs/1", QA_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert!(result["text"].is_null());
+        task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_transient_result_then_accept_same_body() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let recorded = bodies.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let result_calls = result_calls.clone();
+                    let recorded = recorded.clone();
+                    async move {
+                        if !qa_authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let n = result_calls.fetch_add(1, Ordering::SeqCst);
+                        recorded.lock().await.push(body.to_vec());
+                        if n == 0 {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({"error": "busy"})),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({"accepted": true})).into_response()
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { json_answer("final answer") }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "result",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 5
+        });
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+        let value: Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(value, json!({"status": "succeeded", "text": "final answer"}));
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_fatal_result_response_is_not_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap| {
+                    let result_calls = result_calls.clone();
+                    async move {
+                        if !qa_authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "invalid result"})),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { json_answer("fatal result") }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "fatal",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 5
+        });
+        let started = Instant::now();
+        let error = worker.execute(&job).await.unwrap_err().to_string();
+        assert_eq!(error, "broker rejected result");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_job_deadline_submits_failed_status() {
+        let result_body = Arc::new(Mutex::new(None::<Value>));
+        let recorded = result_body.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let recorded = recorded.clone();
+                    async move {
+                        if !qa_authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let value: Value = serde_json::from_slice(&body).unwrap();
+                        *recorded.lock().await = Some(value);
+                        Json(json!({"accepted": true})).into_response()
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { std::future::pending::<Json<Value>>().await }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "deadline",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(800));
+        assert!(elapsed < Duration::from_secs(4));
+        assert_eq!(
+            result_body.lock().await.clone().expect("failed result submitted"),
+            json!({"status": "failed"})
+        );
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_result_retry_stops_at_deadline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap| {
+                    let result_calls = result_calls.clone();
+                    async move {
+                        if !qa_authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "busy"})),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { json_answer("late answer") }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "deadline-result",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let started = Instant::now();
+        let error = worker.execute(&job).await.unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(elapsed >= Duration::from_millis(900));
+        assert!(elapsed < Duration::from_secs(4));
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_expired_lease_rejects_heartbeat() {
+        let b = qa_broker();
+        let (base, task) = qa_serve(router(b.clone())).await;
+        assert!(
+            qa_post(&base, "/jobs", QA_ALICE, json!({"prompt": "expired-heartbeat"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { std::future::pending::<Json<Value>>().await }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        {
+            let mut q = b.queue.lock().await;
+            let stored = q.jobs.get_mut(&1).unwrap();
+            let JobState::Running { heartbeat, .. } = &mut stored.state else {
+                panic!("job should be running");
+            };
+            *heartbeat = Instant::now() - Duration::from_secs(4);
+        }
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let result: Value =
+            qa_request(&base, reqwest::Method::GET, "/jobs/1", QA_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "timed_out");
+        assert!(result["text"].is_null());
+        task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster235_expired_lease_late_result_is_terminal() {
+        let b = qa_broker();
+        let (base, task) = qa_serve(router(b.clone())).await;
+        assert!(
+            qa_post(&base, "/jobs", QA_ALICE, json!({"prompt": "expired-result"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(3400)).await;
+                json_answer("too late")
+            }),
+        );
+        let (model_base, model_task) = qa_serve(model_router).await;
+        let worker = Worker::new(&base, QA_W1.into(), qa_model(&model_base)).unwrap();
+        let mut job = worker.post("worker/pull", &json!({})).await.unwrap();
+        job["heartbeat_seconds"] = json!(100);
+        job["timeout_seconds"] = json!(10);
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(3300));
+        assert!(elapsed < Duration::from_secs(7));
+        let result: Value =
+            qa_request(&base, reqwest::Method::GET, "/jobs/1", QA_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "timed_out");
+        assert!(result["text"].is_null());
+        task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn cluster235_sigterm_child_helper() {
+        let broker = std::env::var("LYON_CLUSTER_QA_BROKER").unwrap();
+        let model_url = std::env::var("LYON_CLUSTER_QA_MODEL").unwrap();
+        let model = Model::without_proxy(&model_url, None, "mock").unwrap();
+        run(Cluster::Worker { broker }, Some(model)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cluster235_sigterm_exits_worker_child_cleanly() {
+        use std::process::{Command, Stdio};
+        let pulled = Arc::new(tokio::sync::Notify::new());
+        let notify = pulled.clone();
+        let broker_router = Router::new().route(
+            "/worker/pull",
+            post(move |headers: HeaderMap| {
+                let notify = notify.clone();
+                async move {
+                    if !qa_authorized(&headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    notify.notify_one();
+                    Json(Value::Null).into_response()
+                }
+            }),
+        );
+        let (base, task) = qa_serve(broker_router).await;
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args(["--ignored", "--nocapture", "cluster235_sigterm_child_helper"])
+            .env("LYON_CLUSTER_WORKER_TOKEN", QA_W1)
+            .env("LYON_CLUSTER_QA_BROKER", &base)
+            .env("LYON_CLUSTER_QA_MODEL", "http://127.0.0.1:9/v1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(8), pulled.notified())
+            .await
+            .expect("child did not poll broker");
+        let started = Instant::now();
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGTERM did not stop worker child");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            status.success(),
+            "worker should exit cleanly on SIGTERM, got {status:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        task.abort();
+    }
+}
+#[cfg(test)]
+mod cluster237_qa {
+    use super::*;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const QA237_ALICE: &str = "alice-qa237-token-0000000000000000";
+    const QA237_W1: &str = "worker-qa237-token-000000000000000";
+
+    fn qa237_broker(lease: u64, timeout: u64) -> Arc<Broker> {
+        Broker::new(
+            &json!({"alice": QA237_ALICE}).to_string(),
+            &json!({"w1": QA237_W1}).to_string(),
+            Limits {
+                jobs: 8,
+                pending: 4,
+                per_user: 4,
+                lease: Duration::from_secs(lease),
+                timeout: Duration::from_secs(timeout),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn qa237_serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base, task)
+    }
+
+    fn qa237_model(base: &str) -> Model {
+        Model::without_proxy(&format!("{base}/v1"), None, "mock").unwrap()
+    }
+
+    fn qa237_authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {QA237_W1}"))
+    }
+
+    async fn qa237_request(
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn qa237_post(base: &str, path: &str, token: &str, body: Value) -> reqwest::Response {
+        qa237_request(base, reqwest::Method::POST, path, token, body).await
+    }
+
+    fn qa237_json_answer(content: &str) -> Json<Value> {
+        Json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}
+            }]
+        }))
+    }
+
+    #[tokio::test]
+    async fn cluster237_real_broker_lease_expires_after_3s() {
+        let b = qa237_broker(3, 30);
+        let (base, broker_task) = qa237_serve(router(b)).await;
+        let model_started = Arc::new(tokio::sync::Notify::new());
+        let release_model = Arc::new(tokio::sync::Notify::new());
+        let started = model_started.clone();
+        let release = release_model.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    qa237_json_answer("too late")
+                }
+            }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        assert!(
+            qa237_post(&base, "/jobs", QA237_ALICE, json!({"prompt": "expiry"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let mut job = worker.post("worker/pull", &json!({})).await.unwrap();
+        job["heartbeat_seconds"] = json!(100);
+        job["timeout_seconds"] = json!(10);
+        let execution = tokio::spawn(async move { worker.execute(&job).await });
+        tokio::time::timeout(Duration::from_secs(2), model_started.notified())
+            .await
+            .unwrap();
+        let running: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(running["status"], "running");
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        let expired: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(expired["status"], "timed_out");
+        assert!(expired["text"].is_null());
+        release_model.notify_one();
+        let executed = tokio::time::timeout(Duration::from_secs(3), execution)
+            .await
+            .unwrap()
+            .unwrap();
+        executed.unwrap();
+        let after: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(after["status"], "timed_out");
+        assert!(after["text"].is_null());
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster237_real_broker_recovers_after_three_503s() {
+        let b = qa237_broker(3, 20);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new()
+            .route("/jobs", post(submit))
+            .route("/jobs/{id}", get(inspect).delete(remove))
+            .route("/jobs/{id}/cancel", post(cancel))
+            .route("/worker/pull", post(pull))
+            .route("/worker/jobs/{id}/heartbeat", post(heartbeat))
+            .route(
+                "/worker/jobs/{id}/result",
+                post(
+                    move |State(b): State<Arc<Broker>>,
+                          h: HeaderMap,
+                          Path(id): Path<u64>,
+                          body: Bytes| {
+                        let result_calls = result_calls.clone();
+                        async move {
+                            if authenticate(&h, &b.workers).is_err() {
+                                return Err(StatusCode::UNAUTHORIZED);
+                            }
+                            let n = result_calls.fetch_add(1, Ordering::SeqCst);
+                            if n < 3 {
+                                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                            }
+                            complete(State(b), h, Path(id), body).await
+                        }
+                    },
+                ),
+            )
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(b.clone());
+        let (base, broker_task) = qa237_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { qa237_json_answer("recovered after 503s") }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        assert!(
+            qa237_post(&base, "/jobs", QA237_ALICE, json!({"prompt": "recover"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        assert_eq!(job["heartbeat_seconds"], json!(1));
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(6500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let result: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["text"], "recovered after 503s");
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster237_cancel_during_result_backoff_stops_before_next_retry() {
+        let b = qa237_broker(3, 30);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let second_result = Arc::new(tokio::sync::Notify::new());
+        let result_calls = calls.clone();
+        let second = second_result.clone();
+        let broker_router = Router::new()
+            .route("/jobs", post(submit))
+            .route("/jobs/{id}", get(inspect).delete(remove))
+            .route("/jobs/{id}/cancel", post(cancel))
+            .route("/worker/pull", post(pull))
+            .route("/worker/jobs/{id}/heartbeat", post(heartbeat))
+            .route(
+                "/worker/jobs/{id}/result",
+                post(
+                    move |State(b): State<Arc<Broker>>,
+                          h: HeaderMap,
+                          Path(id): Path<u64>,
+                          body: Bytes| {
+                        let result_calls = result_calls.clone();
+                        let second = second.clone();
+                        async move {
+                            if authenticate(&h, &b.workers).is_err() {
+                                return Err(StatusCode::UNAUTHORIZED);
+                            }
+                            let n = result_calls.fetch_add(1, Ordering::SeqCst);
+                            if n < 2 {
+                                if n == 1 {
+                                    second.notify_one();
+                                }
+                                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                            }
+                            complete(State(b), h, Path(id), body).await
+                        }
+                    },
+                ),
+            )
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(b.clone());
+        let (base, broker_task) = qa237_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { qa237_json_answer("cancel backoff") }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        assert!(
+            qa237_post(&base, "/jobs", QA237_ALICE, json!({"prompt": "cancel backoff"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        assert_eq!(job["heartbeat_seconds"], json!(1));
+        let execution = tokio::spawn(async move { worker.execute(&job).await });
+        tokio::time::timeout(Duration::from_secs(4), second_result.notified())
+            .await
+            .unwrap();
+        assert!(
+            qa237_post(&base, "/jobs/1/cancel", QA237_ALICE, json!({}))
+                .await
+                .status()
+                .is_success()
+        );
+        let executed = tokio::time::timeout(Duration::from_secs(5), execution)
+            .await
+            .unwrap()
+            .unwrap();
+        executed.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let result: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert!(result["text"].is_null());
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster237_cancel_during_stalled_delivery_stops_promptly() {
+        let b = qa237_broker(3, 20);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_started = Arc::new(tokio::sync::Notify::new());
+        let result_calls = calls.clone();
+        let started = result_started.clone();
+        let broker_router = Router::new()
+            .route("/jobs", post(submit))
+            .route("/jobs/{id}", get(inspect).delete(remove))
+            .route("/jobs/{id}/cancel", post(cancel))
+            .route("/worker/pull", post(pull))
+            .route("/worker/jobs/{id}/heartbeat", post(heartbeat))
+            .route(
+                "/worker/jobs/{id}/result",
+                post(move |State(b): State<Arc<Broker>>, h: HeaderMap| {
+                    let result_calls = result_calls.clone();
+                    let started = started.clone();
+                    async move {
+                        if authenticate(&h, &b.workers).is_err() {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        std::future::pending::<ApiResult>().await
+                    }
+                }),
+            )
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(b.clone());
+        let (base, broker_task) = qa237_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { qa237_json_answer("stalled answer") }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        assert!(
+            qa237_post(&base, "/jobs", QA237_ALICE, json!({"prompt": "stalled delivery"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        assert_eq!(job["heartbeat_seconds"], json!(1));
+        let mut execution = tokio::spawn(async move { worker.execute(&job).await });
+        tokio::time::timeout(Duration::from_secs(3), result_started.notified())
+            .await
+            .unwrap();
+        assert!(
+            qa237_post(&base, "/jobs/1/cancel", QA237_ALICE, json!({}))
+                .await
+                .status()
+                .is_success()
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(4), &mut execution).await;
+        if outcome.is_err() {
+            execution.abort();
+            let _ = execution.await;
+        } else {
+            let result: Value =
+                qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                    .await
+                    .json()
+                    .await
+                    .unwrap();
+            assert_eq!(result["status"], "cancelled");
+            assert!(result["text"].is_null());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        broker_task.abort();
+        model_task.abort();
+        match outcome {
+            Ok(joined) => joined.unwrap().unwrap(),
+            Err(_) => panic!("stalled result delivery was not cancelled promptly"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster237_strict_deadline_no_late_result_retry() {
+        let started = Instant::now();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let times = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let result_calls = calls.clone();
+        let result_times = times.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap| {
+                    let result_calls = result_calls.clone();
+                    let result_times = result_times.clone();
+                    async move {
+                        if !qa237_authorized(&headers) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        let n = result_calls.fetch_add(1, Ordering::SeqCst);
+                        result_times.lock().await.push(started.elapsed());
+                        if n == 0 {
+                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+                        }
+                        Ok(Json(json!({"accepted": true})))
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa237_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { qa237_json_answer("late retry answer") }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "deadline-retry",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let outcome = worker.execute(&job).await;
+        let elapsed = started.elapsed();
+        let error = outcome.unwrap_err().to_string();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let times = times.lock().await.clone();
+        assert_eq!(times.len(), 1);
+        assert!(times.iter().all(|t| *t < Duration::from_secs(1)), "{times:?}");
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster237_strict_deadline_drops_stalled_result_send() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap| {
+                    let result_calls = result_calls.clone();
+                    async move {
+                        if !qa237_authorized(&headers) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                        Ok(Json(json!({"accepted": true})))
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa237_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { qa237_json_answer("stalled deadline answer") }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "deadline-stalled",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let started = Instant::now();
+        let outcome = worker.execute(&job).await;
+        let elapsed = started.elapsed();
+        let error = outcome.unwrap_err().to_string();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1700), "{elapsed:?}");
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster237_nonstream_ok_with_256k_nul_sanitized_before_cap() {
+        let payload = format!("ok{}", "\0".repeat(256 * 1024));
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let payload = payload.clone();
+                async move {
+                    Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": payload}
+                        }]
+                    }))
+                }
+            }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        let (base, broker_task) = qa237_serve(router(qa237_broker(3, 60))).await;
+        assert!(
+            qa237_post(
+                &base,
+                "/jobs",
+                QA237_ALICE,
+                json!({"prompt": "nonstream nul cap"})
+            )
+            .await
+            .status()
+            .is_success()
+        );
+        let worker = Worker::new(&base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        let result: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["text"], "ok");
+        broker_task.abort();
+        model_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster237_retry_after_503_ok_with_256k_nul_sanitized_before_cap() {
+        let payload = Arc::new(format!("ok{}", "\0".repeat(256 * 1024)));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let payload_seen = payload.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let seen = seen.clone();
+                let payload = payload_seen.clone();
+                async move {
+                    let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"message": "busy"}})),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": payload.as_str()}
+                        }]
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let (model_base, model_task) = qa237_serve(model_router).await;
+        let (base, broker_task) = qa237_serve(router(qa237_broker(3, 60))).await;
+        assert!(
+            qa237_post(
+                &base,
+                "/jobs",
+                QA237_ALICE,
+                json!({"prompt": "retry nul cap"})
+            )
+            .await
+            .status()
+            .is_success()
+        );
+        let worker = Worker::new(&base, QA237_W1.into(), qa237_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let result: Value =
+            qa237_request(&base, reqwest::Method::GET, "/jobs/1", QA237_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["text"], "ok");
+        broker_task.abort();
+        model_task.abort();
+    }
+}
+#[cfg(test)]
+mod cluster247_qa {
+    use super::*;
+    use crate::model::{
+        Api,
+        wire::{AuthMode, Options},
+    };
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const QA247_ALICE: &str = "alice-qa247-token-0000000000000000";
+    const QA247_W1: &str = "worker-qa247-token-000000000000000";
+
+    fn qa247_broker(lease: u64, timeout: u64) -> Arc<Broker> {
+        Broker::new(
+            &json!({"alice": QA247_ALICE}).to_string(),
+            &json!({"w1": QA247_W1}).to_string(),
+            Limits {
+                jobs: 8,
+                pending: 4,
+                per_user: 4,
+                lease: Duration::from_secs(lease),
+                timeout: Duration::from_secs(timeout),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn qa247_serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base, task)
+    }
+
+    fn qa247_model(base: &str) -> Model {
+        Model::without_proxy(&format!("{base}/v1"), None, "mock").unwrap()
+    }
+
+    fn qa247_authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {QA247_W1}"))
+    }
+
+    async fn qa247_request(
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn qa247_post(base: &str, path: &str, token: &str, body: Value) -> reqwest::Response {
+        qa247_request(base, reqwest::Method::POST, path, token, body).await
+    }
+
+    fn qa247_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    }
+
+    fn qa247_aws_header(name: &str, value: &str) -> Vec<u8> {
+        let mut out = vec![name.len() as u8];
+        out.extend_from_slice(name.as_bytes());
+        out.push(7);
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        out.extend_from_slice(value.as_bytes());
+        out
+    }
+
+    fn qa247_aws_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+        let headers: Vec<u8> =
+            headers.iter().flat_map(|(name, value)| qa247_aws_header(name, value)).collect();
+        let mut out = Vec::with_capacity(16 + headers.len() + payload.len());
+        out.extend_from_slice(&((16 + headers.len() + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        out.extend_from_slice(&qa247_crc32(&out).to_be_bytes());
+        out.extend_from_slice(&headers);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&qa247_crc32(&out).to_be_bytes());
+        out
+    }
+
+    fn qa247_aws_event(event: &str, payload: &Value) -> Vec<u8> {
+        qa247_aws_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", event),
+                (":content-type", "application/json"),
+            ],
+            payload.to_string().as_bytes(),
+        )
+    }
+
+    /// R-DEEP-P1-15: cancellation first observed while the model request is
+    /// still in flight must stop without posting any result, even when the
+    /// result endpoint is stalled forever.
+    #[tokio::test]
+    async fn cluster247_model_inflight_heartbeat_refusal_no_result_post() {
+        let b = qa247_broker(3, 30);
+        let result_posts = Arc::new(AtomicUsize::new(0));
+        let posts = result_posts.clone();
+        let broker_router = Router::new()
+            .route("/jobs", post(submit))
+            .route("/jobs/{id}", get(inspect).delete(remove))
+            .route("/jobs/{id}/cancel", post(cancel))
+            .route("/worker/pull", post(pull))
+            .route("/worker/jobs/{id}/heartbeat", post(heartbeat))
+            .route(
+                "/worker/jobs/{id}/result",
+                post(move |headers: HeaderMap| {
+                    let posts = posts.clone();
+                    async move {
+                        if !qa247_authorized(&headers) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<ApiResult>().await
+                    }
+                }),
+            )
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(b);
+        let (base, broker_task) = qa247_serve(broker_router).await;
+        let model_started = Arc::new(tokio::sync::Notify::new());
+        let started = model_started.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let started = started.clone();
+                async move {
+                    started.notify_one();
+                    std::future::pending::<Json<Value>>().await
+                }
+            }),
+        );
+        let (model_base, model_task) = qa247_serve(model_router).await;
+        assert!(
+            qa247_post(&base, "/jobs", QA247_ALICE, json!({"prompt": "cancel inflight"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA247_W1.into(), qa247_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        assert_eq!(job["heartbeat_seconds"], json!(1));
+        let mut execution = tokio::spawn(async move { worker.execute(&job).await });
+        tokio::time::timeout(Duration::from_secs(3), model_started.notified())
+            .await
+            .expect("model request did not start");
+        assert!(
+            qa247_post(&base, "/jobs/1/cancel", QA247_ALICE, json!({}))
+                .await
+                .status()
+                .is_success()
+        );
+        let finished = match tokio::time::timeout(
+            Duration::from_millis(2500),
+            &mut execution,
+        )
+        .await
+        {
+            Ok(joined) => {
+                joined.unwrap().unwrap();
+                true
+            }
+            Err(_) => {
+                execution.abort();
+                let _ = execution.await;
+                false
+            }
+        };
+        let posts = result_posts.load(Ordering::SeqCst);
+        broker_task.abort();
+        model_task.abort();
+        assert_eq!(posts, 0, "worker posted a result after heartbeat refusal");
+        assert!(
+            finished,
+            "worker did not exit promptly after heartbeat refusal with a stalled result endpoint"
+        );
+    }
+
+    /// R-DEEP-P1-15: Bedrock assembles final content by block index. Deltas
+    /// arrive as index 1 "B" then index 0 "A"; the worker must deliver the
+    /// decoder's authoritative final text "AB", not the progress order "BA".
+    #[tokio::test]
+    async fn cluster247_bedrock_final_content_order_authoritative() {
+        let mut body = qa247_aws_event("messageStart", &json!({"message":{"role":"assistant"}}));
+        body.extend(qa247_aws_event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex": 1, "delta": {"text": "B"}}),
+        ));
+        body.extend(qa247_aws_event(
+            "contentBlockStop",
+            &json!({"contentBlockIndex": 1}),
+        ));
+        body.extend(qa247_aws_event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex": 0, "delta": {"text": "A"}}),
+        ));
+        body.extend(qa247_aws_event(
+            "contentBlockStop",
+            &json!({"contentBlockIndex": 0}),
+        ));
+        body.extend(qa247_aws_event("messageStop", &json!({"stopReason":"end_turn"})));
+        body.extend(qa247_aws_event(
+            "metadata",
+            &json!({"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}),
+        ));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let model_router = Router::new().route(
+            "/model/{id}/converse-stream",
+            post(move || {
+                let body = body.clone();
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [("content-type", "application/vnd.amazon.eventstream")],
+                        axum::body::Body::from(body),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let (model_base, model_task) = qa247_serve(model_router).await;
+        let model = Model::configure_with(
+            &model_base,
+            Some("bedrock-fixture-key-000000000000".into()),
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            true,
+            Api::Bedrock,
+            Options {
+                region: Some("us-east-1".into()),
+                auth: Some(AuthMode::Bearer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (base, broker_task) = qa247_serve(router(qa247_broker(3, 60))).await;
+        assert!(
+            qa247_post(&base, "/jobs", QA247_ALICE, json!({"prompt": "bedrock order"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, QA247_W1.into(), model).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        let result: Value =
+            qa247_request(&base, reqwest::Method::GET, "/jobs/1", QA247_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        broker_task.abort();
+        model_task.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(result["status"], "succeeded");
+        assert_eq!(result["text"], "AB");
+    }
+
+    /// R-DEEP-P1-15: deliver must use the absolute deadline and recheck it
+    /// before accepting a response. A large payload serialized after the
+    /// relative timeout is computed makes a real loopback 200 response arrive
+    /// after the deadline; the old code extends the timeout and accepts it.
+    #[tokio::test]
+    async fn cluster247_strict_deadline_rejects_late_result_acceptance() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new().route(
+            "/worker/jobs/1/result",
+            post(move |headers: HeaderMap| {
+                let result_calls = result_calls.clone();
+                async move {
+                    if !qa247_authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    result_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Json(json!({"accepted": true})))
+                }
+            }),
+        );
+        let (broker_base, broker_task) = qa247_serve(broker_router).await;
+        let worker =
+            Worker::new(&broker_base, QA247_W1.into(), qa247_model("http://127.0.0.1:9")).unwrap();
+        let (_refuse, cancelled) = tokio::sync::watch::channel(false);
+        let mut beats = Heartbeat {
+            cancelled,
+            task: tokio::spawn(std::future::pending::<()>()),
+        };
+        let value = json!({"status":"succeeded","text":"x".repeat(64 * 1024 * 1024)});
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        let outcome = worker.deliver("1", &value, deadline, &mut beats, true).await;
+        let elapsed = started.elapsed();
+        let calls = calls.load(Ordering::SeqCst);
+        broker_task.abort();
+        assert!(
+            outcome.is_err(),
+            "late result response was accepted after the absolute deadline (elapsed {elapsed:?})"
+        );
+        assert!(calls <= 1, "unexpected result attempts: {calls}");
+    }
+
+    /// R-DEEP-P1-15: after a model timeout the single `failed` report is
+    /// bounded by the 3 s allowance even if the result endpoint stalls, and
+    /// makes exactly one attempt.
+    #[tokio::test]
+    async fn cluster247_model_timeout_single_bounded_failure_report() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded = bodies.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let result_calls = result_calls.clone();
+                    let recorded = recorded.clone();
+                    async move {
+                        if !qa247_authorized(&headers) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        let value: Value = serde_json::from_slice(&body).unwrap();
+                        recorded.lock().await.push(value);
+                        std::future::pending::<ApiResult>().await
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa247_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { std::future::pending::<Json<Value>>().await }),
+        );
+        let (model_base, model_task) = qa247_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA247_W1.into(), qa247_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "timeout stalled report",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let started = Instant::now();
+        let error = worker.execute(&job).await.unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        broker_task.abort();
+        model_task.abort();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let bodies = bodies.lock().await.clone();
+        assert_eq!(bodies, vec![json!({"status": "failed"})]);
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(5200), "{elapsed:?}");
+    }
+
+    /// R-DEEP-P1-15: a rejected single failure report after model timeout is
+    /// not retried.
+    #[tokio::test]
+    async fn cluster247_model_timeout_rejected_failure_report_single_attempt() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded = bodies.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let result_calls = result_calls.clone();
+                    let recorded = recorded.clone();
+                    async move {
+                        if !qa247_authorized(&headers) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        let value: Value = serde_json::from_slice(&body).unwrap();
+                        recorded.lock().await.push(value);
+                        Err::<Json<Value>, StatusCode>(StatusCode::SERVICE_UNAVAILABLE)
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = qa247_serve(broker_router).await;
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { std::future::pending::<Json<Value>>().await }),
+        );
+        let (model_base, model_task) = qa247_serve(model_router).await;
+        let worker = Worker::new(&broker_base, QA247_W1.into(), qa247_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "timeout rejected report",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let started = Instant::now();
+        let error = worker.execute(&job).await.unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        broker_task.abort();
+        model_task.abort();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let bodies = bodies.lock().await.clone();
+        assert_eq!(bodies, vec![json!({"status": "failed"})]);
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+}
+
+#[cfg(test)]
+mod cluster248_boundary {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const B_ALICE: &str = "alice-boundary-token-0000000000000000";
+    const B_W1: &str = "worker-boundary-token-000000000000000";
+
+    fn b_broker() -> Arc<Broker> {
+        Broker::new(
+            &json!({"alice": B_ALICE}).to_string(),
+            &json!({"w1": B_W1}).to_string(),
+            Limits {
+                jobs: 8,
+                pending: 4,
+                per_user: 4,
+                lease: Duration::from_secs(3),
+                timeout: Duration::from_secs(60),
+            },
+        )
+        .unwrap()
+    }
+
+    async fn b_serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base, task)
+    }
+
+    fn b_model(base: &str) -> Model {
+        Model::without_proxy(&format!("{base}/v1"), None, "mock").unwrap()
+    }
+
+    fn b_authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {B_W1}"))
+    }
+
+    async fn b_request(
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn b_post(base: &str, path: &str, token: &str, body: Value) -> reqwest::Response {
+        b_request(base, reqwest::Method::POST, path, token, body).await
+    }
+
+    fn b_json_answer(content: &str) -> Json<Value> {
+        Json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}
+            }]
+        }))
+    }
+
+    #[tokio::test]
+    async fn boundary_worker_accepts_exact_256k_result() {
+        let payload = "x".repeat(RESULT_LIMIT);
+        let served = payload.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let served = served.clone();
+                async move { b_json_answer(&served) }
+            }),
+        );
+        let (model_base, model_task) = b_serve(model_router).await;
+        let (base, broker_task) = b_serve(router(b_broker())).await;
+        assert!(
+            b_post(&base, "/jobs", B_ALICE, json!({"prompt": "boundary max"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, B_W1.into(), b_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        let started = Instant::now();
+        worker.execute(&job).await.unwrap();
+        let elapsed = started.elapsed();
+        let result: Value =
+            b_request(&base, reqwest::Method::GET, "/jobs/1", B_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        broker_task.abort();
+        model_task.abort();
+        assert_eq!(result["status"], "succeeded");
+        let text = result["text"].as_str().expect("result text");
+        assert_eq!(text.len(), RESULT_LIMIT);
+        assert_eq!(text, payload.as_str());
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn boundary_worker_over_256k_result_reports_failed() {
+        let payload = "y".repeat(RESULT_LIMIT + 1);
+        let served = payload.clone();
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let served = served.clone();
+                async move { b_json_answer(&served) }
+            }),
+        );
+        let (model_base, model_task) = b_serve(model_router).await;
+        let (base, broker_task) = b_serve(router(b_broker())).await;
+        assert!(
+            b_post(&base, "/jobs", B_ALICE, json!({"prompt": "boundary over"}))
+                .await
+                .status()
+                .is_success()
+        );
+        let worker = Worker::new(&base, B_W1.into(), b_model(&model_base)).unwrap();
+        let job = worker.post("worker/pull", &json!({})).await.unwrap();
+        worker.execute(&job).await.unwrap();
+        let result: Value =
+            b_request(&base, reqwest::Method::GET, "/jobs/1", B_ALICE, json!({}))
+                .await
+                .json()
+                .await
+                .unwrap();
+        broker_task.abort();
+        model_task.abort();
+        assert_eq!(result["status"], "failed");
+        assert!(result["text"].is_null());
+    }
+
+    #[tokio::test]
+    async fn boundary_worker_max_256k_late_result_response_rejected_at_deadline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new()
+            .route(
+                "/worker/jobs/1/heartbeat",
+                post(|| async { Json(json!({"active": true})) }),
+            )
+            .route(
+                "/worker/jobs/1/result",
+                post(move |headers: HeaderMap| {
+                    let result_calls = result_calls.clone();
+                    async move {
+                        if !b_authorized(&headers) {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        result_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                        Ok(Json(json!({"accepted": true})))
+                    }
+                }),
+            );
+        let (broker_base, broker_task) = b_serve(broker_router).await;
+        let payload = "z".repeat(RESULT_LIMIT);
+        let model_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let payload = payload.clone();
+                async move { b_json_answer(&payload) }
+            }),
+        );
+        let (model_base, model_task) = b_serve(model_router).await;
+        let worker = Worker::new(&broker_base, B_W1.into(), b_model(&model_base)).unwrap();
+        let job = json!({
+            "id": "1",
+            "prompt": "boundary max deadline",
+            "heartbeat_seconds": 100,
+            "timeout_seconds": 1
+        });
+        let started = Instant::now();
+        let outcome = worker.execute(&job).await;
+        let elapsed = started.elapsed();
+        broker_task.abort();
+        model_task.abort();
+        let error = outcome.unwrap_err().to_string();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1700), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn boundary_deliver_256k_absolute_deadline_rejects_late_200() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result_calls = calls.clone();
+        let broker_router = Router::new().route(
+            "/worker/jobs/1/result",
+            post(move |headers: HeaderMap| {
+                let result_calls = result_calls.clone();
+                async move {
+                    if !b_authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    result_calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Ok(Json(json!({"accepted": true})))
+                }
+            }),
+        );
+        let (broker_base, broker_task) = b_serve(broker_router).await;
+        let worker =
+            Worker::new(&broker_base, B_W1.into(), b_model("http://127.0.0.1:9")).unwrap();
+        let (_refuse, cancelled) = tokio::sync::watch::channel(false);
+        let mut beats = Heartbeat {
+            cancelled,
+            task: tokio::spawn(std::future::pending::<()>()),
+        };
+        let value = json!({"status":"succeeded","text":"w".repeat(RESULT_LIMIT)});
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        let outcome = worker.deliver("1", &value, deadline, &mut beats, true).await;
+        let elapsed = started.elapsed();
+        let calls = calls.load(Ordering::SeqCst);
+        broker_task.abort();
+        beats.task.abort();
+        assert!(outcome.is_err(), "late 200 accepted at production 256KiB size");
+        assert_eq!(calls, 1);
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(390), "{elapsed:?}");
+    }
+}
+#[cfg(test)]
+mod cluster253_qa {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const QA253_W1: &str = "worker-qa253-token-000000000000000";
+
+    pub(super) fn qa253_authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {QA253_W1}"))
+    }
+
+    pub(super) async fn qa253_serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base, task)
+    }
+
+    pub(super) fn qa253_worker(base: &str) -> Worker {
+        let model = Model::without_proxy("http://127.0.0.1:9/v1", None, "mock").unwrap();
+        Worker::new(base, QA253_W1.into(), model).unwrap()
+    }
+
+    pub(super) fn qa253_beats() -> (tokio::sync::watch::Sender<bool>, Heartbeat) {
+        let (refuse, cancelled) = tokio::sync::watch::channel(false);
+        let beats = Heartbeat {
+            cancelled,
+            task: tokio::spawn(std::future::pending::<()>()),
+        };
+        (refuse, beats)
+    }
+
+    /// Exact legal result payload: RESULT_LIMIT bytes of printable text. Every
+    /// quote expands to `\"` during serde_json serialization, maximizing the
+    /// serialized size of a legal 256 KiB result without using illegal text.
+    pub(super) fn qa253_payload() -> Value {
+        let text = "\"".repeat(RESULT_LIMIT);
+        assert_eq!(text.len(), RESULT_LIMIT);
+        assert!(text.bytes().all(|b| b.is_ascii_graphic()));
+        json!({"status": "succeeded", "text": text})
+    }
+
+    /// Calibrate a deadline that passes the pre-serialization clock check but
+    /// is exhausted by the synchronous `.json(value)` serialization that
+    /// follows it in Worker::deliver. The deadline sits halfway through a
+    /// measured serialization of the same legal 256 KiB Value.
+    pub(super) fn qa253_deadline_crossed_by_serialization(
+        value: &Value,
+    ) -> (Instant, Duration, Duration) {
+        let encoded = serde_json::to_vec(value).unwrap();
+        assert!(encoded.len() > RESULT_LIMIT);
+        let mut samples = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let started = Instant::now();
+            let encoded = serde_json::to_vec(value).unwrap();
+            samples.push(started.elapsed());
+            assert!(encoded.len() > RESULT_LIMIT);
+        }
+        samples.sort();
+        let measured = samples[1];
+        let margin = measured / 2;
+        assert!(
+            margin >= Duration::from_micros(100),
+            "serialization of legal 256 KiB payload too fast to calibrate: {measured:?}"
+        );
+        (Instant::now() + margin, margin, measured)
+    }
+
+    /// Ordinary loopback can observe only HTTP server receipt, not the first
+    /// poll of the reqwest send future. At this deadline the candidate still
+    /// starts polling the send after serialization, but the timer is already
+    /// expired in the same select poll, so the dropped request may never
+    /// reach the server. This test records receipt; the instrumented copy is
+    /// the authoritative first-send-poll check.
+    #[tokio::test]
+    async fn cluster253_loopback_256k_serialization_expired_no_http_receipt() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let receipt = calls.clone();
+        let broker_router = Router::new().route(
+            "/worker/jobs/1/result",
+            post(move |headers: HeaderMap| {
+                let receipt = receipt.clone();
+                async move {
+                    if !qa253_authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    receipt.fetch_add(1, Ordering::SeqCst);
+                    Ok(Json(json!({"accepted": true})))
+                }
+            }),
+        );
+        let (base, broker_task) = qa253_serve(broker_router).await;
+        let worker = qa253_worker(&base);
+        let value = qa253_payload();
+        let (_refuse, mut beats) = qa253_beats();
+        let (deadline, margin, measured) = qa253_deadline_crossed_by_serialization(&value);
+        let started = Instant::now();
+        let outcome = worker
+            .deliver("1", &value, deadline, &mut beats, true)
+            .await;
+        let elapsed = started.elapsed();
+        let received = calls.load(Ordering::SeqCst);
+        broker_task.abort();
+        beats.task.abort();
+        let error = outcome
+            .expect_err("deliver must fail once serialization exhausts the deadline")
+            .to_string();
+        assert_eq!(error, "broker result failed");
+        assert_eq!(
+            received, 0,
+            "loopback server received result POST after serialization exhausted deadline \
+             (elapsed {elapsed:?}, margin {margin:?}, measured {measured:?})"
+        );
+    }
+
+    #[test]
+    fn cluster253_final_text_authoritative_content_wins_and_sanitizes_before_cap() {
+        // Final string content is authoritative over progress-order deltas,
+        // even when the delta buffer overflowed.
+        assert_eq!(
+            final_text(&json!({"content": "AB"}), "BA", true).unwrap(),
+            "AB"
+        );
+        assert_eq!(
+            final_text(&json!({"content": "A\u{1b}B\n\t"}), "ignored", false).unwrap(),
+            "AB\n\t"
+        );
+        // Control characters are removed before checking the 256 KiB cap.
+        let raw_over = format!("{}\u{1b}", "x".repeat(RESULT_LIMIT));
+        assert!(raw_over.len() > RESULT_LIMIT);
+        let clean = final_text(&json!({"content": raw_over}), "", false).unwrap();
+        assert_eq!(clean.len(), RESULT_LIMIT);
+        assert_eq!(clean, "x".repeat(RESULT_LIMIT));
+        let too_large = "x".repeat(RESULT_LIMIT + 1);
+        assert_eq!(
+            final_text(&json!({"content": too_large}), "", false)
+                .unwrap_err()
+                .to_string(),
+            "cluster result too large"
+        );
+    }
+
+    #[test]
+    fn cluster253_final_text_absent_or_nonstring_falls_back_to_deltas() {
+        // Only absent or non-string content falls back to the bounded delta
+        // buffer; a present empty string is still authoritative.
+        for message in [
+            json!({}),
+            json!({"content": null}),
+            json!({"content": 123}),
+            json!({"content": ["A", "B"]}),
+        ] {
+            assert_eq!(final_text(&message, "BA", false).unwrap(), "BA");
+        }
+        assert_eq!(final_text(&json!({"content": ""}), "BA", false).unwrap(), "");
+        assert_eq!(
+            final_text(&json!({}), "BA", true)
+                .unwrap_err()
+                .to_string(),
+            "cluster result too large"
+        );
+    }
+
+    #[test]
+    fn cluster253_delta_overflow_rejects_fallback_without_truncation() {
+        let mut text = String::new();
+        assert!(append(
+            &mut text,
+            crate::progress::Event::Delta("x".repeat(RESULT_LIMIT))
+        ));
+        assert_eq!(text.len(), RESULT_LIMIT);
+        let exact = text.clone();
+        assert!(!append(
+            &mut text,
+            crate::progress::Event::Delta("y".into())
+        ));
+        assert_eq!(text, exact);
+        assert_eq!(text.len(), RESULT_LIMIT);
+
+        // The authoritative final string still wins despite delta overflow.
+        assert_eq!(
+            final_text(&json!({"content": "AB"}), &text, true).unwrap(),
+            "AB"
+        );
+        // Without authoritative string content, overflow rejects rather than
+        // returning the truncated 256 KiB delta buffer.
+        assert_eq!(
+            final_text(&json!({}), &text, true)
+                .unwrap_err()
+                .to_string(),
+            "cluster result too large"
+        );
+        assert_eq!(
+            final_text(&json!({"content": null}), &text, true)
+                .unwrap_err()
+                .to_string(),
+            "cluster result too large"
+        );
     }
 }

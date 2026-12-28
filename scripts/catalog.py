@@ -13,6 +13,12 @@ LANGS = 'zh-CN zh-TW en ja ko es fr de pt ru ar hi'.split()
 CAT = Path(__file__).resolve().parents[1] / 'src/i18n/catalog.tsv.gz'
 
 
+def check(ok, message):
+    # Not `assert`: `python -O` drops assert statements, and verify is the default run.
+    if not ok:
+        raise ValueError(f'catalog: {message}')
+
+
 def legacy(root):
     # Let rustc, not a regex, interpret raw strings and escaped Rust literals.
     code = ["type Row = (&'static str, &'static str);"]
@@ -27,13 +33,14 @@ def legacy(root):
         subprocess.run(['rustc', '--edition=2024', '-', '-o', exe], check=True,
                        input='\n'.join(code + ['fn main(){', *calls, '}']), text=True)
         raw = subprocess.check_output([exe])
+    chunks = raw.split(b'\0\0\n')[:-1]
+    check(len(chunks) == len(LANGS)-1, f'expected {len(LANGS)-1} legacy tables, parsed {len(chunks)}')
     tables = []
-    for table in raw.split(b'\0\0\n')[:-1]:
+    for lang, table in zip(LANGS[1:], chunks):
         fields = table.decode().split('\0')
         rows = list(zip(fields[::2], fields[1::2], strict=True))
-        assert [k for k, _ in rows] == sorted(set(k for k, _ in rows))
+        check([k for k, _ in rows] == sorted(set(k for k, _ in rows)), f'{lang}: legacy keys must be sorted and unique')
         tables.append(dict(rows))
-    assert len(tables) == len(LANGS)-1
     return [[k, *(t.get(k, '') for t in tables)] for k in sorted(set().union(*tables))]
 
 
@@ -45,12 +52,12 @@ def encode(rows):
 
 def decode(data):
     header, *lines = data.decode().removesuffix('\n').split('\n')
-    assert header.split('\t') == LANGS
+    check(header.split('\t') == LANGS, f'header must be {LANGS}')
     rows = [[json.loads(f'"{s}"') for s in line.split('\t')] for line in lines]
     keys = [row[0] for row in rows]
-    assert keys and keys == sorted(set(keys)) and keys[0]
-    assert all(len(row) == len(LANGS) for row in rows)
-    assert encode(rows) == data, 'non-canonical TSV'
+    check(keys and keys == sorted(set(keys)) and keys[0], 'keys must be non-empty, sorted and unique')
+    check(all(len(row) == len(LANGS) for row in rows), f'every row must have {len(LANGS)} fields')
+    check(encode(rows) == data, 'non-canonical TSV')
     return rows
 
 
@@ -63,7 +70,7 @@ if __name__ == '__main__':
     if args.legacy or args.pack:
         rows = legacy(args.legacy) if args.legacy else decode(args.pack.read_bytes())
         blob = gzip.compress(encode(rows), mtime=0)
-        assert decode(gzip.decompress(blob)) == rows
+        check(decode(gzip.decompress(blob)) == rows, 'packed catalog does not read back')
         CAT.write_bytes(blob)
     data = gzip.decompress(CAT.read_bytes())
     actual = decode(data)
@@ -71,8 +78,8 @@ if __name__ == '__main__':
         args.export.write_bytes(data)
     if args.legacy or args.compare:
         original = legacy(args.compare) if args.compare else rows
-        assert len(original) == len(actual)
+        check(len(original) == len(actual), f'{len(original)} legacy rows but {len(actual)} catalog rows')
         for old, new in zip(original, actual):
             for lang, a, b in zip(LANGS, old, new):
-                assert a.encode() == b.encode(), (lang, old[0])
+                check(a.encode() == b.encode(), f'{old[0]}: {lang} text differs between legacy and catalog')
     print(f'{len(actual)} rows × {len(LANGS)} languages OK, {CAT.stat().st_size} bytes')

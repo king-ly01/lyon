@@ -186,16 +186,19 @@ fn model_facts(model: Option<&Model>) -> (Option<&'static str>, Option<&'static 
     };
     match model.profile.as_deref() {
         Some(name) => crate::profiles::facts(name)
-            .map(|facts| (Some(facts.endpoint), facts.credential))
+            .map(|facts| (Some(facts.endpoint), facts.credential.or_else(|| model.credential_kind())))
             .unwrap_or((
                 Some(crate::profiles::CUSTOM),
-                model.key.is_some().then_some("profile"),
+                model.credential_kind(),
             )),
         None => (
             Some(crate::profiles::endpoint_kind(&model.origin())),
-            (model.key.is_some()
-                || std::env::var_os("LYON_RUST_API_KEY").is_some_and(|value| !value.is_empty()))
-            .then_some("LYON_RUST_API_KEY"),
+            // Runtime inspection deliberately builds a keyless model. Check the
+            // same direct-selection sources without placing a secret in the report.
+            model.credential_kind().or_else(|| {
+                if model.api == crate::model::Api::Bedrock { return None; }
+                crate::direct_key(Some(model.api), &model.origin(), false).map(|_| "API key")
+            }),
         ),
     }
 }

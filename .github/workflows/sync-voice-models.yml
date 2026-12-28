@@ -24,15 +24,39 @@ jobs:
           GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           if [ -z "${GITEE_DIST_REPO:-}" ] || [ -z "${GITEE_TOKEN:-}" ]; then
             echo "GITEE_DIST_REPO / GITEE_TOKEN not configured"
             exit 1
           fi
           STAGE=$(mktemp -d)
-          trap 'rm -rf "$STAGE"' EXIT
+          REMOTE=""
+          STAGING_REF=""
+          staging_owned=0
+          staging_sha=""
+          cleanup() {
+            if [ -n "${REMOTE:-}" ] && [ -n "${STAGING_REF:-}" ] && [ "${staging_owned:-0}" -eq 1 ]; then
+              if ! git push "--force-with-lease=${STAGING_REF}:${staging_sha}" "$REMOTE" ":${STAGING_REF}"; then
+                echo "Warning: failed to delete staging ref ${STAGING_REF}" >&2
+              fi
+            fi
+            rm -rf "$STAGE"
+          }
+          trap cleanup EXIT
           cd "$STAGE"
           gh release download "$VOICE_TAG" -R "${{ github.repository }}" -D "$STAGE"
-          sha256sum -c SHA256SUMS
+          archives=(*.tar.bz2)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "No voice model archives (*.tar.bz2) found in release ${VOICE_TAG}" >&2
+            exit 1
+          fi
+          for f in "${archives[@]}"; do
+            if ! awk -v name="$f" '{ n=$2; sub(/^\*/, "", n) } n == name { found=1 } END { exit !found }' SHA256SUMS; then
+              echo "Voice model archive not listed in SHA256SUMS: $f" >&2
+              exit 1
+            fi
+          done
+          sha256sum --strict -c SHA256SUMS
 
           mkdir -p tree
           cp SHA256SUMS tree/
@@ -54,7 +78,7 @@ jobs:
           git checkout -q --orphan "$VOICE_TAG"
 
           set +x
-          SLUG=$(echo "$GITEE_DIST_REPO" | sed -E 's#^https?://gitee\.com/##; s#\.git$##')
+          SLUG=$(echo "$GITEE_DIST_REPO" | sed -E 's#^https?://gitee\.com/##; s#/+$##; s#\.git$##; s#/+$##')
           USER_PART="${GITEE_USERNAME:-${SLUG%%/*}}"
           cat > "$STAGE/askpass.sh" <<'AP'
           #!/bin/sh
@@ -66,11 +90,24 @@ jobs:
           chmod 700 "$STAGE/askpass.sh"
           export LYON_GUSER="$USER_PART" LYON_GTOK="$GITEE_TOKEN" GIT_ASKPASS="$STAGE/askpass.sh" GIT_TERMINAL_PROMPT=0
           REMOTE="https://gitee.com/${SLUG}.git"
+          STAGING_REF="refs/heads/${VOICE_TAG}-staging-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}"
+          if git ls-remote --exit-code --heads "$REMOTE" "$STAGING_REF" >/dev/null 2>&1; then
+            echo "Staging ref already exists: ${STAGING_REF}" >&2
+            exit 1
+          fi
+          remote_sha=$(git ls-remote --heads "$REMOTE" "refs/heads/${VOICE_TAG}" | awk '{print $1}')
 
-          push_retry() {
-            local extra="$1"
+          push_staging() {
+            local lease
+            if [ "$staging_owned" -eq 0 ]; then
+              lease="--force-with-lease=${STAGING_REF}:"
+            else
+              lease="--force-with-lease=${STAGING_REF}:${staging_sha}"
+            fi
             for i in 1 2 3 4; do
-              if git push $extra "$REMOTE" "${VOICE_TAG}:refs/heads/${VOICE_TAG}"; then
+              if git push "$lease" "$REMOTE" "HEAD:${STAGING_REF}"; then
+                staging_owned=1
+                staging_sha=$(git rev-parse HEAD)
                 return 0
               fi
               sleep 4
@@ -80,13 +117,21 @@ jobs:
 
           git add SHA256SUMS
           git commit -q -m "${VOICE_TAG}: SHA256SUMS"
-          push_retry "--force"
+          push_staging
 
           for f in *.tar.bz2 *.part*; do
             [ -f "$f" ] || continue
-            echo "Pushing $f ($(du -h "$f" | cut -f1))..."
+            echo "Uploading $f ($(du -h "$f" | cut -f1))..."
             git add "$f"
             git commit -q -m "${VOICE_TAG}: add $f"
-            push_retry ""
+            push_staging
           done
-          echo "Gitee ${VOICE_TAG} branch synced cleanly!"
+
+          for i in 1 2 3 4; do
+            if git push "--force-with-lease=refs/heads/${VOICE_TAG}:${remote_sha}" "$REMOTE" "HEAD:refs/heads/${VOICE_TAG}"; then
+              echo "Gitee ${VOICE_TAG} branch synced cleanly!"
+              exit 0
+            fi
+            sleep 4
+          done
+          exit 1

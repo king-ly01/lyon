@@ -33,12 +33,116 @@ fn snapshot(dir: &Dir, name: &str) -> Result<Option<(Vec<u8>, Permissions)>> {
     Ok(Some((bytes, mode)))
 }
 
+fn split_ops<'a>(ops: &[(char, &'a str)]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for &(prefix, text) in ops {
+        match prefix {
+            ' ' => {
+                old.push(text);
+                new.push(text);
+            }
+            '-' => old.push(text),
+            _ => new.push(text),
+        }
+    }
+    (old, new)
+}
+
+/// Remove a copied file BOM from the first old line of a hunk when it starts there.
+/// Leading additions come before that old line, so skip them.
+fn strip_first_old_bom<'a>(ops: &mut [(char, &'a str)]) -> bool {
+    for (prefix, text) in ops {
+        if !matches!(*prefix, ' ' | '-') {
+            continue;
+        }
+        return match text.strip_prefix('\u{feff}') {
+            Some(stripped) => {
+                *text = stripped;
+                true
+            }
+            None => false,
+        };
+    }
+    false
+}
+
+/// Remove a copied file BOM from the first added line when the hunk writes line 1.
+/// A context line is existing file content, so its literal U+FEFF is never stripped.
+fn strip_first_new_bom<'a>(ops: &mut [(char, &'a str)]) {
+    for (prefix, text) in ops {
+        match *prefix {
+            '-' => continue,
+            '+' => {
+                if let Some(stripped) = text.strip_prefix('\u{feff}') {
+                    *text = stripped;
+                }
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Unique exact match first, else unique whitespace-tolerant match.
+/// `Err(Some(start))` is an ambiguous exact match; `Err(None)` is no match.
+fn locate_hunk(rest: &[&str], old: &[&str]) -> std::result::Result<(usize, bool), Option<usize>> {
+    let mut exact = rest
+        .windows(old.len())
+        .enumerate()
+        .filter(|(_, window)| *window == old);
+    let found = exact.next();
+    if let Some((start, _)) = found
+        && exact.next().is_none()
+    {
+        return Ok((start, false));
+    }
+    if let Some(start) = tolerant_window(rest, old) {
+        return Ok((start, true));
+    }
+    Err(found.map(|(start, _)| start))
+}
+
+fn hunk_failure(
+    rest: &[&str],
+    old: &[&str],
+    before: usize,
+    found: Option<usize>,
+    source: &str,
+) -> String {
+    let line_endings = if source.contains("\r\n") {
+        "; the file uses CRLF line endings"
+    } else {
+        ""
+    };
+    match found {
+        Some(_) => format!(
+            "ambiguous hunk context: matches {}; add context lines until it is unique",
+            matched_lines(rest, old, before)
+        ),
+        None => match closest_passages(rest, before + 1, old) {
+            Some(passages) => {
+                format!("hunk context not found; closest passages:\n{passages}{line_endings}")
+            }
+            None => format!("hunk context not found{line_endings}"),
+        },
+    }
+}
+
+const BOM_AMBIGUITY: &str = "ambiguous hunk context: the target line could carry the copied file BOM or be a literal U+FEFF line; add context lines until it is unique";
+
 // Match each hunk against the untouched tail, never against an earlier replacement.
 // The flag tells whether a hunk only fit after whitespace normalization.
 fn update(source: &str, mut lines: &[&str]) -> Result<(String, bool)> {
     if lines.is_empty() {
         return Err("missing @@ hunk".into());
     }
+    // A leading BOM is file metadata, not part of line 1: hunks match the body and
+    // the same BOM returns at the front of the result.
+    let (bom, source) = match source.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", source),
+    };
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -66,18 +170,7 @@ fn update(source: &str, mut lines: &[&str]) -> Result<(String, bool)> {
             };
             ops.push((prefix, &line[prefix.len_utf8()..]));
         }
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        for &(prefix, text) in &ops {
-            match prefix {
-                ' ' => {
-                    old.push(text);
-                    new.push(text);
-                }
-                '-' => old.push(text),
-                _ => new.push(text),
-            }
-        }
+        let (mut old, mut new) = split_ops(&ops);
         if old == new {
             return Err("empty or unchanged hunk".into());
         }
@@ -86,54 +179,100 @@ fn update(source: &str, mut lines: &[&str]) -> Result<(String, bool)> {
             if !rest.is_empty() {
                 return Err("insertion requires context".into());
             }
+            // Only a marker written at the start of both original and output files
+            // is the copied file BOM; an append keeps its literal U+FEFF.
+            if !bom.is_empty() && before == 0 && result.is_empty() {
+                strip_first_new_bom(&mut ops);
+                new = split_ops(&ops).1;
+            }
             (0, None)
         } else {
-            let mut exact = rest
-                .windows(old.len())
-                .enumerate()
-                .filter(|(_, window)| *window == old);
-            let found = exact.next();
-            if let Some((start, _)) = found
-                && exact.next().is_none()
+            let raw_result = locate_hunk(rest, &old);
+            // A copied marker on line 1 is only a candidate at absolute original and
+            // output byte zero, checked before uniqueness anywhere later in the tail.
+            let normalized_candidate = match bom.is_empty() {
+                true => None,
+                false if before == 0 && result.is_empty() => {
+                    let mut normalized_ops = ops.clone();
+                    if !strip_first_old_bom(&mut normalized_ops) {
+                        None
+                    } else {
+                        let (normalized_old, normalized_new) = split_ops(&normalized_ops);
+                        let relaxed = if !normalized_old.is_empty()
+                            && rest.starts_with(&normalized_old)
+                        {
+                            Some(false)
+                        } else if tolerant_window_at_start(rest, &normalized_old) {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        relaxed.map(|relaxed| {
+                            (0, relaxed, normalized_ops, normalized_old, normalized_new)
+                        })
+                    }
+                }
+                _ => None,
+            };
+            let (start, relaxed) = match raw_result {
+                Ok(found) => {
+                    if normalized_candidate.is_some() {
+                        return Err(BOM_AMBIGUITY.into());
+                    }
+                    found
+                }
+                Err(Some(found)) => {
+                    return Err(hunk_failure(rest, &old, before, Some(found), source).into());
+                }
+                Err(None) => match normalized_candidate {
+                    Some((start, relaxed, normalized_ops, normalized_old, normalized_new)) => {
+                        if tolerant_window_any(rest, &old) {
+                            return Err(BOM_AMBIGUITY.into());
+                        }
+                        ops = normalized_ops;
+                        old = normalized_old;
+                        new = normalized_new;
+                        (start, relaxed)
+                    }
+                    None => {
+                        return Err(hunk_failure(rest, &old, before, None, source).into());
+                    }
+                },
+            };
+            // Normalize only the copied marker at the very start of both files.
+            let at_file_start = before == 0 && start == 0 && result.is_empty();
+            if at_file_start
+                && !bom.is_empty()
+                && !old.first().is_some_and(|line| line.starts_with('\u{feff}'))
             {
-                (start, None)
-            } else if let Some(start) = tolerant_window(rest, &old) {
+                strip_first_new_bom(&mut ops);
+                new = split_ops(&ops).1;
+            }
+            if relaxed {
                 // Context lines keep the file's own whitespace; added lines take its indentation.
                 let (file_indent, old_indent) = (indent(rest[start]), indent(old[0]));
+                // The match holds one file line per context or removed line: a removed line
+                // gives up its place, and the context after it keeps its own line of the file.
                 let mut index = 0;
                 let rebased = ops
                     .iter()
-                    .filter(|(prefix, _)| *prefix != '-')
-                    .map(|(prefix, text)| match *prefix {
+                    .filter_map(|(prefix, text)| match *prefix {
                         ' ' => {
                             let line = rest[start + index];
                             index += 1;
-                            Cow::Borrowed(line)
+                            Some(Cow::Borrowed(line))
                         }
-                        _ => re_indent(text, old_indent, file_indent),
+                        '-' => {
+                            index += 1;
+                            None
+                        }
+                        _ => Some(re_indent(text, old_indent, file_indent)),
                     })
                     .collect();
                 tolerant = true;
                 (start, Some(rebased))
             } else {
-                let line_endings = if source.contains("\r\n") {
-                    "; the file uses CRLF line endings"
-                } else {
-                    ""
-                };
-                return Err(match found {
-                    Some(_) => format!(
-                        "ambiguous hunk context: matches {}; add context lines until it is unique",
-                        matched_lines(rest, &old, before)
-                    ),
-                    None => match closest_passages(rest, before + 1, &old) {
-                        Some(passages) => format!(
-                            "hunk context not found; closest passages:\n{passages}{line_endings}"
-                        ),
-                        None => format!("hunk context not found{line_endings}"),
-                    },
-                }
-                .into());
+                (start, None)
             }
         };
         result.extend(rest[..start].iter().copied().map(Cow::Borrowed));
@@ -145,8 +284,16 @@ fn update(source: &str, mut lines: &[&str]) -> Result<(String, bool)> {
     }
     result.extend(rest.iter().copied().map(Cow::Borrowed));
     let mut text = result.join(newline);
-    if !result.is_empty() && (source.is_empty() || source.ends_with('\n')) {
+    // An empty last line only exists as terminated, even without a final newline in the file.
+    if !result.is_empty()
+        && (source.is_empty()
+            || source.ends_with('\n')
+            || result.last().is_some_and(|line| line.is_empty()))
+    {
         text.push_str(newline);
+    }
+    if !bom.is_empty() {
+        text.insert_str(0, bom);
     }
     Ok((text, tolerant))
 }
@@ -190,6 +337,60 @@ const PASSAGE_PROBES: usize = 16;
 /// Context lines quoted before and after a candidate.
 const PASSAGE_CONTEXT: usize = 3;
 
+/// `text` with every whitespace run reduced to one space, plus a flag per output byte
+/// telling whether that space replaced a run containing a line break.
+fn fold(text: &str) -> (String, Vec<bool>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut breaks = Vec::with_capacity(text.len());
+    let mut run: Option<usize> = None;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            match run {
+                Some(index) if c == '\n' => breaks[index] = true,
+                Some(_) => (),
+                None => {
+                    run = Some(folded.len());
+                    folded.push(' ');
+                    breaks.push(c == '\n');
+                }
+            }
+            continue;
+        }
+        run = None;
+        folded.push(c);
+        breaks.extend(std::iter::repeat_n(false, c.len_utf8()));
+    }
+    (folded, breaks)
+}
+
+/// [`fold`] of `content` with the `content` byte behind each byte of the result.
+fn fold_with_offsets(content: &str) -> (String, Vec<u32>, Vec<bool>) {
+    let mut folded = String::with_capacity(content.len());
+    let mut offsets = Vec::with_capacity(content.len());
+    let mut breaks = Vec::with_capacity(content.len());
+    let mut run: Option<usize> = None;
+    for (offset, c) in content.char_indices() {
+        if c.is_whitespace() {
+            match run {
+                Some(index) if c == '\n' => breaks[index] = true,
+                Some(_) => (),
+                None => {
+                    run = Some(folded.len());
+                    folded.push(' ');
+                    offsets.push(offset as u32);
+                    breaks.push(c == '\n');
+                }
+            }
+            continue;
+        }
+        run = None;
+        folded.push(c);
+        offsets.extend((0..c.len_utf8()).map(|i| (offset + i) as u32));
+        breaks.extend(std::iter::repeat_n(false, c.len_utf8()));
+    }
+    (folded, offsets, breaks)
+}
+
 /// Non-space characters of `text`, each run of whitespace reduced to one space.
 fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut pending = false;
@@ -212,11 +413,6 @@ fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
 /// their non-space characters.
 pub(super) fn whitespace_eq(a: &str, b: &str) -> bool {
     normalized(a.trim()).eq(normalized(b.trim()))
-}
-
-/// `text` with runs of whitespace reduced to one space and the ends trimmed.
-fn squash(text: &str) -> String {
-    normalized(text.trim()).collect()
 }
 
 /// Leading whitespace of `line`.
@@ -257,6 +453,29 @@ pub(super) fn tolerant_window(haystack: &[&str], needle: &[&str]) -> Option<usiz
     found
 }
 
+/// `true` when at least one window in `haystack` equals `needle` after whitespace
+/// normalization, even if several do.
+fn tolerant_window_any(haystack: &[&str], needle: &[&str]) -> bool {
+    !needle.is_empty()
+        && haystack.windows(needle.len()).any(|window| {
+            window
+                .iter()
+                .zip(needle)
+                .all(|(line, wanted)| whitespace_eq(line, wanted))
+        })
+}
+
+/// `true` when `needle` matches the first `needle.len()` lines after whitespace
+/// normalization, ignoring duplicates later in the file.
+fn tolerant_window_at_start(haystack: &[&str], needle: &[&str]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack[..needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(line, wanted)| whitespace_eq(line, wanted))
+}
+
 /// The span of `content` that equals `target` once every run of whitespace is collapsed
 /// to one space, when that span is the only one, with `replacement` re-indented to the
 /// indentation the file uses. Whitespace-only differences (indentation, inner spacing,
@@ -267,31 +486,70 @@ pub(super) fn whitespace_tolerant_match(
     target: &str,
     replacement: &str,
 ) -> Option<(usize, usize, String)> {
-    let needle = squash(target);
+    tolerant_match(content, target, replacement, true)
+}
+
+/// `true` when `target` has any whitespace-tolerant match in `content`, unique or
+/// not; a literal match still exists when several lines match.
+pub(super) fn whitespace_tolerant_match_exists(content: &str, target: &str) -> bool {
+    tolerant_match(content, target, "", false).is_some()
+}
+
+/// The 1-based lines every whitespace-tolerant match of `target` starts on, in file
+/// order and at most `limit` of them; empty when there is none. A file that spells
+/// the target with other spacing twice is ambiguous, not missing it.
+pub(super) fn tolerant_match_lines(content: &str, target: &str, limit: usize) -> Vec<usize> {
+    let (needle, needle_breaks) = fold(target.trim());
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let (haystack, offsets, haystack_breaks) = fold_with_offsets(content);
+    haystack
+        .match_indices(&needle)
+        .filter(|(found, _)| {
+            haystack_breaks[*found..*found + needle.len()]
+                .iter()
+                .zip(&needle_breaks)
+                .all(|(h, n)| h == n)
+        })
+        .map(|(found, _)| content[..offsets[found] as usize].matches('\n').count() + 1)
+        .take(limit)
+        .collect()
+}
+
+/// Whitespace-tolerant match of a copied first line at byte zero; later duplicates
+/// do not make it ambiguous because the copied marker identifies line 1.
+pub(super) fn whitespace_tolerant_match_first_line(
+    content: &str,
+    target: &str,
+    replacement: &str,
+) -> Option<(usize, usize, String)> {
+    let found = tolerant_match(content, target, replacement, false)?;
+    (found.0 == 0).then_some(found)
+}
+
+fn tolerant_match(
+    content: &str,
+    target: &str,
+    replacement: &str,
+    unique: bool,
+) -> Option<(usize, usize, String)> {
+    let (needle, needle_breaks) = fold(target.trim());
     if needle.is_empty() {
         return None;
     }
     // Normalized copy of the file; `offsets[i]` is the byte of `content` behind its byte i.
-    let mut haystack = String::with_capacity(content.len());
-    let mut offsets = Vec::with_capacity(content.len());
-    let mut pending = false;
-    for (offset, c) in content.char_indices() {
-        if c.is_whitespace() {
-            if pending {
-                continue;
-            }
-            pending = true;
-            haystack.push(' ');
-            offsets.push(offset as u32);
-        } else {
-            pending = false;
-            haystack.push(c);
-            offsets.extend((0..c.len_utf8()).map(|i| (offset + i) as u32));
-        }
-    }
-    let mut hits = haystack.match_indices(&needle);
+    let (haystack, offsets, haystack_breaks) = fold_with_offsets(content);
+    // A space that stands for a line break on one side must on the other too: a
+    // single-line target never spans two lines, a multi-line one never collapses.
+    let mut hits = haystack.match_indices(&needle).filter(|(found, _)| {
+        haystack_breaks[*found..*found + needle.len()]
+            .iter()
+            .zip(&needle_breaks)
+            .all(|(h, n)| h == n)
+    });
     let (found, _) = hits.next()?;
-    if hits.next().is_some() {
+    if unique && hits.next().is_some() {
         return None;
     }
     let mut start = offsets[found] as usize;
@@ -533,6 +791,21 @@ impl Tools {
         })
     }
 
+    /// The workspace spelling of a file header written with Windows separators, when
+    /// that is all it is: `src\main.rs` names `src/main.rs`. A drive letter, UNC host,
+    /// alternate data stream, parent step or empty segment keeps the path as written,
+    /// so the validation in [`Self::plan_patch`] refuses it rather than naming another file.
+    fn patch_path(path: &str) -> Option<&str> {
+        let plain_components = path
+            .split(['/', '\\'])
+            .all(|s| !matches!(s, "" | "." | ".."));
+        (path.contains('\\')
+            && plain_components
+            && !path.contains(':')
+            && !path.starts_with(['/', '\\']))
+        .then_some(path)
+    }
+
     fn plan_patch<'a>(&self, patch: &'a str) -> Result<Vec<Change<'a>>> {
         if patch.len() > WRITE_LIMIT || patch.contains('\0') {
             return Err("invalid or oversized patch".into());
@@ -547,6 +820,13 @@ impl Tools {
         let mut total = 0;
         while let Some((&header, tail)) = body.split_first() {
             let (kind, path) = header.split_once(": ").ok_or("invalid file header")?;
+            if let Some(rewritten) = Self::patch_path(path) {
+                return Err(format!(
+                    "patch path uses backslashes; write \"{}\" with forward slashes",
+                    rewritten.replace('\\', "/")
+                )
+                .into());
+            }
             if path.starts_with('@')
                 || path.contains(['\\', ':'])
                 || path.split('/').any(|s| matches!(s, "" | "." | ".."))
@@ -809,6 +1089,206 @@ mod tests {
     }
 
     #[test]
+    fn fs_p1_048_patch_matches_first_line_and_preserves_bom() {
+        let root = Root::new();
+        let tools = root.tools();
+        fs::write(root.0.join("bom"), "\u{feff}first\nold\nlast\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: bom\n@@\n-first\n+begin\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(root.0.join("bom")).unwrap(),
+            b"\xEF\xBB\xBFbegin\nold\nlast\n"
+        );
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: bom\n@@\n begin\n-old\n+new\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(root.0.join("bom")).unwrap(),
+            b"\xEF\xBB\xBFbegin\nnew\nlast\n"
+        );
+        // A hunk copied from read_file carries the BOM on line 1; it still matches
+        // and the file keeps exactly one BOM.
+        fs::write(root.0.join("bom2"), "\u{feff}first\nold\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: bom2\n@@\n-\u{feff}first\n+begin\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(root.0.join("bom2")).unwrap(),
+            b"\xEF\xBB\xBFbegin\nold\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_literal_bom_line_two_patch() {
+        let root = Root::new();
+        let tools = root.tools();
+        fs::write(root.0.join("literal"), "\u{feff}header\n\u{feff}needle\nneedle\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: literal\n@@\n-\u{feff}needle\n+\u{feff}found\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(root.0.join("literal")).unwrap(),
+            b"\xEF\xBB\xBFheader\n\xEF\xBB\xBFfound\nneedle\n"
+        );
+        fs::write(root.0.join("insert"), "\u{feff}header\nsecond\nthird\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: insert\n@@\n header\n-second\n+\u{feff}second\n third\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(root.0.join("insert")).unwrap(),
+            b"\xEF\xBB\xBFheader\n\xEF\xBB\xBFsecond\nthird\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_patch_ambiguity() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("ambiguous");
+        let original = "\u{feff}needle\n\u{feff}needle\n";
+        fs::write(&path, original).unwrap();
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: ambiguous\n@@\n-\u{feff}needle\n+changed\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("context"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // Context line 1 disambiguates the literal second line.
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: ambiguous\n@@\n needle\n-\u{feff}needle\n+\u{feff}second\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}needle\n\u{feff}second\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_patch_positions() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("positions");
+        fs::write(&path, "\u{feff}header\nneedle\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: positions\n@@\n-header\n+title\n@@\n-needle\n+\u{feff}literal\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"\xEF\xBB\xBFtitle\n\xEF\xBB\xBFliteral\n"
+        );
+        let append = root.0.join("append");
+        fs::write(&append, "\u{feff}header\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: append\n@@\n-header\n+title\n@@\n+\u{feff}appended\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(&append).unwrap(),
+            b"\xEF\xBB\xBFtitle\n\xEF\xBB\xBFappended\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_delete_header_context_bom() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("delete-context");
+        fs::write(&path, "\u{feff}header\n\u{feff}keep\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: delete-context\n@@\n-header\n \u{feff}keep\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"\xEF\xBB\xBF\xEF\xBB\xBFkeep\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_patch_ambiguity_line3() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("ambiguous-line3");
+        let original = "\u{feff}needle\nneedle\n\u{feff}needle\n";
+        fs::write(&path, original).unwrap();
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: ambiguous-line3\n@@\n-\u{feff}needle\n+changed\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("context"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn fs_p1_048_return_patch_tolerant_first_line_bom() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("tolerant-bom");
+        fs::write(&path, "\u{feff}a  b\na  b\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: tolerant-bom\n@@\n-\u{feff}a b\n+\u{feff}a b!\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}a b!\na  b\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_patch_multiple_tolerant_literal_bom() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("multiple-tolerant");
+        let original = "\u{feff}a  b\n\u{feff}a   b\n\u{feff}a    b\n";
+        fs::write(&path, original).unwrap();
+        let patch = "*** Begin Patch\n*** Update File: multiple-tolerant\n@@\n-\u{feff}a b\n+\u{feff}a b!\n*** End Patch";
+        let error = tools.apply_patch(patch).unwrap_err().to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("context"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        // Without literal U+FEFF alternatives, the copied BOM still matches line 1.
+        fs::write(&path, "\u{feff}a  b\nother\n").unwrap();
+        tools.apply_patch(patch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}a b!\nother\n"
+        );
+    }
+
+    #[test]
+    fn fs_p1_048_return_patch_addition_before_context_bom() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("addition-context");
+        let original = "\u{feff}first\n\u{feff}first\n";
+        fs::write(&path, original).unwrap();
+        let ambiguous = "*** Begin Patch\n*** Update File: addition-context\n@@\n+new\n \u{feff}first\n*** End Patch";
+        let error = tools.apply_patch(ambiguous).unwrap_err().to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("context"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        // Ordinary context after an addition is inserted before line 1.
+        fs::write(&path, "\u{feff}first\nsecond\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: addition-context\n@@\n+new\n first\n*** End Patch")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}new\nfirst\nsecond\n"
+        );
+        // A copied BOM on the first old line is found after leading additions too.
+        fs::write(&path, "\u{feff}first\nsecond\n").unwrap();
+        tools
+            .apply_patch(ambiguous)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}new\nfirst\nsecond\n"
+        );
+    }
+
+    #[test]
     fn validation_leaves_no_files_or_directories() {
         let root = Root::new();
         fs::write(root.0.join("a"), "same\nsame\n").unwrap();
@@ -976,5 +1456,210 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\nx\nb\nx\nc\n");
+    }
+
+    #[test]
+    fn tolerant_hunk_keeps_the_context_that_follows_a_removed_line() {
+        // Hunks written with other whitespace than the file holds, so the tolerant match
+        // applies them. A removed line still takes up one line of the match: it must not
+        // come back, and the context after it must keep its own line of the file.
+        for (file, hunk, expected) in [
+            // A replacement; the closing brace after it survives.
+            (
+                "fn main() {\n    run(1);\n    finish();\n}\n",
+                "@@\n   run(1);\n-  finish();\n+  done();\n }\n",
+                "fn main() {\n    run(1);\n    done();\n}\n",
+            ),
+            // A deletion alone.
+            (
+                "fn main() {\n    run(1);\n    finish();\n}\n",
+                "@@\n   run(1);\n-  finish();\n }\n",
+                "fn main() {\n    run(1);\n}\n",
+            ),
+            // The removed line comes first.
+            (
+                "a {\n    x();\n    y();\n}\n",
+                "@@\n-  x();\n+  z();\n   y();\n }\n",
+                "a {\n    z();\n    y();\n}\n",
+            ),
+            // Several removed lines in a row.
+            (
+                "a {\n    keep();\n    drop1();\n    drop2();\n}\n",
+                "@@\n   keep();\n-  drop1();\n-  drop2();\n+  added();\n }\n",
+                "a {\n    keep();\n    added();\n}\n",
+            ),
+            // Removed lines separated by context.
+            (
+                "a {\n    a();\n    b();\n    c();\n    d();\n    e();\n}\n",
+                "@@\n   a();\n-  b();\n   c();\n-  d();\n   e();\n }\n",
+                "a {\n    a();\n    c();\n    e();\n}\n",
+            ),
+            // A method body; the brace closing the outer block survives. The added line
+            // takes the indentation shift the tolerant match gives added lines.
+            (
+                "impl A {\n    fn one(&self) {\n        self.two();\n    }\n}\n",
+                "@@\n   fn one(&self) {\n-    self.two();\n+    self.three();\n   }\n }\n",
+                "impl A {\n    fn one(&self) {\n      self.three();\n    }\n}\n",
+            ),
+            // CRLF line endings.
+            (
+                "fn main() {\r\n    run(1);\r\n    finish();\r\n}\r\n",
+                "@@\n   run(1);\n-  finish();\n+  done();\n }\n",
+                "fn main() {\r\n    run(1);\r\n    done();\r\n}\r\n",
+            ),
+            // The context after the removed line keeps the file's tabs.
+            (
+                "a {\n\tx();\n\told();\n\ty();\n}\n",
+                "@@\n   x();\n-  old();\n+  new();\n   y();\n }\n",
+                "a {\n\tx();\n\tnew();\n\ty();\n}\n",
+            ),
+            // A match in the middle of the file; all else stays as it was.
+            (
+                "use x;\n\nfn a() {\n    one();\n    two();\n}\n\nfn b() {\n    three();\n}\n",
+                "@@\n   one();\n-  two();\n }\n",
+                "use x;\n\nfn a() {\n    one();\n}\n\nfn b() {\n    three();\n}\n",
+            ),
+        ] {
+            let hunks = hunk.lines().collect::<Vec<_>>();
+            let (got, tolerant) = update(file, &hunks).unwrap_or_else(|e| panic!("{hunk}: {e}"));
+            assert!(tolerant, "{hunk}");
+            assert_eq!(got, expected, "{hunk}");
+        }
+    }
+
+    #[test]
+    fn tolerant_removal_leaves_the_file_whole_and_still_reports_the_match() {
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("a");
+        fs::write(&path, "fn main() {\n    run(1);\n    finish();\n}\n").unwrap();
+        let message = tools
+            .apply_patch(
+                "*** Begin Patch\n*** Update File: a\n@@\n   run(1);\n-  finish();\n+  done();\n }\n*** End Patch",
+            )
+            .unwrap();
+        assert!(message.contains("Patch applied to 1 file(s)."), "{message}");
+        assert!(message.contains("已按空白容错匹配"), "{message}");
+        assert!(message.contains(": a"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fn main() {\n    run(1);\n    done();\n}\n"
+        );
+        // The hunk after a tolerant one is matched below it, against the untouched tail.
+        fs::write(
+            &path,
+            "fn a() {\n    run(1);\n    finish();\n}\n\nfn b() {\n    run(2);\n}\n",
+        )
+        .unwrap();
+        let message = tools
+            .apply_patch(
+                "*** Begin Patch\n*** Update File: a\n@@\n   run(1);\n-  finish();\n+  done();\n }\n@@\n     run(2);\n+    later();\n }\n*** End Patch",
+            )
+            .unwrap();
+        assert!(message.contains("已按空白容错匹配"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fn a() {\n    run(1);\n    done();\n}\n\nfn b() {\n    run(2);\n    later();\n}\n"
+        );
+    }
+
+    #[test]
+    fn tri32_trailing_blank_line_survives_without_a_final_newline() {
+        // (file, hunk, expected)
+        for (file, hunk, expected) in [
+            // The reported case: the blank line before the removed last line stays.
+            ("a\n\nb", "@@\n-b", "a\n\n"),
+            ("a\r\n\r\nb", "@@\n-b", "a\r\n\r\n"),
+            ("a\n\n\n\nb", "@@\n-b", "a\n\n\n\n"),
+            // Deleting everything leaves an empty file, with or without a final newline.
+            ("a\n\nb", "@@\n-a\n-\n-b", ""),
+            ("a\n\nb\n", "@@\n-a\n-\n-b", ""),
+            // A non-empty last line keeps the file's missing final newline.
+            ("a\n\nb", "@@\n-\n-b", "a"),
+            // A file with a final newline keeps exactly one after its blank line.
+            ("a\n\nb\n", "@@\n-b", "a\n\n"),
+        ] {
+            let hunks = hunk.lines().collect::<Vec<_>>();
+            let (got, _) = update(file, &hunks).unwrap_or_else(|e| panic!("{hunk:?}: {e}"));
+            assert_eq!(got, expected, "{hunk:?}");
+        }
+        let root = Root::new();
+        let path = root.0.join("a");
+        fs::write(&path, "a\n\nb").unwrap();
+        root.tools()
+            .apply_patch("*** Begin Patch\n*** Update File: a\n@@\n-b\n*** End Patch")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\n\n");
+    }
+
+    #[test]
+    fn fs_p2_g4_c01_2_no_cross_line_match() {
+        // A one-line target never matches across a line break, so the whitespace-tolerant
+        // path cannot join two lines of the file into one replacement.
+        assert!(whitespace_tolerant_match("fn a() { return x; }", "fn a() { return x; }", "").is_some());
+        assert!(
+            whitespace_tolerant_match("fn a() {\n    return x;\n}", "fn a() { return x; }", "").is_none(),
+            "a single-line target must not span lines"
+        );
+        assert!(
+            whitespace_tolerant_match("let a = 1; let b = 2;", "let a = 1;\nlet b = 2;", "").is_none(),
+            "a two-line target must not collapse onto one"
+        );
+        assert!(
+            whitespace_tolerant_match("let a = 1;\r\n    let b = 2;", "let a = 1;\nlet b = 2;", "").is_some(),
+            "CRLF against LF is still whitespace"
+        );
+        assert!(
+            whitespace_tolerant_match("fn a() {\n    return x;\n}", "fn a() {\n    return x;\n}", "").is_some(),
+            "a multi-line target still matches the same lines"
+        );
+        // Through the tool: the only tolerant spellings sit on two different lines each.
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("cross");
+        fs::write(&path, "fn a() {\n    x();\n}\nfn b() {\n    x();\n}\n").unwrap();
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: cross\n@@\n-fn a() { x(); }\n+fn a() {}\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("found 0 times"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fn a() {\n    x();\n}\nfn b() {\n    x();\n}\n");
+    }
+
+    #[test]
+    fn fs_p2_g4_c01_3_backslash_patch_paths() {
+        let root = Root::new();
+        let tools = root.tools();
+        // A model writing Windows separators is told the forward-slash spelling, and
+        // no file literally named with a backslash appears.
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Add File: src\\win.rs\n+fn main() {}\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(r#"write "src/win.rs""#), "{error}");
+        assert!(!root.0.join("src").join("win.rs").exists());
+        assert!(!root.0.join(r"src\win.rs").exists());
+        // A backslash path that would leave the workspace or name a drive is refused as
+        // invalid, never rewritten into something that resolves elsewhere.
+        for bad in [r"..\escape", r"C:\windows\system32\evil.dll", r"\\server\share\x", r"dir\\x", r"dir\.\x"] {
+            let error = tools
+                .apply_patch(&format!("*** Begin Patch\n*** Add File: {bad}\n+x\n*** End Patch"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid") || error.contains("backslashes"), "{bad}: {error}");
+        }
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0, "nothing was created");
+        // Backslashes in the hunk body are content and stay as written.
+        let path = root.0.join("code.rs");
+        fs::write(&path, "let re = \"a\\\\d\";\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: code.rs\n@@\n-let re = \"a\\\\d\";\n+let re = \"b\\\\d\";\n*** End Patch")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "let re = \"b\\\\d\";\n");
+        assert_eq!(
+            Tools::patch_targets("*** Begin Patch\n*** Add File: src\\win.rs\n+x\n*** End Patch").collect::<Vec<_>>(),
+            [r"src\win.rs"],
+            "the permission check sees the path as written"
+        );
     }
 }

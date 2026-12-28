@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-mod outputs;
+pub(crate) mod outputs;
 pub(crate) use outputs::redact_output;
 
 const APPLICATION_ID: i64 = 0x4c594f4e;
@@ -26,7 +26,10 @@ pub struct Revision {
     journal: Arc<std::sync::OnceLock<std::fs::File>>,
 }
 
+// A permit follows each record through commit even if its caller is cancelled.
+const MAX_COMPLETIONS: usize = 256;
 struct Completion {
+    _permit: tokio::sync::OwnedSemaphorePermit,
     row: i64,
     status: &'static str,
     bytes: usize,
@@ -100,6 +103,7 @@ pub(crate) struct ImportedSession {
 #[derive(Clone)]
 pub struct Store {
     completions: Arc<Mutex<Vec<Completion>>>,
+    completion_slots: Arc<tokio::sync::Semaphore>,
     db: Arc<Mutex<Connection>>,
     audit: Arc<Mutex<Option<(std::fs::File, String)>>>,
     cwd: Arc<String>,
@@ -151,7 +155,8 @@ fn hot_journal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool 
     matches!(
         error.downcast_ref::<rusqlite::Error>(),
         Some(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+            if matches!(error.extended_code, rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                | rusqlite::ffi::SQLITE_READONLY_RECOVERY)
     )
 }
 
@@ -272,6 +277,7 @@ impl Store {
             db: Arc::new(Mutex::new(db)),
             audit: Arc::default(),
             completions: Arc::default(),
+            completion_slots: Arc::new(tokio::sync::Semaphore::new(MAX_COMPLETIONS)),
             cwd: Arc::new(cwd.to_owned()),
         })
     }
@@ -297,6 +303,27 @@ impl Store {
         let dir = crate::platform::strict_private_dir(&self.dirfd, "execution-audit", writer.is_none())?;
         #[cfg(windows)]
         let dir = self.dirfd.child_or_create("execution-audit")?;
+        // A retried terminal audit must be idempotent even when its record
+        // checkpoint failed after the first commit. No task data in file names.
+        if event["stage"] == "background_final" && event["origin"] == "recovery" {
+            use sha2::{Digest, Sha256};
+            let identity = |e: &Value| serde_json::json!([
+                e["session"], e["task_id"], e["started_at"], e["finished_at"], e["status"], e["exit_code"]
+            ]);
+            let digest = Sha256::digest(identity(&event).to_string().as_bytes());
+            let name = format!("recovery-{digest:x}.jsonl");
+            if let Some((file, _)) = dir.open_file(&name)? {
+                use std::io::Read;
+                crate::platform::same_private_file(&dir, &name, &file)?;
+                let existing: Value = serde_json::from_reader(file.take(16 * 1024))?;
+                if existing["stage"] != "background_final" || existing["origin"] != "recovery"
+                    || identity(&existing) != identity(&event) {
+                    return Err("conflicting recovery audit".into());
+                }
+                return Ok(());
+            }
+            return dir.stage(&line, None)?.publish(name.as_ref(), false);
+        }
         let (file, name) = match writer.as_mut() {
             Some(opened) => opened,
             None => {
@@ -315,6 +342,14 @@ impl Store {
         Ok(())
     }
 
+    /// [`Self::audit`] off the async worker: the append is followed by an fsync, and a
+    /// slow disk must not hold a reactor thread (FS-P1-037). Every async caller uses this.
+    pub(crate) async fn audit_async(&self, event: Value) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.audit(&event)).await?
+    }
+
+    /// The store below `path`, for tools that pin their working directory.
     pub fn in_directory(&self, path: &Path) -> Result<Self> {
         Ok(Self {
             cwd: Arc::new(
@@ -327,32 +362,37 @@ impl Store {
         })
     }
 
-    fn prompt_cache_path(&self, id: &str) -> Option<PathBuf> {
+    fn prompt_cache_name(id: &str) -> Option<String> {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return None;
         }
-        let dir = self.directory.join("prompt_cache");
-        Some(dir.join(format!("{id}.txt")))
+        Some(format!("{id}.txt"))
     }
 
     pub async fn get_system_prompt(&self, id: &str) -> Option<String> {
-        let path = self.prompt_cache_path(id)?;
-        tokio::task::spawn_blocking(move || std::fs::read_to_string(path).ok())
-            .await
-            .ok()
-            .flatten()
+        let name = Self::prompt_cache_name(id)?;
+        let root = self.dirfd.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir = prompt_cache_dir(&root, false).ok()?;
+            let (mut file, _) = dir.open_file(&name).ok()??;
+            let mut prompt = String::new();
+            std::io::Read::read_to_string(&mut file, &mut prompt).ok()?;
+            Some(prompt)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn set_system_prompt(&self, id: &str, prompt: &str) {
-        let Some(path) = self.prompt_cache_path(id) else {
+        let Some(name) = Self::prompt_cache_name(id) else {
             return;
         };
         let prompt = prompt.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&path, prompt);
+        let root = self.dirfd.clone();
+        let _ = tokio::task::spawn_blocking(move || -> Result<()> {
+            let dir = prompt_cache_dir(&root, true)?;
+            dir.write(&name, prompt.as_bytes(), private())
         })
         .await;
     }
@@ -375,6 +415,7 @@ impl Store {
 
     pub async fn fork(&self, id: &str, title: &str) -> Result<String> {
         let (id, title) = (id.to_owned(), title.to_owned());
+        let root = self.dirfd.clone();
         self.blocking(move |db, cwd| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             require_session(&tx, &id, cwd)?;
@@ -388,20 +429,59 @@ impl Store {
                 "INSERT INTO messages SELECT ?1,seq,data FROM messages WHERE session_id=?2",
                 params![new, id],
             )?;
+            let mut spills = BTreeSet::new();
+            {
+                let mut q = tx.prepare("SELECT data FROM messages WHERE session_id=?1")?;
+                for row in q.query_map([&new], |row| row.get::<_, String>(0))? {
+                    let msg: Value = serde_json::from_str(&row?)?;
+                    if msg["role"] == "tool"
+                        && let Some(line) = msg["content"].as_str().and_then(|s| s.lines().last())
+                        && let Ok(footer) = serde_json::from_str::<Value>(line)
+                        && footer["spilled"] == true && footer["anchor_lines"].is_array()
+                        && let Some(output) = footer["output_id"].as_str()
+                    {
+                        spills.insert(output.to_owned());
+                    }
+                }
+            }
+            outputs::fork_spills(&root, &id, &new, &spills)?;
+            if let Some(name) = Self::prompt_cache_name(&id) {
+                match prompt_cache_dir(&root, false) {
+                    Ok(cache) => {
+                        if let Some((mut input, _)) = cache.open_file(name)? {
+                            cache.stage_with(private(), |output| {
+                                std::io::copy(&mut input, output)?;
+                                Ok(())
+                            })?.publish(format!("{new}.txt").as_ref(), false)?;
+                        }
+                    }
+                    Err(e) if matches!(refusal(e.as_ref()), Some(Refusal::Missing)) => (),
+                    Err(e) => return Err(e),
+                }
+            }
             tx.commit()?;
             Ok(new)
         })
         .await
     }
 
+    #[cfg(test)]
     pub async fn undo(&self, id: &str) -> Result<()> {
-        self.move_turn(id, false).await
+        self.move_turn(id, false, |_, commit| commit()).await
     }
+    #[cfg(test)]
     pub async fn redo(&self, id: &str) -> Result<()> {
-        self.move_turn(id, true).await
+        self.move_turn(id, true, |_, commit| commit()).await
     }
 
-    async fn move_turn(&self, id: &str, redo: bool) -> Result<()> {
+    // Keep the immediate transaction open through file restoration. A failed restore
+    // drops the transaction, without issuing a compensating move against newer data.
+    pub(crate) async fn move_turn<T: Send + 'static>(
+        &self,
+        id: &str,
+        redo: bool,
+        restore: impl FnOnce(&str, Box<dyn FnOnce() -> Result<()> + '_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let id = id.to_owned();
         self.blocking(move |db, cwd| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -413,11 +493,13 @@ impl Store {
                 "DELETE FROM redo WHERE id=?1 AND revision!=(SELECT updated FROM sessions WHERE id=?1)",
                 [&id],
             )?;
+            // Legacy transcripts have no turn marker. New synthetic prompts explicitly opt out.
             if redo {
                 let end: Option<i64> = tx.query_row(
                     "SELECT min(seq) FROM redo WHERE id=?1
                      AND seq>(SELECT min(seq) FROM redo WHERE id=?1)
-                     AND json_extract(data,'$.role')='user'",
+                     AND json_extract(data,'$.role')='user'
+                     AND coalesce(json_extract(data,'$.lyon_user_turn'),1)=1",
                     [&id], |r| r.get(0),
                 )?;
                 let end = end.unwrap_or(i64::MAX);
@@ -431,7 +513,8 @@ impl Store {
                 tx.execute("DELETE FROM redo WHERE id=?1 AND seq<?2", params![id,end])?;
             } else {
                 let start: Option<i64> = tx.query_row(
-                    "SELECT max(seq) FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='user'",
+                    "SELECT max(seq) FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='user'
+                     AND coalesce(json_extract(data,'$.lyon_user_turn'),1)=1",
                     [&id], |r| r.get(0),
                 )?;
                 let start = start.ok_or("没有可撤销的对话")?;
@@ -443,8 +526,7 @@ impl Store {
             }
             tx.execute("UPDATE sessions SET updated=(SELECT max(updated)+1 FROM sessions) WHERE id=?1", [&id])?;
             tx.execute("UPDATE redo SET revision=(SELECT updated FROM sessions WHERE id=?1) WHERE id=?1", [&id])?;
-            tx.commit()?;
-            Ok(())
+            restore(&id, Box::new(move || Ok(tx.commit()?)))
         }).await
     }
 
@@ -589,10 +671,16 @@ impl Store {
     }
 
     pub async fn context(&self, id: &str) -> Result<(usize, Vec<Value>)> {
-        let (revision, messages) = self.snapshot(id).await?;
+        let (revision, mut messages) = self.snapshot(id).await?;
+        for message in &mut messages {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("lyon_user_turn");
+            }
+        }
         Ok((revision.count, messages))
     }
 
+    // Compaction needs the turn boundary until it has selected real user prompts.
     pub async fn snapshot(&self, id: &str) -> Result<(Revision, Vec<Value>)> {
         self.read(id, true).await
     }
@@ -675,10 +763,11 @@ impl Store {
         };
         // Coalesce concurrent completions waiting for the same connection. Starts and
         // audit writes remain synchronous; never acknowledge a result before commit.
+        let permit = self.completion_slots.clone().acquire_owned().await?;
         let (done, wait) = tokio::sync::oneshot::channel();
         {
             let mut queue = self.completions.lock().unwrap();
-            queue.push(Completion { row, status, bytes, _journal: revision.journal.clone(), done });
+            queue.push(Completion { _permit: permit, row, status, bytes, _journal: revision.journal.clone(), done });
             if queue.len() == 1 {
                 let store = self.clone();
                 tokio::task::spawn_blocking(move || store.flush_completions());
@@ -918,6 +1007,27 @@ fn private() -> Option<std::fs::Permissions> {
     }
 }
 
+/// The `prompt_cache` directory below the store directory: created or tightened private
+/// to the current user where there are modes, and reached without following a link.
+fn prompt_cache_dir(root: &Dir, create: bool) -> Result<Dir> {
+    #[cfg(unix)]
+    {
+        if create {
+            root.create_private("prompt_cache")
+        } else {
+            root.child("prompt_cache")
+        }
+    }
+    #[cfg(windows)]
+    {
+        if create {
+            root.child_or_create("prompt_cache")
+        } else {
+            root.child("prompt_cache")
+        }
+    }
+}
+
 /// `pinned.json` below the store directory, read without following links. Only a regular
 /// file of at most 64 KiB holding a JSON array of strings counts; everything else is no
 /// pins, so a listing never fails because of it. Only an unexpected I/O error fails.
@@ -1008,7 +1118,7 @@ fn initialize(path: &Path) -> Result<()> {
         drop(db);
         // Published under the final name only when nothing is there yet, so a store
         // another process created meanwhile is never replaced.
-        crate::platform::publish_new(&temporary, path)
+        publish_new(&temporary, path)
     })();
     let cleanup = std::fs::remove_file(&temporary);
     result?;
@@ -1017,6 +1127,84 @@ fn initialize(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `temporary` under `path`, and nothing already there is ever replaced. The first
+/// choice is `renameat2(RENAME_NOREPLACE)`; a kernel or filesystem without it answers
+/// ENOSYS or EINVAL (overlayfs, older kernels, some FUSE), and then the second name
+/// is made with `link(2)`, which refuses an existing target exactly as NOREPLACE does,
+/// followed by removing the temporary name (HM-SBX-P0-4). No path ever falls back to
+/// a plain rename.
+#[cfg(unix)]
+fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
+    match crate::platform::publish_new(temporary, path) {
+        Err(error) if rename_unsupported(&*error) => link_fallback(temporary, path),
+        other => other,
+    }
+}
+
+/// `renameat2` is not in play here, so the platform's own publication is final.
+#[cfg(not(unix))]
+fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
+    crate::platform::publish_new(temporary, path)
+}
+
+/// The name `temporary` already carries the finished content; `link(2)` gives it a
+/// second name, `path`, only when nothing has that name, and the temporary name is
+/// then dropped. An existing `path` is left exactly as it is, as NOREPLACE would.
+fn link_fallback(temporary: &Path, path: &Path) -> Result<()> {
+    match std::fs::hard_link(temporary, path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    match std::fs::remove_file(temporary) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Whether `error` is the kernel saying `renameat2(RENAME_NOREPLACE)` is not available.
+/// The boxed error may wrap the raw `rustix::Errno` or its `io::Error` form; both are read.
+#[cfg(unix)]
+fn rename_unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
+    fn unsupported(kind: i32) -> bool {
+        kind == libc::ENOSYS || kind == libc::EINVAL
+    }
+    if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+        return unsupported(errno.raw_os_error());
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        if let Some(code) = io.raw_os_error() {
+            return unsupported(code);
+        }
+    }
+    // A boxed errno travels as `io::Error`'s custom payload (`From<Errno>`), which is
+    // reached through `get_ref`, not `source()`.
+    if let Some(io) = error.downcast_ref::<std::io::Error>()
+        && let Some(inner) = io.get_ref()
+    {
+        return errno_code(&*inner).is_some_and(unsupported);
+    }
+    let mut source = error.source();
+    while let Some(inner) = source {
+        if errno_code(inner).is_some_and(unsupported) {
+            return true;
+        }
+        source = inner.source();
+    }
+    false
+}
+
+/// The OS code of `error` when it is an errno or a raw `io::Error`.
+#[cfg(unix)]
+fn errno_code(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+        return Some(errno.raw_os_error());
+    }
+    error.downcast_ref::<std::io::Error>().and_then(|io| io.raw_os_error())
 }
 
 fn require_session(db: &Connection, id: &str, cwd: &str) -> Result<()> {
@@ -1031,10 +1219,96 @@ fn require_session(db: &Connection, id: &str, cwd: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HM-SBX-P0-4: a kernel or filesystem without `renameat2(RENAME_NOREPLACE)`
+    /// (ENOSYS on old kernels, EINVAL on overlayfs and some FUSE) still publishes a
+    /// store safely: the second name is made with `link(2)`, an existing target is
+    /// never replaced, and no path is ever a plain rename.
+    #[test]
+    fn hm_sbx_p0_4_store_rename_fallback() {
+        // The two errnos that mean "renameat2 is not available here" are recognised
+        // however the error is boxed; everything else is a real failure.
+        #[cfg(unix)]
+        for errno in [rustix::io::Errno::NOSYS, rustix::io::Errno::INVAL] {
+            let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(errno);
+            assert!(rename_unsupported(&*boxed), "{errno:?}");
+            // A wrapper around the raw errno is read through its source chain.
+            let wrapped: Box<dyn std::error::Error + Send + Sync> =
+                Box::new(std::io::Error::new(std::io::ErrorKind::Other, boxed));
+            assert!(rename_unsupported(&*wrapped), "{errno:?}");
+            // An `io::Error` carrying the raw code (what the libc backend produces) too.
+            let raw: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::from_raw_os_error(errno.raw_os_error()));
+            assert!(rename_unsupported(&*raw), "{errno:?}");
+        }
+        #[cfg(unix)]
+        for errno in [rustix::io::Errno::EXIST, rustix::io::Errno::PERM, rustix::io::Errno::NOENT] {
+            let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(errno);
+            assert!(!rename_unsupported(&*boxed), "{errno:?}");
+        }
+        #[cfg(unix)]
+        {
+            let plain: Box<dyn std::error::Error + Send + Sync> = "not an errno".into();
+            assert!(!rename_unsupported(&*plain));
+        }
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-p0-4-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let temporary = dir.join("pinned.json.tmp");
+        let path = dir.join("pinned.json");
+        std::fs::write(&temporary, b"{\"new\":1}").unwrap();
+        link_fallback(&temporary, &path).unwrap();
+        assert!(!temporary.exists(), "the temporary name is dropped");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":1}");
+
+        // A target another process created meanwhile is kept byte for byte.
+        std::fs::write(&temporary, b"{\"new\":2}").unwrap();
+        link_fallback(&temporary, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":1}");
+        assert!(!temporary.exists());
+
+        // The full publication path agrees with NOREPLACE on this filesystem too.
+        std::fs::write(&temporary, b"{\"new\":3}").unwrap();
+        publish_new(&temporary, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":1}");
+        let fresh = dir.join("fresh.json");
+        std::fs::remove_file(&temporary).unwrap();
+        publish_new(&temporary, &fresh).unwrap_err();
+        assert!(!fresh.exists(), "a missing temporary publishes nothing");
+        std::fs::write(&temporary, b"{\"fresh\":true}").unwrap();
+        publish_new(&temporary, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"{\"fresh\":true}");
+        // A successful NOREPLACE rename consumes the temporary name; the non-Unix
+        // link publication leaves it for the caller's cleanup.
+        #[cfg(unix)]
+        assert!(!temporary.exists(), "a first publication consumes the temporary name");
+        let _ = std::fs::remove_file(&temporary);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use serde_json::json;
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
+    #[test]
+    fn short_output_masks_multiple_fields_including_exact_boundary56() -> Result<()> {
+        let tmp = Temp::new();
+        let store = Store::open(&tmp.db())?;
+        let line = "Authorization: Bearer fakeAlpha56\npassword=\"fakeBeta56 tail56\"\ntoken=fakeGamma56\n";
+        for n in [line.len(), 16383, 16384, 16385] {
+            let raw = format!("{line}{}", "a".repeat(n-line.len()));
+            let clean = store.summarize_output("fixture", &raw);
+            for marker in ["fakeAlpha56", "fakeBeta56", "tail56", "fakeGamma56"] {
+                assert!(!clean.contains(marker), "{n}: {marker}");
+            }
+            if n <= 16384 { assert_eq!(clean.matches("[REDACTED]").count(), 3); }
+        }
+        Ok(())
+    }
+
     #[test]
     fn r43_output_boundaries_redaction_anchors_and_pages() -> Result<()> {
         let tmp = Temp::new();
@@ -1218,6 +1492,20 @@ mod tests {
         Ok((temp, store))
     }
 
+    #[test]
+    fn hot_journal_only_retries_recoverable_readonly_errors() {
+        use rusqlite::ffi::*;
+        for (code, expected) in [
+            (SQLITE_READONLY_RECOVERY, true),
+            (SQLITE_READONLY_ROLLBACK, true),
+            (SQLITE_READONLY, false),
+            (SQLITE_READONLY_CANTLOCK, false),
+        ] {
+            let error = rusqlite::Error::SqliteFailure(Error::new(code), None);
+            assert_eq!(hot_journal(&error), expected, "code {code}");
+        }
+    }
+
     /// A rollback-journal writer that dies mid-transaction leaves a hot journal behind;
     /// the next Lyon to open the store rolls it back instead of refusing to start.
     #[test]
@@ -1311,6 +1599,32 @@ mod tests {
             std::fs::remove_file(&linked).unwrap();
         }
         drop(Store::open(&path)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_spills_and_prompt_restart56() -> Result<()> {
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        let id = store.create("source").await?;
+        store.set_system_prompt(&id, "pinned").await;
+        let content = store.summarize_output(&id, &"line56\n".repeat(300));
+        store.append(&id, 0, &[json!({"role":"tool","content":content})]).await?;
+        store.summarize_output(&id, &"not committed\n".repeat(300));
+        let (a,b) = tokio::join!(store.fork(&id,"one"),store.fork(&id,"two"));
+        let (a,b) = (a?,b?);
+        assert_ne!(a,b);
+        store.set_system_prompt(&id,"changed").await;
+        std::fs::remove_file(temp.0.join("tool-outputs").join(&id).join("out-1.log"))?;
+        assert!(store.fork(&id,"broken").await.is_err());
+        drop(store);
+        let reopened = Store::open(&temp.db())?;
+        assert_eq!(reopened.list().await?.len(),3);
+        for fork in [a,b] {
+            assert_eq!(reopened.get_system_prompt(&fork).await.as_deref(),Some("pinned"));
+            assert!(reopened.read_tool_output(&fork,r#"{"output_id":"out-1","offset_line":250}"#)?.contains("L250: line56"));
+            assert!(reopened.read_tool_output(&fork,r#"{"output_id":"out-2"}"#).is_err());
+        }
         Ok(())
     }
 
@@ -1420,6 +1734,54 @@ mod tests {
         assert!(b.load(&id).await.is_err());
         assert!(b.append(&id, 0, &[json!({"role":"user"})]).await.is_err());
         assert!(a.load(&id).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_queue_backpressure56() -> Result<()> {
+        let tmp = Temp::new();
+        let store = Store::open(&tmp.db())?;
+        let id = store.create("queue").await?;
+        let (revision, _) = store.snapshot(&id).await?;
+        let row = store.start_tool(&revision, &id, "call", "fixture", 0).await?;
+        let all = store.completion_slots.clone().acquire_many_owned(MAX_COMPLETIONS as u32).await?;
+        assert!(tokio::time::timeout(Duration::from_millis(20),
+            store.finish_tool(&revision, row, ToolStatus::Succeeded, 20)).await.is_err());
+        assert!(store.completions.lock().unwrap().is_empty());
+        drop(all);
+        store.finish_tool(&revision, row, ToolStatus::Succeeded, 20).await?;
+        assert!(store.finish_tool(&revision, row + 1, ToolStatus::Succeeded, 20).await.is_err());
+        let released = tokio::time::timeout(Duration::from_secs(1),
+            store.completion_slots.clone().acquire_many_owned(MAX_COMPLETIONS as u32)).await??;
+        drop(released);
+        assert_eq!(store.completion_slots.available_permits(), MAX_COMPLETIONS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_commit_probe56() -> Result<()> {
+        use std::io::Write;
+        let tmp = Temp::new();
+        let folder = std::env::var_os("LYON_TEST_WAL56").map(PathBuf::from).unwrap_or_else(|| tmp.0.clone());
+        let path = folder.join("probe.sqlite");
+        assert!(!path.exists());
+        let store = Store::open(&path)?;
+        let id = store.create("probe").await?;
+        let (revision, _) = store.snapshot(&id).await?;
+        let width: usize = std::env::var("LYON_TEST_WIDTH").unwrap_or_else(|_| "16".into()).parse()?;
+        assert!(matches!(width, 1 | 16));
+        for offset in (0..256).step_by(width) {
+            let mut rows = Vec::new();
+            for i in offset..offset + width {
+                rows.push(store.start_tool(&revision, &id, &format!("w{i}"), "fixture", 0).await?);
+            }
+            let start = std::time::Instant::now();
+            let results = futures_util::future::join_all(rows.into_iter().map(|row|
+                store.finish_tool(&revision, row, ToolStatus::Succeeded, 42))).await;
+            for result in results { result?; }
+            println!("ACK56 {} {}", offset + width, start.elapsed().as_nanos());
+            std::io::stdout().flush()?;
+        }
         Ok(())
     }
 
@@ -1746,6 +2108,92 @@ mod tests {
         std::fs::remove_dir(&file)?;
         store.set_pinned("missing", false)?;
         assert!(!file.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn system_prompt_cache_is_private_atomic_and_never_follows_links() -> Result<()> {
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        assert_eq!(store.get_system_prompt("missing").await, None);
+        store.set_system_prompt("abc", "first prompt").await;
+        assert_eq!(
+            store.get_system_prompt("abc").await.as_deref(),
+            Some("first prompt")
+        );
+        store.set_system_prompt("../escape", "not allowed").await;
+        assert_eq!(store.get_system_prompt("../escape").await, None);
+        assert!(!temp.0.join("escape.txt").exists());
+
+        let root = temp.0.join("prompt_cache");
+        let file = root.join("abc.txt");
+        // The replacement publishes a new file instead of rewriting the old one in place:
+        // a link taken to the old content keeps it.
+        let old = temp.0.join("old-prompt");
+        std::fs::hard_link(&file, &old)?;
+        store.set_system_prompt("abc", "second prompt").await;
+        assert_eq!(
+            store.get_system_prompt("abc").await.as_deref(),
+            Some("second prompt")
+        );
+        assert_eq!(std::fs::read_to_string(&file)?, "second prompt");
+        assert_eq!(
+            std::fs::read_to_string(&old)?,
+            "first prompt",
+            "the old file was replaced, not overwritten in place"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file)?.permissions().mode() & 0o777,
+                0o600,
+                "the cache file is private to its owner"
+            );
+            assert_eq!(
+                std::fs::metadata(&root)?.permissions().mode() & 0o777,
+                0o700,
+                "the cache directory is private to its owner"
+            );
+
+            // A symlink left in the cache is replaced, never written through; a read does
+            // not follow it either.
+            let victim = temp.0.join("victim");
+            std::fs::write(&victim, "do not touch")?;
+            let linked = root.join("linked.txt");
+            std::os::unix::fs::symlink(&victim, &linked)?;
+            assert_eq!(store.get_system_prompt("linked").await, None);
+            store.set_system_prompt("linked", "safe").await;
+            assert_eq!(std::fs::read_to_string(&victim)?, "do not touch");
+            assert_eq!(std::fs::read_to_string(&linked)?, "safe");
+            assert_eq!(
+                std::fs::metadata(&linked)?.permissions().mode() & 0o777,
+                0o600
+            );
+
+            // A cache directory and file left readable by an older version are tightened
+            // by the next write.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+            assert_eq!(
+                store.get_system_prompt("abc").await.as_deref(),
+                Some("second prompt")
+            );
+            store.set_system_prompt("abc", "third prompt").await;
+            assert_eq!(
+                std::fs::metadata(&root)?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&file)?.permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                store.get_system_prompt("abc").await.as_deref(),
+                Some("third prompt")
+            );
+        }
         Ok(())
     }
 

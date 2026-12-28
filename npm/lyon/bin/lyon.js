@@ -5,7 +5,7 @@
 //   3. optional platform package @king-ly01/lyon-<platform>
 //   4. a clear error telling the user how to install offline.
 'use strict';
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -52,9 +52,20 @@ function resolve() {
 if (require.main === module) {
   let bin;
   try { bin = resolve(); } catch (error) { process.stderr.write(`${error.message}\n`); process.exit(1); }
-  const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
-  if (result.error) { process.stderr.write(`lyon: ${result.error.message}\n`); process.exit(1); }
-  process.exit(result.status ?? (result.signal ? 1 : 0));
+  const child = spawn(bin, process.argv.slice(2), { stdio: 'inherit' });
+  const handlers = new Map();
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    const forward = () => { if (child.exitCode === null && child.signalCode === null) child.kill(signal); };
+    handlers.set(signal, forward);
+    process.on(signal, forward);
+  }
+  child.once('error', error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });
+  child.once('close', (code, signal) => {
+    for (const [sig, forward] of handlers) process.removeListener(sig, forward);
+    if (signal && process.platform !== 'win32') process.kill(process.pid, signal);
+    else process.exitCode = code ?? 1;
+  });
+
 }
 
 module.exports = { detect, candidates, resolve };

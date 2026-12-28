@@ -31,7 +31,9 @@ pub(crate) fn protected(tools: &Tools, path: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim_end_matches([' ', '.']);
-    if ![FILE, super::FILE, "trusted.json", "auto-approve"]
+    // Project MCP discovery also reads this file directly at a workspace root.
+    if name.eq_ignore_ascii_case(".mcp.json") { return true; }
+    if ![FILE, super::FILE, "trusted.json", "auto-approve", "mcp.json", "hooks.json"]
         .iter()
         .any(|file| name.eq_ignore_ascii_case(file))
     {
@@ -574,6 +576,21 @@ mod tests {
         project: Option<(&[(&str, &[&str])], bool)>,
     ) -> Option<Level> {
         call("shell", command).strictest(&files(global, project))
+    }
+
+    #[test]
+    fn active_configuration_is_not_an_ordinary_edit() {
+        let root = Dir::new("settings");
+        let sub = root.0.join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        let tools = Tools::from_absolute(root.0.clone(), true, false).unwrap().with_dir(&sub).unwrap();
+        for path in [".mcp.json", ".lyon/mcp.json", ".lyon/hooks.json", "@nested/.mcp.json",
+                     "@nested/.lyon/HOOKS.JSON", ".lyon/mcp.json.", ".lyon/permissions.json"] {
+            assert!(protected(&tools, path), "{path}");
+        }
+        for path in ["docs/mcp.json", "examples/hooks.json", ".lyon/notes.md", ".mcp.json.example"] {
+            assert!(!protected(&tools, path), "{path}");
+        }
     }
 
     #[test]

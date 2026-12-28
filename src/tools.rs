@@ -237,12 +237,57 @@ impl Matcher {
     }
 }
 
+struct DesktopCancelGuard {
+    cancel: crate::desktop::DesktopCancel,
+}
+
+impl Drop for DesktopCancelGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn run_desktop_job<T>(
+    cancel: crate::desktop::DesktopCancel,
+    job: impl FnOnce(crate::desktop::DesktopCancel) -> crate::Result<T>,
+) -> crate::Result<T> {
+    cancel.check()?;
+    job(cancel)
+}
+
+async fn run_desktop_blocking<T>(
+    job: impl FnOnce(crate::desktop::DesktopCancel) -> crate::Result<T> + Send + 'static,
+) -> crate::Result<T>
+where
+    T: Send + 'static,
+{
+    let cancel = crate::desktop::DesktopCancel::new();
+    let guard = DesktopCancelGuard {
+        cancel: cancel.clone(),
+    };
+    let outcome = tokio::task::spawn_blocking(move || run_desktop_job(cancel, job)).await?;
+    drop(guard);
+    outcome
+}
+
 impl Tools {
     pub(crate) fn for_agent(root: &Path, shell: bool) -> crate::Result<Self> {
         Ok(Self {
             linked_agent: true,
             ..Self::new(root, true, shell)?
         })
+    }
+    /// A verifier-style child: read plus a permitted shell, never write, web or MCP.
+    /// The engine only builds this once the parent approved the child's shell, so the
+    /// session's own `--allow-shell` flag must not silently take it away again.
+    pub(crate) fn with_read_and_shell(&self) -> Self {
+        Self {
+            linked_agent: true,
+            write: false,
+            shell: true,
+            web: false,
+            ..self.clone()
+        }
     }
     pub(crate) fn authorized(&self) -> Self {
         Self {
@@ -365,9 +410,11 @@ impl Tools {
     pub(crate) fn root_entries(&self) -> std::io::Result<Vec<(String, bool)>> {
         let mut entries = Vec::new();
         for name in self.root.entry_names()? {
-            let name = name.to_string_lossy().into_owned();
-            let is_dir = self.root.child(&name).is_ok();
-            entries.push((name, is_dir));
+            #[cfg(unix)]
+            let is_dir = self.root.child_os(&name).is_ok();
+            #[cfg(windows)]
+            let is_dir = self.root.child(&name.to_string_lossy()).is_ok();
+            entries.push((platform::printable_name(&name), is_dir));
         }
         Ok(entries)
     }
@@ -375,6 +422,13 @@ impl Tools {
     pub fn with_sandbox(mut self, policy: SandboxPolicy) -> Self {
         self.sandbox = policy;
         self
+    }
+
+    /// The policy every shell built by this `Tools` runs under, including a one-shot
+    /// unsandboxed grant. A caller that starts a process from it must confine the
+    /// process to this policy and never to one recomputed from the session.
+    pub(crate) fn sandbox(&self) -> SandboxPolicy {
+        self.sandbox
     }
 
     pub fn with_web(mut self, web: bool) -> Self {
@@ -442,7 +496,7 @@ impl Tools {
             specs.push((
                 "web_fetch",
                 "Fetch a public HTTPS page and return its visible text; HTML is stripped to text. Intranet, loopback, private and link-local addresses are refused. Optional max_chars from 1000 to 32768 (default 8000).",
-                json!({"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32768}}),
+                json!({"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32768,"default":WEB_DEFAULT_CHARS}}),
                 json!(["url"]),
             ));
             specs.push((
@@ -460,7 +514,7 @@ impl Tools {
             ));
         }
         if self.write {
-            specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space.",json!({"patch":{"type":"string"}}),json!(["patch"])));
+            specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space. Each resulting file is limited to 1 MiB.",json!({"patch":{"type":"string"}}),json!(["patch"])));
             specs.push(("office_create", "Write native Office: docx title, sections [{type: heading|paragraph|callout,text,level?},{type:bullets,items},{type:table,headers,rows}]; xlsx sheets [{name,rows}] (strings starting with = are formulas); pptx slides [{title,subtitle?,bullets?,table?:{headers,rows},notes?}].",
                 json!({"path":{"type":"string"},"format":{"type":"string","enum":["docx","xlsx","pptx"]},"title":{"type":"string"},"sections":{"type":"array","items":{"type":"object"}},"sheets":{"type":"array","items":{"type":"object"}},"slides":{"type":"array","items":{"type":"object"}}}),json!(["path","format"])));
             specs.push((
@@ -471,7 +525,7 @@ impl Tools {
             ));
             specs.push((
                 "edit_file",
-                "Replace text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. A target that is unique once whitespace is normalized is applied anyway and the result says so; otherwise the error quotes the closest passages with line numbers and what differs. Optional start_line/end_line (1-based, inclusive; end_line defaults to start_line) replace those whole lines with replacement instead of searching, so target may be left out; with target, the range must hold exactly that text. A line range cannot be combined with edits. Permissions are kept.",
+                "Replace text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. A target that is unique once whitespace is normalized is applied anyway and the result says so; otherwise the error quotes the closest passages with line numbers and what differs. Optional start_line/end_line (1-based, inclusive; end_line defaults to start_line) replace those whole lines with replacement instead of searching, so target may be left out; with target, the range must hold exactly that text. A line range cannot be combined with edits. Permissions are kept. The resulting file is limited to 1 MiB.",
                 json!({"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"replacement":{"type":"string"}},"required":["target","replacement"],"additionalProperties":false}},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
             ));
@@ -485,6 +539,37 @@ impl Tools {
                 "shell",
                 &shell_description,
                 json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30}}),
+                json!(["command"]),
+            ));
+            specs.push((
+                "desktop_windows",
+                "List visible desktop windows (index, process, title, active state) across Windows/macOS/Linux.",
+                json!({}),
+                json!([]),
+            ));
+            specs.push((
+                "desktop_observe",
+                "Observe current desktop state with change-gated SHA-256 frame hashing (active window, visible windows, UI summary, optional screenshot path).",
+                json!({"include_image":{"type":"boolean","default":false}}),
+                json!([]),
+            ));
+            specs.push((
+                "desktop_act",
+                "Execute a desktop reflex/control action through Lyon AutoSafe risk gate. Safe actions (page_down, page_up, zoom_in, zoom_out, reload, next_tab, prev_tab, back, find, focus, open_app, save_note) run immediately; sensitive actions require confirmed=true.",
+                json!({
+                    "action": {"type": "string"},
+                    "target": {"type": "string"},
+                    "confirmed": {"type": "boolean", "default": false}
+                }),
+                json!(["action"]),
+            ));
+            specs.push((
+                "desktop_reflex",
+                "Execute a natural-language desktop reflex command (e.g. '下一页', '切到 Chrome', '记一下 ...', '看看屏幕') through Lyon AutoSafe risk gate.",
+                json!({
+                    "command": {"type": "string"},
+                    "confirmed": {"type": "boolean", "default": false}
+                }),
                 json!(["command"]),
             ));
         }
@@ -505,7 +590,7 @@ impl Tools {
         let allowed = match name {
             "read_file" | "view_image" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
             "office_create" | "write_file" | "edit_file" | "apply_patch" => self.write,
-            "shell" => self.shell,
+            "shell" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => self.shell,
             "web_fetch" | "web_search" | "browser" => self.web,
             _ => return Err("unknown tool".into()),
         };
@@ -523,6 +608,49 @@ impl Tools {
         }
         if name == "browser" {
             return Ok((self.browser_call(&args).await?, Vec::new()));
+        }
+        if matches!(
+            name,
+            "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex"
+        ) {
+            let name = name.to_owned();
+            let args = args.clone();
+            let out = run_desktop_blocking(move |cancel| -> crate::Result<String> {
+                match name.as_str() {
+                    "desktop_windows" => {
+                        cancel.check()?;
+                        let wins = crate::desktop::list_windows_cancellable(&cancel);
+                        cancel.check()?;
+                        Ok(serde_json::to_string_pretty(&wins)?)
+                    }
+                    "desktop_observe" => {
+                        let include_img = args["include_image"].as_bool().unwrap_or(false);
+                        let obs = crate::desktop::observe_screen_cancellable(include_img, &cancel);
+                        cancel.check()?;
+                        Ok(serde_json::to_string_pretty(&obs)?)
+                    }
+                    "desktop_act" | "desktop_action" => {
+                        let action = args["action"].as_str().unwrap_or("");
+                        let target = args["target"].as_str().unwrap_or("");
+                        let confirmed = args["confirmed"].as_bool().unwrap_or(false);
+                        let out = crate::desktop::run_tool_action_cancellable(
+                            action, target, confirmed, &cancel,
+                        )?;
+                        Ok(serde_json::to_string_pretty(&out)?)
+                    }
+                    "desktop_reflex" => {
+                        let command = args["command"].as_str().unwrap_or("");
+                        let confirmed = args["confirmed"].as_bool().unwrap_or(false);
+                        let out = crate::desktop::run_reflex_command_cancellable(
+                            command, confirmed, &cancel,
+                        )?;
+                        Ok(serde_json::to_string_pretty(&out)?)
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .await?;
+            return Ok((out, Vec::new()));
         }
         if name == "shell" {
             let _permit = SHELL_SLOTS.acquire().await?;
@@ -561,32 +689,34 @@ impl Tools {
         Ok(format!("{prefix}{joined}"))
     }
 
-    /// Restores a file to `content` (`Some(bytes)` writes it atomically; `None` removes it).
-    pub fn apply_file_state(&self, path: &str, content: Option<&[u8]>) -> crate::Result<()> {
-        match content {
-            Some(bytes) => {
-                let (dir, name) = self.parent(path, true, false)?;
-                let _lock = dir.lock()?;
-                let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
-                dir.write(&name, bytes, default_workspace_file_mode(mode))?;
-            }
-            None => {
-                let (dir, name) = match self.parent(path, false, false) {
-                    Ok(pair) => pair,
-                    Err(e)
-                        if platform::refusal(e.as_ref()) == Some(platform::Refusal::Missing) =>
-                    {
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                };
-                let _lock = dir.lock()?;
-                if let Err(e) = dir.remove(&name)
-                    && platform::refusal(e.as_ref()) != Some(platform::Refusal::Missing)
-                {
-                    return Err(e);
-                }
-            }
+    // Undo and redo only own bytes observed at the checkpoint. Compare under
+    // the same directory lock used for replacement, including on partial retry.
+    pub(crate) fn restore_file_state(
+        &self, path: &str, expected: Option<&[u8]>, target: Option<&[u8]>, retry_absent: bool,
+    ) -> crate::Result<()> {
+        let (dir, name) = match self.parent(path, target.is_some() && (expected.is_none() || retry_absent), false) {
+            Ok(pair) => pair,
+            Err(e) if target.is_none() && platform::refusal(e.as_ref()) == Some(platform::Refusal::Missing) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let _lock = dir.lock()?;
+        let mut mode = None;
+        let current = if let Some((file, old_mode)) = dir.open_file(&name)? {
+            mode = Some(old_mode);
+            let limit = expected.map_or(0, |x| x.len()).max(target.map_or(0, |x| x.len()));
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut data)?;
+            Some(data)
+        } else {
+            None
+        };
+        if current.as_deref() == target { return Ok(()); }
+        if current.as_deref() != expected && !(retry_absent && current.is_none()) {
+            return Err(format!("文件已在外部修改，未覆盖：{path}").into());
+        }
+        match target {
+            Some(bytes) => dir.write(&name, bytes, default_workspace_file_mode(mode))?,
+            None => dir.remove(&name)?,
         }
         Ok(())
     }
@@ -773,8 +903,16 @@ impl Tools {
                 let (before, mode) = match dir.open_file(&name)? {
                     Some((file, mode)) => {
                         let (bytes, over) = read_up_to(&file, WRITE_LIMIT)?;
-                        let before = if over { None } else { Some(bytes) };
-                        (before, Some(mode))
+                        // An existing file too large to capture cannot be undone: refusing
+                        // keeps it, where overwriting with no preimage would make undo delete it.
+                        if over {
+                            return Err(format!(
+                                "refusing to overwrite existing file larger than {} MiB without undo preimage",
+                                WRITE_LIMIT / (1024 * 1024)
+                            )
+                            .into());
+                        }
+                        (Some(bytes), Some(mode))
                     }
                     None => (None, None),
                 };
@@ -816,6 +954,9 @@ impl Tools {
                 let mut names = Vec::new();
                 let mut bytes = 2;
                 for name in dir.entry_names()? {
+                    #[cfg(unix)]
+                    let name = platform::printable_name(&name);
+                    #[cfg(windows)]
                     let name = name.to_string_lossy().into_owned();
                     bytes += serde_json::to_string(&name)?.len() + 1;
                     if bytes > OUTPUT_LIMIT {
@@ -883,37 +1024,133 @@ impl Tools {
         }
         let before = bytes.clone();
         let mut content = String::from_utf8(bytes)?;
+        // A UTF-8 BOM belongs to the file, not to line 1: match and edit the body,
+        // then put the same BOM back before writing.
+        let bom = content.starts_with('\u{feff}');
+        if bom {
+            content.remove(0);
+        }
         let message = match args.get("start_line").and_then(Value::as_u64) {
             // A line range replaces those lines outright; `target`, when given, only verifies them.
             Some(start) => {
                 let end = args.get("end_line").and_then(Value::as_u64).unwrap_or(start);
-                let target = args.get("target").and_then(Value::as_str);
-                let replacement = args["replacement"].as_str().unwrap();
+                let at_start = start == 1;
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(|text| without_copied_bom(text, bom, at_start));
+                let replacement = without_copied_bom(
+                    args["replacement"].as_str().unwrap(),
+                    bom,
+                    at_start,
+                );
                 edit_lines(&mut content, start, end, target, replacement)?
             }
             None => {
                 let mut notes = Vec::new();
-                for (index, &(target, replacement)) in edits.iter().enumerate() {
-                    let first = content.find(target);
-                    let span = match first {
-                        Some(offset) if offset == content.rfind(target).unwrap() => {
-                            Some(offset..offset + target.len())
+                for (index, &(original_target, original_replacement)) in edits.iter().enumerate() {
+                    // Restrict a copied-BOM reading to byte zero before considering
+                    // uniqueness: the marker belongs to the first line only.
+                    let stripped = match bom {
+                        true => original_target
+                            .strip_prefix('\u{feff}')
+                            .filter(|text| !text.is_empty()),
+                        false => None,
+                    };
+                    let literal_first = content.find(original_target);
+                    let copied_exact = stripped.filter(|text| content.starts_with(text));
+                    let copied_tolerant = match stripped {
+                        Some(text) if copied_exact.is_none() => {
+                            patch::whitespace_tolerant_match_first_line(
+                                &content,
+                                text,
+                                original_replacement,
+                            )
                         }
-                        None => match patch::whitespace_tolerant_match(&content, target, replacement) {
+                        _ => None,
+                    };
+                    let literal_tolerant = match literal_first {
+                        None => patch::whitespace_tolerant_match(
+                            &content,
+                            original_target,
+                            original_replacement,
+                        ),
+                        Some(_) => None,
+                    };
+                    let literal = literal_first.is_some()
+                        || patch::whitespace_tolerant_match_exists(&content, original_target);
+                    let copied = copied_exact.is_some() || copied_tolerant.is_some();
+                    if literal && copied {
+                        return Err(ambiguous_bom(index, original_target).into());
+                    }
+                    let exact = match copied_exact {
+                        Some(text) => Some(0..text.len()),
+                        None => match literal_first {
+                            Some(offset) if offset == content.rfind(original_target).unwrap() => {
+                                Some(offset..offset + original_target.len())
+                            }
+                            Some(_) => {
+                                return Err(no_match(
+                                    &content,
+                                    index,
+                                    original_target,
+                                    literal_first,
+                                )
+                                .into());
+                            }
+                            None => None,
+                        },
+                    };
+                    match exact {
+                        Some(span) => {
+                            let replacement = without_copied_bom(
+                                original_replacement,
+                                bom,
+                                span.start == 0,
+                            );
+                            // A CRLF file keeps its line endings: the replacement's newlines
+                            // are the file's, as the tolerant and line-range paths already do.
+                            let replacement = with_file_newlines(&content, replacement);
+                            content.replace_range(span, &replacement);
+                        }
+                        None => match literal_tolerant {
                             Some((start, end, adjusted)) => {
+                                let adjusted = match bom && start == 0 {
+                                    true => adjusted
+                                        .strip_prefix('\u{feff}')
+                                        .unwrap_or(&adjusted)
+                                        .to_owned(),
+                                    false => adjusted,
+                                };
                                 content.replace_range(start..end, &adjusted);
                                 notes.push(format!(
                                     "edit {} 已按空白容错匹配 (matched after whitespace normalization)",
                                     index + 1
                                 ));
-                                None
                             }
-                            None => return Err(no_match(&content, index, target, None).into()),
+                            None => match copied_tolerant {
+                                Some((start, end, adjusted)) => {
+                                    let adjusted = match bom && start == 0 {
+                                        true => adjusted
+                                            .strip_prefix('\u{feff}')
+                                            .unwrap_or(&adjusted)
+                                            .to_owned(),
+                                        false => adjusted,
+                                    };
+                                    content.replace_range(start..end, &adjusted);
+                                    notes.push(format!(
+                                        "edit {} 已按空白容错匹配 (matched after whitespace normalization)",
+                                        index + 1
+                                    ));
+                                }
+                                None => {
+                                    return Err(
+                                        no_match(&content, index, original_target, literal_first)
+                                            .into(),
+                                    );
+                                }
+                            },
                         },
-                        Some(_) => return Err(no_match(&content, index, target, first).into()),
-                    };
-                    if let Some(span) = span {
-                        content.replace_range(span, replacement);
                     }
                     if content.len() > WRITE_LIMIT {
                         return Err("file exceeds write limit".into());
@@ -925,6 +1162,12 @@ impl Tools {
                 }
             }
         };
+        if bom {
+            content.insert(0, '\u{feff}');
+        }
+        if content.len() > WRITE_LIMIT {
+            return Err("file exceeds write limit".into());
+        }
         dir.write(name, content.as_bytes(), Some(mode))?;
         Ok((message, before, content.into_bytes()))
     }
@@ -1203,6 +1446,13 @@ impl Tools {
                     // the system takes no files. The profile's own `env` and `tmpdir` follow.
                     platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
                 }
+                // LYON-PSTACK-144: the nested-dispatch marker is the one variable beyond the
+                // basics that a shell child inherits, always as the constant `1`, so a
+                // nested dispatcher's guard (`if os.getenv('LYON_PSTACK_CHILD')`) sees it
+                // through `shell`, `background_run` and the warm pool worker alike.
+                if let Some(marker) = nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
+                    cmd.env("LYON_PSTACK_CHILD", marker);
+                }
                 if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
                     for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
                 }
@@ -1215,7 +1465,7 @@ impl Tools {
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
         let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         #[cfg(unix)]
-        if self.sandbox == SandboxPolicy::Off && shell_pool::eligible(command) {
+        if self.pools_shell() && shell_pool::eligible(command) {
             let (out, err, code) = tokio::time::timeout(timeout, shell_pool::run(self, command, limit))
                 .await.map_err(|_| ShellTimeout)??;
             return self.shell_result(limit, out, err, Some(code));
@@ -1223,8 +1473,49 @@ impl Tools {
         self.run_cold_shell(command, timeout, limit).await
     }
 
+    /// Whether a command may run in the warm shell pool. A delegated child's shell runs
+    /// unsandboxed but is followed by the per-command descendant cleanup of the cold path
+    /// (`run_cold_shell`), and a pooled worker outlives the command, so it must never
+    /// serve one: the child's background processes would escape that cleanup.
+    #[cfg(unix)]
+    fn pools_shell(&self) -> bool {
+        !self.linked_agent && self.sandbox == SandboxPolicy::Off
+    }
+
     async fn run_cold_shell(&self, command: &str, timeout: Duration, limit: usize) -> crate::Result<String> {
         use std::process::Stdio;
+        #[cfg(unix)]
+        struct Cutoff<R> {
+            inner: R,
+            exit: Option<std::pin::Pin<Box<tokio::sync::oneshot::Receiver<()>>>>,
+            grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        }
+        #[cfg(unix)]
+        impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Cutoff<R> {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                use std::future::Future;
+                use std::task::Poll;
+                let this = self.get_mut();
+                let mut exit_now = false;
+                if let Some(exit) = this.exit.as_mut() {
+                    exit_now = exit.as_mut().poll(cx).is_ready();
+                }
+                if exit_now {
+                    this.exit = None;
+                    this.grace = Some(Box::pin(tokio::time::sleep(Duration::from_millis(200))));
+                }
+                if let Some(grace) = this.grace.as_mut()
+                    && grace.as_mut().poll(cx).is_ready()
+                {
+                    return Poll::Ready(Ok(()));
+                }
+                tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut this.inner), cx, buf)
+            }
+        }
         let mut command = self.shell_command(command)?;
         command
             .stdin(Stdio::null())
@@ -1236,17 +1527,28 @@ impl Tools {
         let mut group = platform::Group::of(&child).ok_or("missing child PID")?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
+        #[cfg(unix)]
+        let (exit_out, exit_out_rx) = tokio::sync::oneshot::channel::<()>();
+        #[cfg(unix)]
+        let (exit_err, exit_err_rx) = tokio::sync::oneshot::channel::<()>();
         #[cfg(windows)]
         let (exited, exit) = tokio::sync::watch::channel(());
-        let (stdout, stderr, status) = tokio::time::timeout(timeout, async {
+        let (stdout, stderr, status) = {
             let wait = async {
-                let status = child.wait().await?;
+                let status = tokio::time::timeout(timeout, child.wait())
+                    .await
+                    .map_err(|_| ShellTimeout)??;
                 #[cfg(windows)]
                 {
                     if !status.success() {
                         group.kill();
                     }
                     drop(exited);
+                }
+                #[cfg(unix)]
+                {
+                    let _ = exit_out.send(());
+                    let _ = exit_err.send(());
                 }
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status)
             };
@@ -1256,12 +1558,19 @@ impl Tools {
                 drain_bounded_read(limit, File::from(stderr.into_owned_handle()?), exit),
             );
             #[cfg(unix)]
-            let pipes = (drain_bounded_read(limit, stdout, None), drain_bounded_read(limit, stderr, None));
-            tokio::try_join!(pipes.0, pipes.1, wait)
-        })
-        .await
-        .map_err(|_| ShellTimeout)??;
-        if status.success() {
+            let pipes = {
+                let stdout = Cutoff { inner: stdout, exit: Some(Box::pin(exit_out_rx)), grace: None };
+                let stderr = Cutoff { inner: stderr, exit: Some(Box::pin(exit_err_rx)), grace: None };
+                (
+                    drain_bounded_read(limit, stdout, None),
+                    drain_bounded_read(limit, stderr, None),
+                )
+            };
+            tokio::try_join!(pipes.0, pipes.1, wait)?
+        };
+        if status.success() && !self.linked_agent {
+            // Interactive use lets detached GUI apps outlive the command. A delegated worker
+            // is short-lived itself: its guard stays armed so no descendant outlives it.
             group.disarm()?;
         }
         self.shell_result(limit, stdout, stderr, status.code())
@@ -1276,6 +1585,15 @@ impl Tools {
         }
         Ok(value.to_string())
     }
+}
+
+/// LYON-PSTACK-144: what a shell child gets for the nested-dispatch marker
+/// `LYON_PSTACK_CHILD`: the constant `1` when this process carries a nonempty marker —
+/// whatever its own value, which is never copied into a child — and nothing when it is
+/// unset or empty, so absent stays absent. A nested dispatcher's guard treats any nonempty
+/// value as "already inside a child", and so does this.
+fn nested_marker(value: Option<&OsStr>) -> Option<&'static OsStr> {
+    value.is_some_and(|value| !value.is_empty()).then_some(OsStr::new("1"))
 }
 
 /// Whether `open_file` refused the entry: nothing to visit, and no failure of the search.
@@ -1652,9 +1970,16 @@ fn numbered_lines(file: File, start: u64, end: u64, spill: bool) -> crate::Resul
             if at_start {
                 write!(output, "{number}: ")?;
             }
+            if chunk[..length].contains(&0) { return Err("binary file is not text".into()); }
             if spill && output.len() + length > SPILL_LIMIT {
                 output.extend_from_slice(&chunk[..length]);
-                return Ok(String::from_utf8_lossy(&output).into_owned());
+                // A buffer boundary can split a code point. Reject malformed bytes
+                // in the prefix, truncating only a genuinely unfinished suffix.
+                if let Err(error) = std::str::from_utf8(&output) {
+                    if error.error_len().is_some() { return Err(error.into()); }
+                    output.truncate(error.valid_up_to());
+                }
+                return Ok(String::from_utf8(output)?);
             }
             if !spill && output.len() + length > FILE_LIMIT {
                 return Err("file exceeds output limit".into());
@@ -1700,7 +2025,13 @@ fn read_whole(mut file: File) -> crate::Result<String> {
     let (mut total, mut listed, mut scanned) = (0usize, 0usize, 0usize);
     let complete = loop {
         line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
+        let mut limited = std::io::Read::take(&mut reader, (OUTLINE_SCAN + 1 - scanned) as u64);
+        let read = limited.read_until(b'\n', &mut line)?;
+        if line.contains(&0) { return Err("binary file is not text".into()); }
+        if scanned + read > OUTLINE_SCAN && !line.ends_with(b"\n") {
+            if total <= OUTLINE_LINES { return Err("file exceeds output limit".into()); }
+            break false;
+        }
         if read == 0 {
             break true;
         }
@@ -1894,6 +2225,13 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
             ],
         ),
         "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
+        "desktop_windows" => (&[], &[]),
+        "desktop_observe" => (&[], &[("include_image", Kind::Flag)]),
+        "desktop_act" => (
+            &["action"],
+            &[("target", Kind::Text), ("confirmed", Kind::Flag)],
+        ),
+        "desktop_reflex" => (&["command"], &[("confirmed", Kind::Flag)]),
         "apply_patch" => (&["patch"], &[]),
         "load_skill" => (&["name"], &[]),
         "web_search" => (&["query"], &[("max_results", Kind::Line)]),
@@ -2315,12 +2653,19 @@ impl Tools {
                     .unwrap_or("screenshot.png");
                 // Query the live page, not a model-supplied asset list. Return only a
                 // boolean, never resource URLs (which may contain signed parameters).
-                let resources = self.browser.eval(r#"(() => {
+                let resource_state = self.browser.eval(r#"(() => {
                     const test = /(?:fixture|mock|test[-_]?floor|test[-_]?scene|harness|sandbox|placeholder|\/tests?\/|debug=)/i;
                     const visual = /\.(?:png|jpe?g|webp|gif|svg|avif|glb|gltf|ktx2?)$/i;
                     const auxiliary = /\.(?:woff2?|atlas|css)$/i;
+                    // A failed resource lookup is not proof of a self-contained page.
+                    const local = (location.protocol === 'file:' && !location.hostname) ||
+                        ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+                    const entries = performance.getEntriesByType('resource');
+                    if (local && !test.test(location.href) && entries.every(r => r.name.startsWith('data:') || r.name.startsWith('blob:')) &&
+                        !document.querySelector('iframe,object,embed,link[href],script[src]') &&
+                        Array.from(document.images).every(i => i.complete && i.naturalWidth > 0 && /^(data|blob):/.test(i.currentSrc))) return 2;
                     let loaded = false;
-                    for (const r of performance.getEntriesByType('resource')) {
+                    for (const r of entries) {
                         const path = r.name.split(/[?#]/, 1)[0];
                         const isVisual = visual.test(path);
                         if (!isVisual && !auxiliary.test(path)) continue;
@@ -2330,7 +2675,9 @@ impl Tools {
                     }
                     return loaded && !test.test(location.href) && Array.from(document.images).every(i =>
                         !i.getClientRects().length || (i.complete && i.naturalWidth > 0 && i.naturalHeight > 0));
-                })()"#).await.is_ok_and(|s| s == "true");
+                })()"#).await.unwrap_or_default();
+                let resources = resource_state == "true";
+                let inline = resource_state == "2";
                 let png = self.browser.screenshot_png().await?;
                 let bytes = png.len();
                 let (dir, name) = self.parent(path, true, false)?;
@@ -2339,7 +2686,7 @@ impl Tools {
                 dir.write(&name, &png, mode)?;
                 use sha2::{Digest, Sha256};
                 let digest = Sha256::digest(&png);
-                Ok(format!("Screenshot saved to {path} ({bytes} bytes) production={resources} sha256={digest:x}"))
+                Ok(format!("Screenshot saved to {path} ({bytes} bytes) inline={inline} production={resources} sha256={digest:x}"))
             }
             _ => Err("browser: unknown action".into()),
         }
@@ -2555,11 +2902,13 @@ async fn web_body(response: reqwest::Response) -> crate::Result<Vec<u8>> {
 /// The tag that starts at `<`: its name, whether it closes (`</`), and the index just past
 /// its `>` (the whole input when the `>` is missing). A quoted attribute value may hold `<`
 /// and `>`. The name runs to the first byte that is neither a letter, a digit, `-` nor `_`,
-/// so `</script-foo>` and `<script_widget>` are not the `script` element.
+/// so `</script-foo>` and `<script_widget>` are not the `script` element. `delimited` records
+/// whether that byte is whitespace, `/` or `>`; callers matching a name must require it.
 struct Tag<'a> {
     name: &'a str,
     closing: bool,
     end: usize,
+    delimited: bool,
 }
 
 /// `tail` must start with `<`; `None` when this `<` is literal text (`a < b`).
@@ -2592,16 +2941,32 @@ fn tag_at(tail: &str) -> Option<Tag<'_>> {
             }
         })
         .map_or(bytes.len(), |at| start + at + 1);
+    let delimited = bytes
+        .get(name_end)
+        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
     Some(Tag {
         name: &tail[start..name_end],
         closing,
         end,
+        delimited,
     })
+}
+
+/// Where a comment starting at `<!--` ends: just past its `-->`, or past the `>` of an empty
+/// comment closed abruptly (`<!-->` or `<!--->`); the whole input when it never closes.
+/// `None` when `html` does not start with `<!--`.
+fn comment_end(html: &str) -> Option<&str> {
+    let rest = html.strip_prefix("<!--")?;
+    if let Some(after) = rest.strip_prefix("->").or_else(|| rest.strip_prefix('>')) {
+        return Some(after);
+    }
+    Some(rest.find("-->").map_or("", |end| &rest[end + 3..]))
 }
 
 /// Where a `<script>` or `<style>` block ends given the input after its opening tag: just
 /// past the `>` of its own end tag (`</name` followed by whitespace, `/` or `>`), the whole
-/// input when the `>` is missing, or `None` when the block is never closed. The name is
+/// input when the `>` is missing, or `None` when the block is never closed. A quoted
+/// attribute value on the end tag may hold `>`; the tag ends after its real `>`. The name is
 /// compared bytewise, so a `</` followed by a multi-byte character is only a candidate that
 /// does not match, not the end of the scan.
 fn raw_end<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
@@ -2617,7 +2982,9 @@ fn raw_end<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
                 .next()
                 .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
         {
-            return Some(tail[1..].find('>').map_or("", |end| &tail[end + 2..]));
+            // The name is matched first, at a bounded cost per candidate, so the
+            // quote-aware scan of the tag runs once and the block scan stays linear.
+            return tag_at(tail).map(|tag| &tail[tag.end..]);
         }
         scan = &tail[2..];
     }
@@ -2683,8 +3050,9 @@ fn decode_entities(text: &str) -> String {
 
 /// Visible text of an HTML page in one pass: a comment, a `<script>` or `<style>` block is
 /// skipped where it starts, so a `<script>` inside a comment does not swallow the text after
-/// the comment and a comment inside a script does not end it early; tags are dropped with
-/// block breaks kept as newlines; entities are decoded last so escaped markup stays literal.
+/// the comment and a comment inside a script does not end it early; an empty comment closed
+/// abruptly ends at its `>`; tags are dropped with block breaks kept as newlines; entities
+/// are decoded last so escaped markup stays literal.
 fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
@@ -2695,8 +3063,8 @@ fn html_to_text(html: &str) -> String {
         };
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        if rest.starts_with("<!--") {
-            rest = rest[4..].find("-->").map_or("", |end| &rest[4 + end + 3..]);
+        if let Some(after) = comment_end(rest) {
+            rest = after;
             continue;
         }
         let Some(tag) = tag_at(rest) else {
@@ -3015,6 +3383,87 @@ mod tests {
     async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
         tools.call(name, &args.to_string()).await
     }
+
+    #[tokio::test]
+    async fn lnx_p2_4_non_utf8_osstr_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        // A name that is not UTF-8 is listed percent-encoded, and that spelling
+        // opens the same file; a literal `%` in a real name is still spelled apart.
+        let root = Root::new();
+        let bad = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        std::fs::write(root.0.join(bad), "hi").unwrap();
+        std::fs::write(root.0.join("a%20b.txt"), "literal").unwrap();
+        std::fs::create_dir(root.0.join("d%FF")).unwrap();
+        let tools = root.tools(false, false);
+        let listed = call(&tools, "list_dir", json!({ "path": "." })).await.unwrap();
+        assert!(listed.contains("bad%FF.txt"), "{listed}");
+        assert!(listed.contains("a%2520b.txt"), "{listed}");
+        let read = call(&tools, "read_file", json!({ "path": "bad%FF.txt" })).await.unwrap();
+        assert!(read.contains("hi"), "{read}");
+        let read = call(&tools, "read_file", json!({ "path": "a%2520b.txt" })).await.unwrap();
+        assert!(read.contains("literal"), "{read}");
+        let mut entries = tools.root_entries().unwrap();
+        entries.sort();
+        assert_eq!(entries, [("a%2520b.txt".to_string(), false), ("bad%FF.txt".to_string(), false), ("d%25FF".to_string(), true)]);
+        // The literal directory named `d%FF` opens as itself, never as a `d\xff` directory.
+        let listed = call(&tools, "list_dir", json!({ "path": "d%25FF" })).await.unwrap();
+        assert_eq!(listed, "[]", "{listed}");
+        // The pure name codec is exercised on its own as well.
+        assert_eq!(platform::printable_name(bad), "bad%FF.txt");
+        assert_eq!(platform::printable_name(std::ffi::OsStr::new("plain.txt")), "plain.txt");
+        assert_eq!(platform::printable_name(std::ffi::OsStr::new("100%")), "100%25");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("bad%FF.txt")).as_bytes(), b"bad\xff.txt");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("100%25")).as_bytes(), b"100%");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("a%zz")).as_bytes(), b"a%zz");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("a%2")).as_bytes(), b"a%2");
+    }
+
+    /// LNX-P2-4: through the real tools, a path component whose `%XX` spelling decodes
+    /// to a separator, a parent, or a NUL is refused, and never reaches the directory
+    /// that holds the workspace.
+    #[tokio::test]
+    async fn lnx_p2_4_decoded_separators_and_parents_cannot_escape() {
+        let root = Root::new();
+        let outside = root.0.with_file_name(format!(
+            "lyon-tools-outside-{}-{}",
+            std::process::id(),
+            platform::serial()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(outside.clone());
+        std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+        std::fs::write(root.0.join("inside.txt"), "hello").unwrap();
+        let tools = root.tools(true, false);
+        let secret = outside.file_name().unwrap().to_string_lossy().into_owned();
+
+        for path in [
+            "..%2fsecret.txt".to_owned(),
+            format!("..%2f{secret}%2fsecret.txt"),
+            "..%2Fsecret.txt".to_owned(),
+            "%2e%2e%2fsecret.txt".to_owned(),
+            "..%2f".to_owned(),
+            "%2e%2e".to_owned(),
+            "inside.txt%00.txt".to_owned(),
+            "inside.txt%00".to_owned(),
+        ] {
+            let read = call(&tools, "read_file", json!({ "path": path })).await;
+            let err = read.err().unwrap_or_else(|| panic!("read of {path:?} succeeded"));
+            assert!(!err.to_string().contains("top secret"), "{path:?}: {err}");
+            let written = call(&tools, "write_file", json!({ "path": path, "content": "x" })).await;
+            assert!(written.is_err(), "write of {path:?} succeeded");
+            assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "top secret");
+            assert!(!outside.join("x").exists() && !outside.join("inside.txt%00.txt").exists());
+        }
+        // A plain read still works.
+        let read = call(&tools, "read_file", json!({ "path": "inside.txt" })).await.unwrap();
+        assert!(read.contains("hello"), "{read}");
+    }
     fn names(tools: &Tools) -> Vec<String> {
         tools
             .definitions()
@@ -3119,7 +3568,13 @@ mod tests {
                         ]);
                     }
                     if shell {
-                        expected.push("shell");
+                        expected.extend([
+                            "shell",
+                            "desktop_windows",
+                            "desktop_observe",
+                            "desktop_act",
+                            "desktop_reflex",
+                        ]);
                     }
                     expected
                 });
@@ -3204,6 +3659,594 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_reflex_validates_arguments_without_desktop_action() {
+        let root = Root::new();
+        let denied = call(
+            &root.tools(false, false),
+            "desktop_reflex",
+            json!({"command":"下一页"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(denied, "tool permission denied");
+        let tools = root.tools(false, true);
+        for (args, expected) in [
+            (json!({}), "desktop_reflex: command must be a string"),
+            (
+                json!({"command":7}),
+                "desktop_reflex: command must be a string",
+            ),
+            (
+                json!({"command":"下一页","confirmed":"yes"}),
+                "desktop_reflex: confirmed must be a boolean",
+            ),
+            (
+                json!({"command":"下一页","extra":true}),
+                "desktop_reflex: unknown argument extra",
+            ),
+        ] {
+            assert_eq!(
+                call(&tools, "desktop_reflex", args)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn desktop_tools_do_not_block_the_async_runtime() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::time::{Duration, Instant};
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wmctrl = bin.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            "#!/bin/sh\n/bin/sleep 0.5\nprintf '0x1 1 fakeapp Fake Window\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in ["PATH", "DISPLAY", "WAYLAND_DISPLAY", "LYONFALL_DESKTOP_SOCKET"] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let tools = root.tools(false, true);
+        for (name, args) in [
+            ("desktop_windows", json!({})),
+            ("desktop_observe", json!({"include_image": false})),
+        ] {
+            let started = Instant::now();
+            let tick = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Instant::now()
+            });
+            let out = call(&tools, name, args).await.unwrap();
+            let finished = started.elapsed();
+            let tick_at = tick.await.unwrap();
+            let tick_delay = tick_at.duration_since(started);
+            assert!(out.contains("fakeapp"), "{name}: {out}");
+            assert!(
+                finished >= Duration::from_millis(400),
+                "{name}: fake wmctrl did not run for its full duration: {finished:?}"
+            );
+            assert!(
+                tick_delay < Duration::from_millis(200),
+                "{name}: async runtime was blocked for {tick_delay:?} while the desktop tool ran for {finished:?}"
+            );
+        }
+        drop(env);
+    }
+
+    #[test]
+    fn cancelled_pending_desktop_job_skips_side_effect() {
+        let root = Root::new();
+        let marker = root.0.join("pending-job-ran");
+        let cancel = crate::desktop::DesktopCancel::new();
+        cancel.cancel();
+        let result = run_desktop_job(cancel, |_| {
+            std::fs::write(&marker, b"ran")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(
+            !marker.exists(),
+            "queued desktop job executed its side effect after cancellation"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn cancelled_desktop_act_kills_fake_driver_before_side_effect() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::time::Duration;
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        let started = root.0.join("act-started");
+        let done = root.0.join("act-done");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("xdotool");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\n/bin/sleep 0.8\nprintf done > '{}'\n",
+                started.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in ["PATH", "DISPLAY", "WAYLAND_DISPLAY", "LYONFALL_DESKTOP_SOCKET"] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let tools = root.tools(false, true);
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            call(&tools, "desktop_act", json!({"action":"page_down"})),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "desktop_act must stop when its caller future is dropped"
+        );
+        assert!(started.exists(), "fake xdotool should have started");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            !done.exists(),
+            "cancelled desktop action executed its side effect"
+        );
+        drop(env);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn cancelled_desktop_observe_kills_fake_screenshot_driver() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::time::Duration;
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        let tmp = root.0.join("tmp");
+        let started = root.0.join("shot-started");
+        let done = root.0.join("shot-done");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tool = bin.join("grim");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\n/bin/sleep 0.8\nprintf done > '{}'\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'fake-png' > \"$out\"\n",
+                started.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in [
+            "TMPDIR",
+            "PATH",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_SESSION_TYPE",
+            "LYONFALL_DESKTOP_SOCKET",
+        ] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("TMPDIR", &tmp);
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::set_var("WAYLAND_DISPLAY", "wayland-test");
+            std::env::set_var("XDG_SESSION_TYPE", "wayland");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let tools = root.tools(false, true);
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            call(
+                &tools,
+                "desktop_observe",
+                json!({"include_image": true}),
+            ),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "desktop_observe must stop when its caller future is dropped"
+        );
+        assert!(started.exists(), "fake grim should have started");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            !done.exists(),
+            "cancelled desktop_observe ran its capture side effect"
+        );
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "cancelled capture must clean up its private temp dir"
+        );
+        drop(env);
+    }
+
+    #[test]
+    fn queued_tokio_blocking_job_skips_side_effect_after_cancel() {
+        let root = Root::new();
+        let marker = root.0.join("queued-tokio-ran");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let gate = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let gate_clone = gate.clone();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let (lock, cv) = &*gate_clone;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            });
+            entered_rx.recv().unwrap();
+            let marker_clone = marker.clone();
+            let job = tokio::spawn(run_desktop_blocking(move |_cancel| {
+                std::fs::write(&marker_clone, b"ran")?;
+                Ok(())
+            }));
+            tokio::task::yield_now().await;
+            job.abort();
+            let _ = job.await;
+            {
+                let (lock, cv) = &*gate;
+                let mut released = lock.lock().unwrap();
+                *released = true;
+                cv.notify_all();
+            }
+            let _ = blocker.await;
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = done_tx.send(());
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+                .await
+                .expect("queued job should run after the blocker releases")
+                .unwrap();
+        });
+        assert!(
+            !marker.exists(),
+            "queued Tokio blocking job executed its side effect after cancellation"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn dropping_slow_save_note_future_returns_without_blocking_on_drop() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let data = root.0.join("data");
+        let note_dir = data.join("lyon");
+        std::fs::create_dir_all(&note_dir).unwrap();
+        let notes = note_dir.join("notes.md");
+        let c_notes = std::ffi::CString::new(notes.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_notes.as_ptr(), 0o600) }, 0);
+        let watchdog_notes = c_notes.clone();
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1000));
+            let fd = unsafe { libc::open(watchdog_notes.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+            if fd >= 0 {
+                std::thread::sleep(Duration::from_millis(150));
+                unsafe { libc::close(fd) };
+            }
+        });
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in ["XDG_DATA_HOME", "LYONFALL_DESKTOP_SOCKET"] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &data);
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let tools = root.tools(false, true);
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            call(
+                &tools,
+                "desktop_act",
+                json!({"action":"save_note","target":"slow-note"}),
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(outcome.is_err(), "slow save_note should be cancelled by the timeout");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "dropping the slow save_note future blocked on cancellation: {elapsed:?}"
+        );
+        let fd = unsafe { libc::open(c_notes.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        assert!(fd >= 0, "open FIFO reader");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        unsafe { libc::close(fd) };
+        drop(env);
+        let _ = watchdog.join();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn cancelled_desktop_windows_kills_fake_wmctrl_output() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::time::Duration;
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        let started = root.0.join("windows-started");
+        let done = root.0.join("windows-done");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("wmctrl");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\n/bin/sleep 0.8\nprintf done > '{}'\nprintf '0x1 1 fakeapp Fake Window\\n'\n",
+                started.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in ["PATH", "DISPLAY", "WAYLAND_DISPLAY", "LYONFALL_DESKTOP_SOCKET"] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let tools = root.tools(false, true);
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            call(&tools, "desktop_windows", json!({})),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "desktop_windows must stop when its caller future is dropped"
+        );
+        assert!(started.exists(), "fake wmctrl should have started");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            !done.exists(),
+            "cancelled window-list helper completed its fake command"
+        );
+        drop(env);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn async_desktop_reflex_inspect_screen_stays_local_without_bridge() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        let marker = root.0.join("async-reflex-local-ran");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wmctrl = bin.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            format!(
+                "#!/bin/sh\nprintf x > '{}'\nprintf '0x1 1 localapp host LocalWindow\\n'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = std::path::PathBuf::from("/tmp")
+            .join(format!("lyon047-async-reflex-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            drop(stream);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in [
+            "PATH",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_SESSION_TYPE",
+            "LYONFALL_DESKTOP_SOCKET",
+        ] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("XDG_SESSION_TYPE");
+            std::env::set_var("LYONFALL_DESKTOP_SOCKET", &sock);
+        }
+        let tools = root.tools(false, true);
+        let out = call(&tools, "desktop_reflex", json!({"command":"看看屏幕"}))
+            .await
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "async desktop_reflex submitted an InspectScreen request to the bridge"
+        );
+        assert!(marker.exists(), "async reflex did not use the local window helper");
+        assert!(out.contains("LocalWindow"), "{out}");
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
     }
 
     fn definition_required(tools: &Tools, name: &str) -> String {
@@ -3486,6 +4529,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fs_p2_g4_c01_1_edit_crlf_and_ambiguity() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("crlf.rs");
+        let read = || std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"fn a() {\r\n    b();\r\n}\r\n").unwrap();
+        // Exact match: a multi-line replacement keeps CRLF, never a bare LF.
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"    b();","replacement":"    b();\n    c();"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), b"fn a() {\r\n    b();\r\n    c();\r\n}\r\n");
+        // A target spanning a line ending is found through its own CRLF spelling...
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"    c();\r\n}","replacement":"    c();\r\n    d();\r\n}"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), b"fn a() {\r\n    b();\r\n    c();\r\n    d();\r\n}\r\n");
+        // ...and through the LF spelling the model usually sends (tolerant path).
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"    b();\n    c();","replacement":"    b();\n    cc();"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), b"fn a() {\r\n    b();\r\n    cc();\r\n    d();\r\n}\r\n");
+        assert!(!read().windows(2).any(|w| w == b"\n\r"), "mixed endings");
+
+        // Ambiguity through whitespace variants reports the real count and lines, never 0:
+        // no literal match exists, and the tolerant spelling occurs twice.
+        std::fs::write(&path, b"a {\n  x(  1  );\n}\nb {\n   x(\t1\t);\n}\n").unwrap();
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"x( 1 );\n}","replacement":"y"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found at least 2 times"), "{error}");
+        assert!(error.contains("lines 2, 5"), "{error}");
+        assert!(error.contains("start_line/end_line"), "{error}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"a {\n  x(  1  );\n}\nb {\n   x(\t1\t);\n}\n",
+            "nothing changed"
+        );
+        // Genuinely absent stays 0.
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"zzz();","replacement":"y"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found 0 times"), "{error}");
+    }
+
+    #[tokio::test]
     async fn edit_file_matches_whitespace_tolerantly_when_unique() {
         let root = Root::new();
         let tools = root.tools(true, false);
@@ -3546,13 +4656,11 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("found 0 times"), "{error}");
-        assert!(error.contains("candidate 1: lines 2-3"), "{error}");
-        assert!(error.contains("candidate 2: lines 5-6"), "{error}");
         assert!(
-            error.contains("indentation: line 2 starts with 1 tab(s) in the file, 2 space(s) in the target"),
+            error.contains("found at least 2 times") && error.contains("after whitespace normalization"),
             "{error}"
         );
+        assert!(error.contains("occurrences start at lines 2, 5"), "{error}");
         assert_eq!(read(), "a {\n\tx();\n}\nb {\nx();\n}\n");
     }
 
@@ -3674,6 +4782,25 @@ mod tests {
         );
         assert!(!definition.to_string().contains("oneOf"));
         assert!(!definition.to_string().contains("anyOf"));
+    }
+
+    #[test]
+    fn contract51_bounded_text_and_binary_spill() {
+        let root = Root::new();
+        let path = root.0.join("large.txt");
+        for first in [0, 255, b'x'] {
+            let mut data = vec![b'x'; super::SPILL_LIMIT + 8192];
+            data[0] = first;
+            std::fs::write(&path, &data).unwrap();
+            let open = || std::fs::File::open(&path).unwrap();
+            assert!(super::read_whole(open()).is_err());
+            let spilled = super::numbered_lines(open(), 1, u64::MAX, true);
+            assert_eq!(spilled.is_ok(), first == b'x');
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+        }
+        std::fs::write(&path, "中文🧰".repeat(500000)).unwrap();
+        let s = super::numbered_lines(std::fs::File::open(&path).unwrap(), 1, u64::MAX, true).unwrap();
+        assert!(!s.contains('�'));
     }
 
     #[tokio::test]
@@ -4107,6 +5234,248 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             format!("LEFT{}RIGHT", " ".repeat(500_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_p1_048_edit_file_matches_first_line_and_preserves_bom() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("bom.txt");
+        std::fs::write(&path, "\u{feff}first line\nsecond line\n").unwrap();
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"bom.txt","target":"first line","replacement":"changed line"}),
+            )
+            .await
+            .unwrap(),
+            "File edited."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}changed line\nsecond line\n"
+        );
+        // A target and replacement copied from read_file carry the BOM too; it stays one BOM.
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"bom.txt","target":"\u{feff}changed line","replacement":"\u{feff}copied line"}),
+            )
+            .await
+            .unwrap(),
+            "File edited."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}copied line\nsecond line\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"bom.txt","start_line":1,"end_line":1,"target":"copied line","replacement":"range line"}),
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 1 replaced."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}range line\nsecond line\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_p1_048_return_literal_bom_line_two_edit() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("literal.txt");
+        std::fs::write(&path, "\u{feff}header\n\u{feff}needle\nneedle\n").unwrap();
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"literal.txt","target":"\u{feff}needle","replacement":"\u{feff}found"}),
+            )
+            .await
+            .unwrap(),
+            "File edited."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}header\n\u{feff}found\nneedle\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"literal.txt","start_line":2,"end_line":2,"target":"\u{feff}found","replacement":"\u{feff}line two"}),
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 2 replaced."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}header\n\u{feff}line two\nneedle\n"
+        );
+        let insert = root.0.join("insert.txt");
+        std::fs::write(&insert, "\u{feff}header\nsecond\nthird\n").unwrap();
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"insert.txt","target":"second","replacement":"\u{feff}second"}),
+            )
+            .await
+            .unwrap(),
+            "File edited."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&insert).unwrap(),
+            "\u{feff}header\n\u{feff}second\nthird\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"insert.txt","start_line":3,"end_line":3,"target":"third","replacement":"\u{feff}third"}),
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 3 replaced."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&insert).unwrap(),
+            "\u{feff}header\n\u{feff}second\n\u{feff}third\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_p1_048_return_edit_ambiguity() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("ambiguous.txt");
+        let original = "\u{feff}needle\n\u{feff}needle\n";
+        std::fs::write(&path, original).unwrap();
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"ambiguous.txt","target":"\u{feff}needle","replacement":"changed"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("start_line/end_line"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        // Explicit range picks the literal second line.
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"ambiguous.txt","start_line":2,"end_line":2,"target":"\u{feff}needle","replacement":"\u{feff}second"}),
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 2 replaced."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}needle\n\u{feff}second\n"
+        );
+        // Explicit range picks the first line's copied marker too.
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"ambiguous.txt","start_line":1,"end_line":1,"target":"\u{feff}needle","replacement":"\u{feff}first"}),
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 1 replaced."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}first\n\u{feff}needle\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_p1_048_return_edit_ambiguity_line3() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("ambiguous-line3.txt");
+        let original = "\u{feff}needle\nneedle\n\u{feff}needle\n";
+        std::fs::write(&path, original).unwrap();
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"ambiguous-line3.txt","target":"\u{feff}needle","replacement":"changed"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("start_line/end_line"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn fs_p1_048_return_tolerant_first_line_bom() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("tolerant-bom.txt");
+        std::fs::write(&path, "\u{feff}a  b\na  b\n").unwrap();
+        let out = call(
+            &tools,
+            "edit_file",
+            json!({"path":"tolerant-bom.txt","target":"\u{feff}a b","replacement":"\u{feff}a b!"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("已按空白容错匹配"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}a b!\na  b\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_p1_048_return_edit_multiple_tolerant_literal_bom() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("multiple-tolerant.txt");
+        let original = "\u{feff}a  b\n\u{feff}a   b\n\u{feff}a    b\n";
+        std::fs::write(&path, original).unwrap();
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"multiple-tolerant.txt","target":"\u{feff}a b","replacement":"\u{feff}a b!"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("start_line/end_line"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        // Without literal U+FEFF alternatives, the copied BOM still matches line 1.
+        std::fs::write(&path, "\u{feff}a  b\nother\n").unwrap();
+        let out = call(
+            &tools,
+            "edit_file",
+            json!({"path":"multiple-tolerant.txt","target":"\u{feff}a b","replacement":"\u{feff}a b!"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("已按空白容错匹配"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}a b!\nother\n"
         );
     }
 
@@ -4790,11 +6159,12 @@ mod tests {
         for line in stdout.lines() {
             let name = line.split('=').next().unwrap();
             // The shell itself adds PWD (and SHLVL and `_` under bash); the rest is what
-            // `platform::keep_basics_std` hands over.
+            // `platform::keep_basics_std` hands over, plus the nested-dispatch marker
+            // when this test process runs inside one (LYON-PSTACK-144).
             assert!(
                 matches!(
                     name,
-                    "PATH" | "PWD" | "SHLVL" | "_" | "HOME" | "USER" | "LANG" | "TMPDIR" | "TEMP" | "TMP" | "PLAYWRIGHT_BROWSERS_PATH"
+                    "PATH" | "PWD" | "SHLVL" | "_" | "HOME" | "USER" | "LANG" | "TMPDIR" | "TEMP" | "TMP" | "PLAYWRIGHT_BROWSERS_PATH" | "LYON_PSTACK_CHILD"
                 ),
                 "unexpected inherited variable: {name}"
             );
@@ -4804,6 +6174,16 @@ mod tests {
                 stdout.lines().any(|line| line.starts_with(name) && line != name),
                 "the shell gets a non-empty {name}: {stdout}"
             );
+        }
+        match nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
+            Some(marker) => assert!(
+                stdout.lines().any(|line| line == format!("LYON_PSTACK_CHILD={}", marker.to_string_lossy())),
+                "the shell gets the constant marker: {stdout}"
+            ),
+            None => assert!(
+                !stdout.lines().any(|line| line.starts_with("LYON_PSTACK_CHILD=")),
+                "an absent or empty host marker stays absent: {stdout}"
+            ),
         }
         let result: Value = serde_json::from_str(
             &call(
@@ -4818,6 +6198,39 @@ mod tests {
         assert_eq!(result["stdout"], format!("{}\n", root.0.display()));
         assert_eq!(result["stderr"], "problem");
         assert_eq!(result["status"], 7);
+    }
+
+    #[test]
+    fn nested_marker_is_the_constant_one_only_for_a_nonempty_host_marker() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(nested_marker(None), None, "absent stays absent");
+        assert_eq!(nested_marker(Some(OsStr::new(""))), None, "empty is no marker");
+        for value in ["1", "0", "true", "dispatch-token-7f3a"] {
+            assert_eq!(
+                nested_marker(Some(OsStr::new(value))),
+                Some(OsStr::new("1")),
+                "a nonempty host marker {value:?} reaches the child as the constant 1"
+            );
+        }
+        // Bytes that are not UTF-8 still only count as nonempty: none of them is copied.
+        assert_eq!(nested_marker(Some(OsStr::from_bytes(b"\xff"))), Some(OsStr::new("1")));
+    }
+
+    #[tokio::test]
+    async fn shell_command_sets_the_marker_from_the_host_and_never_any_other_variable() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let command = tools.shell_command("true").unwrap();
+        let entry = command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == OsStr::new("LYON_PSTACK_CHILD"));
+        // The host's own marker decides, exactly as `nested_marker` reads it; the value
+        // is the constant, never the host's text.
+        match nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
+            Some(expected) => assert_eq!(entry, Some((OsStr::new("LYON_PSTACK_CHILD"), Some(expected)))),
+            None => assert_eq!(entry, None, "no host marker, none in the shell's environment"),
+        }
     }
 
     #[cfg(unix)]
@@ -4932,6 +6345,46 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_shell_returns_foreground_output_when_descendant_holds_pipe() -> crate::Result<()> {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let started = Instant::now();
+        let raw = tools
+            .run_cold_shell(
+                "(sleep 1) & printf fg; printf err >&2",
+                Duration::from_millis(700),
+                OUTPUT_LIMIT,
+            )
+            .await?;
+        let result: Value = serde_json::from_str(&raw)?;
+        assert_eq!(result["status"], 0, "{raw}");
+        assert_eq!(result["stdout"], "fg", "{raw}");
+        assert_eq!(result["stderr"], "err", "{raw}");
+        assert!(started.elapsed() < Duration::from_millis(650), "{:?}", started.elapsed());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_shell_keeps_foreground_result_when_timeout_is_near() -> crate::Result<()> {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let raw = tools
+            .run_cold_shell(
+                "(sleep 1.2) & sleep 0.65; printf fg; printf err >&2",
+                Duration::from_millis(800),
+                OUTPUT_LIMIT,
+            )
+            .await?;
+        let result: Value = serde_json::from_str(&raw)?;
+        assert_eq!(result["status"], 0, "{raw}");
+        assert_eq!(result["stdout"], "fg", "{raw}");
+        assert_eq!(result["stderr"], "err", "{raw}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cancellation_kills_background_descendants() {
         let root = Root::new();
@@ -4953,6 +6406,52 @@ mod tests {
             !root.0.join("escaped").exists(),
             "background descendant survived cancellation"
         );
+    }
+
+    /// A delegated worker's shell guard stays armed after a normal exit: nothing the
+    /// command started in the background may outlive the worker that ran it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegated_shell_kills_background_descendants_on_success() -> crate::Result<()> {
+        let root = Root::new();
+        let tools = root.tools(false, true).with_read_and_shell();
+        let output: Value = serde_json::from_str(&call(&tools, "shell", json!({"command":"(sleep 0.3; printf leaked > escaped) & printf ready > ready"})).await?)
+            .unwrap();
+        assert_eq!(output["status"], 0, "{output}");
+        assert!(root.0.join("ready").exists());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            !root.0.join("escaped").exists(),
+            "background descendant outlived the delegated shell"
+        );
+        Ok(())
+    }
+
+    /// An unsandboxed delegated shell never enters the warm pool, and a command that starts
+    /// a coprocess is never pooled at all: a worker outlives its command, so either would
+    /// let a descendant escape the per-command cleanup a delegated shell is owed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pooled_shell_never_serves_a_delegated_or_coproc_command() -> crate::Result<()> {
+        let eligible = "printf ok";
+        assert!(shell_pool::eligible(eligible));
+        assert!(!shell_pool::eligible("coproc sh -c 'sleep 0.3; printf leaked > escaped'"));
+        let root = Root::new();
+        let session = root.tools(false, true).with_sandbox(SandboxPolicy::Off);
+        assert!(session.pools_shell());
+        call(&session, "shell", json!({"command":eligible})).await?;
+        assert!(session.pool.lock().unwrap().is_some(), "the session shell keeps its worker");
+        let delegated = Tools::for_agent(&root.0, true)?.with_sandbox(SandboxPolicy::Off);
+        assert_eq!(delegated.sandbox, session.sandbox);
+        assert!(!delegated.pools_shell());
+        call(&delegated, "shell", json!({"command":eligible})).await?;
+        assert!(delegated.pool.lock().unwrap().is_none(), "a delegated shell ran in the pool");
+        let output: Value = serde_json::from_str(&call(&delegated, "shell", json!({"command":"coproc sh -c 'sleep 0.3; printf leaked > escaped'; printf ready > ready"})).await?).unwrap();
+        assert_eq!(output["status"], 0, "{output}");
+        assert!(root.0.join("ready").exists());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!root.0.join("escaped").exists(), "coprocess outlived a delegated shell command");
+        Ok(())
     }
 
     #[tokio::test]
@@ -5614,7 +7113,11 @@ mod tests {
                 "office_create",
                 "write_file",
                 "edit_file",
-                "shell"
+                "shell",
+                "desktop_windows",
+                "desktop_observe",
+                "desktop_act",
+                "desktop_reflex"
             ]
             .map(str::to_owned)
         );
@@ -5672,6 +7175,10 @@ mod tests {
             html_to_text("<script>var s = '<!-- oops';</script>after<br>y"),
             "after\ny"
         );
+        // An empty comment closed abruptly ends at its `>`; a longer one runs to `-->`.
+        assert_eq!(html_to_text("<!-->a<!--->b<!-- c -->d"), "abd");
+        // A quoted `>` on an end tag does not end a script block early.
+        assert_eq!(html_to_text("<script>x</script data-note=\">\">y"), "y");
         // Entities are decoded after stripping, so escaped markup stays literal.
         assert_eq!(
             html_to_text("&lt;script&gt;no&lt;/script&gt;"),
@@ -6182,19 +7689,121 @@ mod tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn r64_overwriting_a_file_over_the_write_limit_is_refused_before_any_change() -> crate::Result<()> {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let big = vec![b'z'; WRITE_LIMIT + 1];
+        std::fs::write(root.0.join("big.txt"), &big).unwrap();
+        let error = tools
+            .call_recording(
+                "write_file",
+                &json!({"path":"big.txt","content":"replacement"}).to_string(),
+            )
+            .await
+            .err()
+            .expect("the overwrite must be refused");
+        assert!(
+            error.to_string().contains("refusing to overwrite existing file larger than 1 MiB"),
+            "{error}"
+        );
+        // Nothing was written and no change record was produced that could undo to nothing.
+        assert_eq!(std::fs::read(root.0.join("big.txt")).unwrap(), big);
+        assert!(!root.0.join("big.txt").to_string_lossy().contains("replacement"));
+
+        // A file exactly at the limit is still overwritten, with its full preimage recorded.
+        let edge = vec![b'e'; WRITE_LIMIT];
+        std::fs::write(root.0.join("edge.txt"), &edge).unwrap();
+        let (out, changes) = tools
+            .call_recording(
+                "write_file",
+                &json!({"path":"edge.txt","content":"small"}).to_string(),
+            )
+            .await?;
+        assert_eq!(out, "File written.");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before.as_deref(), Some(edge.as_slice()));
+        assert_eq!(changes[0].after.as_deref(), Some(b"small".as_slice()));
+
+        // office_create shares the path: an existing oversized target is never clobbered.
+        std::fs::write(root.0.join("sheet.xlsx"), &big).unwrap();
+        let error = tools
+            .call(
+                "office_create",
+                &json!({"path":"sheet.xlsx","format":"xlsx","sheets":[{"name":"S","rows":[["a"]]}]}).to_string(),
+            )
+            .await
+            .err()
+            .expect("the overwrite must be refused");
+        assert!(error.to_string().contains("refusing to overwrite"), "{error}");
+        assert_eq!(std::fs::read(root.0.join("sheet.xlsx")).unwrap(), big);
+        Ok(())
+    }
+}
+fn ambiguous_bom(index: usize, target: &str) -> String {
+    let snippet: String = crate::store::redact_output(target).chars().take(60).collect();
+    format!(
+        "edit {}: target {snippet:?} is ambiguous: it could be the first line's copied file BOM or a literal U+FEFF line; pass start_line/end_line with replacement or give a longer target",
+        index + 1
+    )
+}
+
+/// A BOM the caller copied from `read_file` is the file's own marker only at byte zero;
+/// a literal U+FEFF later in the file is content and matches or inserts as is.
+fn without_copied_bom(text: &str, bom: bool, at_start: bool) -> &str {
+    match bom && at_start {
+        true => text.strip_prefix('\u{feff}').unwrap_or(text),
+        false => text,
+    }
+}
+
+/// `replacement` with its LF line endings turned into the CRLF a CRLF `content` uses;
+/// a bare `\n` would otherwise leave the file with mixed endings.
+fn with_file_newlines<'a>(content: &str, replacement: &'a str) -> std::borrow::Cow<'a, str> {
+    match content.contains("\r\n") && replacement.contains('\n') {
+        true => std::borrow::Cow::Owned(
+            replacement
+                .replace("\r\n", "\n")
+                .replace('\n', "\r\n"),
+        ),
+        false => std::borrow::Cow::Borrowed(replacement),
+    }
 }
 
 /// The `edit_file` error for a target that is not found exactly once: how many there
 /// are, and either where the occurrences start (so a line range can name one) or the
 /// closest passages in the file with their line numbers.
 fn no_match(content: &str, index: usize, target: &str, first: Option<usize>) -> String {
-    let found = if first.is_none() { "0" } else { "at least 2" };
+    // A file that spells the target with other spacing more than once is ambiguous,
+    // not missing it: the tolerant spellings are the occurrences, never "0 times".
+    let tolerant_lines = match first {
+        None => patch::tolerant_match_lines(content, target, 9),
+        Some(_) => Vec::new(),
+    };
+    let found = if first.is_some() || tolerant_lines.len() >= 2 {
+        "at least 2"
+    } else {
+        "0"
+    };
     let first_line = target.lines().next().unwrap_or("");
     let snippet: String = crate::store::redact_output(first_line).chars().take(60).collect();
     let message = format!(
         "edit {}: target {snippet:?} found {found} times, expected exactly 1",
         index + 1
     );
+    if first.is_none() && tolerant_lines.len() >= 2 {
+        let shown = tolerant_lines.len().min(8);
+        let listed = tolerant_lines[..shown]
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if tolerant_lines.len() > shown { ", ..." } else { "" };
+        return format!(
+            "{message} (after whitespace normalization); occurrences start at lines {listed}{more} — pass start_line/end_line with replacement to edit the one you mean"
+        );
+    }
     if let Some(first) = first {
         let mut numbers = Vec::new();
         let mut line = 1 + content[..first].matches('\n').count();

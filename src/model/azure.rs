@@ -8,8 +8,7 @@ use serde_json::json;
 
 /// The body as the Azure codecs send it: Chat addresses the deployment in the URL
 /// and refuses a `model`, Responses names the deployment as `model`.
-pub(super) fn body(api: Api, body: &Value) -> Value {
-    let mut body = body.clone();
+pub(super) fn body(api: Api, mut body: Value) -> Value {
     if api == Api::Azure {
         if let Some(object) = body.as_object_mut() { object.remove("model"); }
     }
@@ -167,11 +166,11 @@ mod tests {
     #[test]
     fn bodies_and_errors_follow_the_codec() {
         assert_eq!(
-            body(Api::Azure, &json!({"model": "gpt-4o", "messages": []})),
+            body(Api::Azure, json!({"model": "gpt-4o", "messages": []})),
             json!({"messages": []})
         );
         assert_eq!(
-            body(Api::AzureResponses, &json!({"model": "gpt-5", "input": []})),
+            body(Api::AzureResponses, json!({"model": "gpt-5", "input": []})),
             json!({"model": "gpt-5", "input": []})
         );
         let error = json!({"error": {"code": "404", "message": "x", "innererror": {"code": "DeploymentNotFound"}}});

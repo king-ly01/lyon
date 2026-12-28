@@ -62,7 +62,19 @@ fn stderr_head(mut pipe: impl Read) -> io::Result<Vec<u8>> {
     Ok(kept)
 }
 
-/// Runs `/usr/bin/git` in `root` with no configuration, hooks or optional locks and
+/// The git every Lyon command runs: a fixed absolute path when the system has one there
+/// (Windows ships no such path, and some Unices keep git under `/usr/local` or Nix), so a
+/// workspace can't slip its own `git` in through `PATH`.
+fn git_binary() -> &'static str {
+    const FIXED: &str = if cfg!(windows) { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "/usr/bin/git" };
+    match std::path::Path::new(FIXED).is_file() {
+        true => FIXED,
+        false if cfg!(windows) => "git.exe",
+        false => "git",
+    }
+}
+
+/// Runs the system git in `root` with no configuration, hooks or optional locks and
 /// returns what it printed. More than `GIT_LIMIT` of stdout kills the child, `stderr`
 /// keeps the first 4 KiB of its stderr, and `timeout` bounds the whole run. Only an
 /// unreadable or oversized output, a timeout or a child that could not be started fails;
@@ -74,17 +86,18 @@ fn hardened_git(root: &Path, args: &[impl AsRef<OsStr>], stderr: bool, timeout: 
         pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
-    let mut git = Command::new(if cfg!(windows) { "git.exe" } else { "/usr/bin/git" });
+    let null = crate::platform::null_device();
+    let mut git = Command::new(git_binary());
     git.current_dir(root)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null)
         .args([
             "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
+            &format!("core.hooksPath={null}"),
             "-c",
             "diff.ignoreSubmodules=all",
         ])
@@ -299,7 +312,8 @@ fn worktree_list(root: &Path) -> Result<String> {
     let top = hardened_git(root, &["rev-parse", "--show-toplevel"], false, Some(GIT_TIMEOUT))
         .ok()
         .filter(|top| top.status.success())
-        .and_then(|top| Path::new(top.text().trim_end()).canonicalize().ok());
+        // Only Git's line terminator goes: a repository path may end in whitespace.
+        .and_then(|top| Path::new(top.text().trim_end_matches(['\n', '\r'])).canonicalize().ok());
     let worktrees = parse_worktrees(&run.text(), root);
     if worktrees.is_empty() { return Ok(crate::t!("当前目录不是 Git 仓库").into()); }
     let rows: Vec<String> = worktrees
@@ -482,7 +496,7 @@ fn tools(chat: &Chat) -> Result<&Tools> {
 }
 
 fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
-    let dir = crate::workflow::workflows_root();
+    let dir = crate::workflow::workflows_root()?;
     workflow_in(chat, arg, &dir)
 }
 
@@ -552,22 +566,16 @@ fn workflow_in(chat: &Chat, arg: &str, dir: &Path) -> Result<String> {
     }
 }
 
-fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
-    let action = arg.trim();
-    let mut parts = action.splitn(2, char::is_whitespace);
-    let sub = parts.next().unwrap_or("");
-    let rest = parts.next().map(str::trim).unwrap_or("");
-    let reloaded = match sub {
-        "" | "list" if rest.is_empty() => false,
-        "reload" if rest.is_empty() => {
-            if busy { return Err(crate::t!("请等当前回复完成后再重载扩展").into()); }
-            let hooks_path = crate::hooks::path().ok();
-            let global_agents = crate::agents::global_dir().ok();
-            reload(chat, hooks_path.as_deref(), global_agents.as_deref())?;
-            true
-        }
+pub(crate) fn plugin_operation(sub: &str, rest: &str, policy: crate::permissions::Permissions) -> Result<String> {
+    if matches!(sub, "install" | "update" | "remove" | "uninstall")
+        && (policy.write != crate::permissions::Level::Allow
+            || policy.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
+    {
+        return Err("插件变更需要写入授权；只读、Plan 或待批准状态不会写入".into());
+    }
+    match sub {
         "install" if !rest.is_empty() => {
-            let root = crate::plugins::plugins_root();
+            let root = crate::plugins::plugins_root()?;
             let e = crate::plugins::install_from_source(&root, rest)?;
             return Ok(format!(
                 "已安装插件 {} v{} [sha256:{}] · skills:{} mcp:{} hooks:{} agents:{}",
@@ -581,18 +589,18 @@ fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
             ));
         }
         "update" if !rest.is_empty() => {
-            let root = crate::plugins::plugins_root();
+            let root = crate::plugins::plugins_root()?;
             let e = crate::plugins::update_plugin(&root, rest)?;
             return Ok(format!("已更新插件 {} v{} [sha256:{}]", e.name, e.version, &e.sha256[..12.min(e.sha256.len())]));
         }
         "remove" | "uninstall" if !rest.is_empty() => {
-            let root = crate::plugins::plugins_root();
+            let root = crate::plugins::plugins_root()?;
             let removed = crate::plugins::remove_plugin(&root, rest)?;
             if removed { return Ok(format!("已移除插件 {rest} 并更新 plugins.lock.json")); }
             return Err(format!("未找到已安装插件：{rest}").into());
         }
         "verify" if rest.is_empty() => {
-            let root = crate::plugins::plugins_root();
+            let root = crate::plugins::plugins_root()?;
             let checks = crate::plugins::verify_lockfile(&root)?;
             if checks.is_empty() { return Ok("plugins.lock.json 中暂无已锁定插件。".to_string()); }
             let mut out = String::from("插件完整性校验（SHA-256）：\n");
@@ -603,33 +611,183 @@ fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
         }
         _ => {
             return Err(crate::t!(
-                "用法：/plugins [list | reload | install <路径|git> | update <名称> | remove <名称> | verify]"
+                "用法：/plugins [search <关键词> | info <名称> | list | reload | install <路径|git> | update <名称> | remove <名称> | verify]"
             )
             .into());
         }
-    };
+    }
+}
+
+pub(crate) fn extension_query(
+    sub: &str, rest: &str, catalog: &crate::commands_catalog::Catalog,
+    agents: &[crate::agents::Agent], lock: &crate::plugins::PluginLockfile,
+    mcp_rows: &[crate::mcp::McpRow], hooks: &crate::hooks::Hooks,
+) -> Result<String> {
+    match sub {
+        "search" | "find" | "query" | "s" | "q" => {
+            let q = rest.trim().to_ascii_lowercase();
+            let mut hits: Vec<String> = Vec::new();
+            let matches_q = |hay: &str| q.is_empty() || hay.to_ascii_lowercase().contains(&q);
+            for (name, e) in &lock.plugins {
+                let hay = format!("plugin 插件 {name} {} {}", e.version, e.source);
+                if matches_q(&hay) {
+                    hits.push(format!(
+                        "  [Plugin] {name} v{} ({}) · skills:{} mcp:{} hooks:{} agents:{}  → /plugins info {name}",
+                        e.version,
+                        if e.enabled { "已启用" } else { "已停用" },
+                        e.skills,
+                        if e.mcp { "yes" } else { "no" },
+                        if e.hooks { "yes" } else { "no" },
+                        e.agents
+                    ));
+                }
+            }
+            for skill in &catalog.skills {
+                let hay = format!("skill 技能 {} {} {}", skill.name, skill.dir, skill.description);
+                if matches_q(&hay) {
+                    hits.push(format!(
+                        "  [Skill]  {} — {}  → /{}",
+                        skill.name,
+                        if skill.description.is_empty() { "Lyon 技能" } else { &skill.description },
+                        skill.name
+                    ));
+                }
+            }
+            for row in mcp_rows {
+                let hay = format!("mcp {} {}", row.name, row.status);
+                if matches_q(&hay) {
+                    let st = if row.enabled == Some(true) { "已启用" } else { "未启用" };
+                    hits.push(format!("  [MCP]    {} ({st}) — {} · {} tools  → /mcps", row.name, row.status, row.tools.len()));
+                }
+            }
+            for agent in agents {
+                let hay = format!("agent 代理 {} {}", agent.name, agent.description);
+                if matches_q(&hay) {
+                    hits.push(format!("  [Agent]  {} — {}  → /agents {}", agent.name, agent.description, agent.name));
+                }
+            }
+            for cmd in &catalog.custom {
+                let hay = format!("command 命令 {} {}", cmd.name, cmd.description);
+                if matches_q(&hay) {
+                    hits.push(format!("  [Cmd]    /{} — {}", cmd.name, cmd.description));
+                }
+            }
+            for hook in hooks.labels() {
+                if matches_q(&format!("hook 钩子 {hook}")) {
+                    hits.push(format!("  [Hook]   {hook} → /plugins info {hook}"));
+                }
+            }
+            if hits.is_empty() {
+                return Ok(format!(
+                    "未找到匹配「{}」的插件/技能/MCP/代理/命令/钩子。\n提示：可用 `/plugins list` 查看全部，或 `/plugins install <路径|git>` 安装新插件。",
+                    rest.trim()
+                ));
+            }
+            let total = hits.len();
+            let shown = hits.into_iter().take(25).collect::<Vec<_>>().join("\n");
+            let more = if total > 25 { format!("\n  … 另有 {} 项匹配，请细化关键词。", total - 25) } else { String::new() };
+            return Ok(format!(
+                "插件与扩展查询{}（共 {} 项）：\n{}{}",
+                if q.is_empty() { String::new() } else { format!("「{}」", rest.trim()) },
+                total,
+                shown,
+                more
+            ));
+        }
+        "info" | "show" if !rest.is_empty() => {
+            let needle = rest.trim();
+            if let Some(e) = lock.plugins.get(needle) {
+                return Ok(format!(
+                    "Plugin: {} v{}\n  状态：{}\n  来源：{}\n  Commit：{}\n  SHA-256：{}\n  提供能力：skills={} · mcp={} · hooks={} · agents={}",
+                    e.name,
+                    e.version,
+                    if e.enabled { "已启用" } else { "已停用" },
+                    crate::store::redact_output(&e.source),
+                    if e.commit.is_empty() { "-" } else { &e.commit },
+                    e.sha256,
+                    e.skills,
+                    e.mcp,
+                    e.hooks,
+                    e.agents
+                ));
+            }
+            if let Some(skill) = catalog.skills.iter().find(|s| s.name.eq_ignore_ascii_case(needle) || s.dir.eq_ignore_ascii_case(needle)) {
+                return Ok(format!(
+                    "Skill: {}\n  目录：{}\n  说明：{}\n  位置：{}\n  调用：/{} <任务>",
+                    skill.name, skill.dir, skill.description, skill.location, skill.name
+                ));
+            }
+            if let Some(row) = mcp_rows.iter().find(|r| r.name.eq_ignore_ascii_case(needle)) {
+                return Ok(format!(
+                    "MCP: {}\n  状态：{}\n  连接：{}（{} tools）",
+                    row.name,
+                    if row.enabled == Some(true) { "已启用" } else { "未启用" },
+                    row.status,
+                    row.tools.len()
+                ));
+            }
+            if let Some(agent) = agents.iter().find(|a| a.name.eq_ignore_ascii_case(needle)) {
+                return Ok(format!("Agent: {}\n  说明：{}", agent.name, agent.description));
+            }
+            if let Some(c) = catalog.custom.iter().find(|c| c.name.eq_ignore_ascii_case(needle.trim_start_matches('/'))) {
+                return Ok(format!("Command: /{} · {}", c.name, c.description));
+            }
+            if let Some(hook) = hooks.labels().find(|h| h.eq_ignore_ascii_case(needle)) {
+                return Ok(format!("Hook: {hook}"));
+            }
+            return Err(format!("未找到名为「{needle}」的插件/技能/MCP/代理/命令/钩子；可用 `/plugins search {needle}` 模糊查询。").into());
+        }
+        _ => Err("用法：/plugins info <名称>".into()),
+    }
+}
+
+fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
+    let action = arg.trim();
+    let mut parts = action.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("");
+    let rest = parts.next().map(str::trim).unwrap_or("");
     let catalog = crate::commands_catalog::Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
-    let mcp_rows = crate::mcp::path()
-        .ok()
-        .and_then(|path| {
-            chat.runtime
-                .block_on(crate::mcp::panel_rows(&path, false))
-                .ok()
-        })
-        .unwrap_or_default();
-    let mcp_enabled = mcp_rows.iter().filter(|row| row.enabled == Some(true)).count();
+    let mcp_rows = crate::mcp::configured_rows().unwrap_or_default();
     let global_agents = crate::agents::global_dir().ok();
     let agents = agent_list(chat, global_agents.as_deref()).unwrap_or_default();
+    let lock = crate::plugins::discover(crate::plugins::load_lockfile);
+
+    let reloaded = match sub.to_ascii_lowercase().as_str() {
+        "" | "list" if rest.is_empty() => false,
+        sub @ ("search" | "find" | "query" | "s" | "q" | "info" | "show") => {
+            return extension_query(sub, rest, &catalog, &agents, &lock, &mcp_rows, &chat.settings.hooks);
+        }
+        "reload" if rest.is_empty() => {
+            if busy { return Err(crate::t!("请等当前回复完成后再重载扩展").into()); }
+            let hooks_path = crate::hooks::path().ok();
+            reload(chat, hooks_path.as_deref(), global_agents.as_deref())?;
+            true
+        }
+        _ => {
+            let sub = sub.to_ascii_lowercase();
+            if busy && sub != "verify" { return Err("请等当前回复完成后再修改扩展".into()); }
+            let policy = crate::execution_policy(chat.settings.permissions, chat.settings.execution);
+            let result = plugin_operation(&sub, rest, policy)?;
+            if sub != "verify" {
+                let hooks = crate::hooks::path()?;
+                if let Err(e) = reload(chat, Some(&hooks), global_agents.as_deref()) {
+                    return Ok(format!("{result}；重载失败，请 /plugins reload：{e}"));
+                }
+            }
+            return Ok(result);
+        }
+    };
+    let mcp_enabled = mcp_rows.iter().filter(|row| row.enabled == Some(true)).count();
     let active_agent = chat.settings.agent.as_ref().map(|agent| crate::t!("（当前：{}）", agent.name)).unwrap_or_default();
     let hooks_status =
         if chat.settings.hooks.is_empty() { crate::i18n::text("未配置") } else { crate::i18n::text("已启用") };
     let header = if reloaded { crate::i18n::text("Lyon 扩展（已重载）") } else { crate::i18n::text("Lyon 扩展") };
     let mut out = crate::i18n::render(
-        "{header}\n- Skills：{} 项 · 用 /skills 选择\n- MCP：{} 个已启用 / 共 {} 个 · 用 /mcps 管理\n- Agents：{} 个{active_agent} · 用 /agents 切换\n- Commands：{} 个自定义命令 · 直接 /<名称> 调用\n- Hooks：{hooks_status} · 用 /hooks 查看\n提示：/plugins reload 重新加载 Hooks 与 Agents。",
+        "{header}\n- Skills：{} 项 · 用 /skills 选择或 /plugins search <词> 查询\n- MCP：{} 个已启用 / 共 {} 个 · 用 /mcps 管理\n- Agents：{} 个{active_agent} · 用 /agents 切换\n- Commands：{} 个自定义命令 · 直接 /<名称> 调用\n- Hooks：{hooks_status} · 用 /hooks 查看\n提示：/plugins search <关键词> 跨全部扩展检索 · /plugins info <名称> 查详情 · /plugins reload 重载。",
         &[&catalog.skills.len(), &mcp_enabled, &mcp_rows.len(), &agents.len(), &catalog.custom.len()],
         &[("header", &header), ("active_agent", &active_agent), ("hooks_status", &hooks_status)],
     );
-    let locked = crate::plugins::format_list(&crate::plugins::plugins_root());
+    let locked = crate::plugins::discover(crate::plugins::format_list);
     if !locked.is_empty() {
         out.push('\n');
         out.push_str(&locked);
@@ -730,6 +888,109 @@ pub(crate) fn agent_list(chat: &Chat, global: Option<&Path>) -> Result<Vec<crate
     crate::agents::load(global, project.as_ref())
 }
 
+/// Re-resolves the active agent after trust or permissions change. An unchanged
+/// definition only refreshes the engine options, keeping its cache and explicit limits.
+/// A replacement that cannot be built clears the active agent instead of retaining the
+/// previous (possibly project) instructions, then returns the build error.
+pub(crate) fn refresh_active_agent(chat: &mut Chat) -> Result<()> {
+    let Some(name) = chat
+        .settings
+        .agent
+        .as_ref()
+        .map(|agent| agent.name.clone())
+        .or_else(|| chat.engine.agent().map(|agent| agent.name))
+    else {
+        chat.engine = chat.engine.clone().options(&chat.settings);
+        return Ok(());
+    };
+    let global = crate::agents::global_dir().ok();
+    let available = agent_list(chat, global.as_deref())?;
+    let fresh = available.into_iter().find(|agent| agent.name == name);
+    if chat.settings.agent == fresh && chat.engine.agent() == fresh {
+        chat.engine = chat.engine.clone().options(&chat.settings);
+        return Ok(());
+    }
+    match set_active_agent(chat, fresh) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if reset_active_agent(chat).is_err() {
+                fail_closed(chat);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn adopt_engine(chat: &mut Chat, next: crate::Settings, mut engine: crate::engine::Engine) {
+    let limit = chat.engine.max_tool_calls();
+    if limit != engine.max_tool_calls() {
+        engine = engine.with_max_tool_calls(limit);
+    }
+    engine.max_read_calls = chat.engine.max_read_calls;
+    engine.structured_tasks = chat.engine.structured_tasks;
+    let inherited = engine.inherit_session(&chat.engine, chat.id.as_deref());
+    chat.runtime.block_on(async {
+        engine.inherit_usage(&chat.engine).await;
+        if inherited && let Some(id) = chat.id.as_deref() {
+            for path in chat.engine.touched(id).await {
+                engine.touch(id, &path).await;
+            }
+        }
+    });
+    chat.engine = engine;
+    chat.settings = next;
+}
+
+fn set_active_agent(chat: &mut Chat, agent: Option<crate::agents::Agent>) -> Result<()> {
+    let mut next = chat.settings.clone();
+    next.agent = agent;
+    let engine = next.engine(&chat.store)?;
+    adopt_engine(chat, next, engine);
+    Ok(())
+}
+
+/// Drops a no-longer-valid active agent and returns to the session's own model.
+fn reset_active_agent(chat: &mut Chat) -> Result<()> {
+    let mut next = chat.settings.clone();
+    next.agent = None;
+    let engine = next.engine(&chat.store)?;
+    adopt_engine(chat, next, engine);
+    Ok(())
+}
+
+/// The fallback itself failed: keep no agent, no tools, and no inherited project route.
+fn fail_closed(chat: &mut Chat) {
+    use crate::permissions::{Level, Mode, Permissions};
+    let mut next = chat.settings.clone();
+    next.agent = None;
+    next.permissions = Permissions {
+        autosafe: false,
+        mode: Mode::Plan,
+        sandbox: crate::sandbox::SandboxPolicy::ReadOnly,
+        read: Level::Deny,
+        write: Level::Deny,
+        shell: Level::Deny,
+        web: Level::Deny,
+        mcp: Level::Deny,
+    };
+    next.execution = Execution::Plan;
+    next.session_policy = false;
+    next.jobs = 1;
+    next.tools = None;
+    next.local = false;
+    match next.engine(&chat.store) {
+        Ok(engine) => {
+            chat.engine = engine;
+            chat.settings = next;
+        }
+        Err(_) => {
+            chat.settings.agent = None;
+            chat.settings.permissions = next.permissions;
+            chat.engine = chat.engine.clone().with_agent(None).options(&chat.settings);
+        }
+    }
+}
+
 fn agent_names(list: &[crate::agents::Agent]) -> String {
     if list.is_empty() {
         crate::i18n::text("无").to_owned()
@@ -754,12 +1015,7 @@ fn agents(chat: &mut Chat, arg: &str, global: Option<&Path>) -> Result<String> {
         };
         Some(agent.clone())
     };
-    let mut next = chat.settings.clone();
-    next.agent = agent;
-    let engine = next.engine(&chat.store)?;
-    chat.runtime.block_on(engine.inherit_usage(&chat.engine));
-    chat.engine = engine;
-    chat.settings = next;
+    set_active_agent(chat, agent)?;
     Ok(match chat.settings.agent.as_ref() {
         None => crate::t!("已关闭自定义 Agent").to_owned(),
         Some(agent) => crate::t!(
@@ -781,17 +1037,38 @@ pub(crate) async fn mcp_summary(path: PathBuf) -> Result<String> {
     crate::mcp::doctor(&data, &registry)
 }
 
-fn checklist(messages: &[Value]) -> Result<String> {
-    if let Some(tasks) = crate::engine::latest_tasks(messages) {
-        return Ok(tasks
-            .as_array()
-            .ok_or_else(|| crate::t!("无效任务"))?
-            .iter()
-            .map(crate::engine::task_line)
-            .collect::<Vec<_>>()
-            .join("\n"));
+fn checklist(messages: &[Value], busy: bool) -> Result<String> {
+    let Some(tasks) = crate::engine::latest_tasks(messages) else {
+        return Ok(crate::t!("暂无任务清单").into());
+    };
+    let tasks = tasks.as_array().ok_or_else(|| crate::t!("无效任务"))?;
+    if tasks.is_empty() {
+        return Ok(crate::t!("暂无任务清单").into());
     }
-    Ok(crate::t!("暂无任务清单").into())
+    let done = tasks.iter().filter(|t| t["status"] == "completed").count();
+    let closed = tasks.iter().filter(|t| matches!(t["status"].as_str(), Some("cancelled" | "skipped"))).count();
+    let next = tasks.iter().find(|t| t["status"] == "in_progress")
+        .or_else(|| tasks.iter().find(|t| t["status"] == "pending"));
+    let state = if busy { "会话忙碌" } else { "当前空闲" };
+    let mut text = format!("{state} · 上次记录：已完成 {done}/{}", tasks.len());
+    if closed > 0 {
+        text.push_str(&format!(" · 取消或跳过 {closed}"));
+    }
+    // Only the latest assistant entry describes the current turn. WAL notes have no tag.
+    if !busy && messages.iter().rev().find(|m| m["role"] == "assistant").is_some_and(|m| {
+        m.get("lyon_interruption").is_some()
+            || m["content"].as_str().is_some_and(|s| s.starts_with("上次回合意外中断。请核对实际结果，避免重复执行。"))
+    }) {
+        text.push_str("\n上次回合中断，未确认的操作结果未知，请先核对再继续。");
+    }
+    if let Some(item) = next.and_then(|t| t["text"].as_str()) {
+        text.push_str(&format!("\n下一项：{item}"));
+    }
+    for task in tasks {
+        text.push('\n');
+        text.push_str(&crate::engine::task_line(task));
+    }
+    Ok(text)
 }
 
 #[derive(Clone, Copy)]
@@ -914,7 +1191,7 @@ fn doctor(chat: &Chat) -> Result<String> {
     if report["workspace_is_home"] == true { lines.push("当前工作区是整个用户主目录，建议用 /cd 切换到具体项目。".into()); }
     lines.push(privileges_line(&report));
     if report["background_group_guard"].is_object() {
-        lines.push("后台任务另强制 NoNewPrivs，禁止 setsid/setpgid 脱离任务组；需独立启动的应用请用前台 shell。".into());
+        lines.push("后台任务另强制 NoNewPrivs，允许子进程建组，禁止 setsid 脱离任务会话；需独立启动的应用请用前台 shell。".into());
     }
     if report["fixed_tmp_paths_may_be_blocked"] == true {
         lines.push("Landlock 不开放 /tmp：命令的 TMPDIR 已指向工作区私有目录，写死 /tmp 路径的程序（如 X11 锁文件）可能受限。".into());
@@ -1057,21 +1334,16 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             chat.switch_session(Some(new.clone()));
             Ok(crate::t!("已分叉：{new}", new = new))
         }
-        "/undo" => {
-            let sid = id()?.to_owned();
-            rt.block_on(store.undo(&sid))?;
-            let files = chat.engine.undo_files(&sid)?;
+        "/undo" | "/redo" => {
+            if crate::execution_policy(settings.permissions, settings.execution).write == crate::permissions::Level::Deny {
+                return Err("当前权限或模式禁止撤销或重做".into());
+            }
+            let redo = name == "/redo";
+            let files = rt.block_on(chat.engine.move_turn(id()?, redo))?;
+            let message = if redo { crate::t!("已重做一轮对话") } else { crate::t!("已撤销最后一轮对话") };
             if files > 0 {
-                Ok(format!("{} ({files} files)", crate::t!("已撤销最后一轮对话")))
-            } else { Ok(crate::t!("已撤销最后一轮对话").into()) }
-        }
-        "/redo" => {
-            let sid = id()?.to_owned();
-            rt.block_on(store.redo(&sid))?;
-            let files = chat.engine.redo_files(&sid)?;
-            if files > 0 {
-                Ok(format!("{} ({files} files)", crate::t!("已重做一轮对话")))
-            } else { Ok(crate::t!("已重做一轮对话").into()) }
+                Ok(format!("{message} ({files} files)"))
+            } else { Ok(message.into()) }
         }
         "/memory" => rt.block_on(store.recall(arg)),
         "/remember" | "/forget" if settings.execution == Execution::Plan => {
@@ -1115,6 +1387,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             Ok(crate::t!("近期项目：\n{rows}\n用法：{name} 目录", rows = rows, name = name))
         }
         "/trust" => {
+            let mut warning = None;
             let trusted = match arg {
                 "" | "status" => crate::permissions::trusted(&settings.root)?,
                 "allow" | "on" | "revoke" | "off" => {
@@ -1138,25 +1411,32 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                     if settings.session_policy { levels.restrict(settings.permissions); }
                     if settings.execution == Execution::Plan { levels.mode = Mode::Plan; }
                     chat.settings.set_permissions(levels);
-                    chat.engine = chat.engine.clone().options(&chat.settings);
+                    if let Err(error) = refresh_active_agent(chat) {
+                        warning = Some(error.to_string());
+                    }
                     policy?;
                     allow
                 }
                 _ => return Err(crate::t!("用法：/trust [status|allow|on|revoke|off]").into()),
             };
             let root = crate::platform::display_path(&chat.settings.root);
-            Ok(if trusted {
+            let mut message = if trusted {
                 crate::t!("已信任工作区：{}", root)
             } else {
                 crate::t!("未信任工作区：{}（项目权限只能收紧）", root)
-            })
+            };
+            if let Some(warning) = warning {
+                message.push('\n');
+                message.push_str(&warning);
+            }
+            Ok(message)
         }
         "/pwd" | "/cd" if arg.is_empty() => Ok(crate::platform::display_path(&settings.root)),
         "/cd" | "/open" | "/project" | "/projects" if !arg.is_empty() => {
             let path = match arg.strip_prefix("~/").or_else(|| (arg == "~").then_some("")) {
-                Some(subpath) => {
-                    PathBuf::from(std::env::var_os("HOME").ok_or_else(|| crate::t!("未设置 HOME"))?).join(subpath)
-                }
+                Some(subpath) => crate::platform::home()
+                    .ok_or_else(|| crate::t!("未设置 HOME"))?
+                    .join(subpath),
                 None => settings.root.join(arg),
             };
             let root = path.canonicalize()?;
@@ -1169,6 +1449,9 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             // that becomes the main directory is not added a second time.
             next.tools = settings.tools.as_ref().map(|t| moved_tools(t, &root)).transpose()?;
             next.hooks = next.hooks.in_workspace(&root);
+            if next.root != root && next.agent.as_ref().is_some_and(|a| a.origin == crate::agents::Origin::Project) {
+                next.agent = None;
+            }
             next.root = root;
             // `-f` paths were given against the previous directory; they are dropped with a
             // notice rather than resolved against the new one.
@@ -1181,7 +1464,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             chat.engine = engine;
             chat.store = store;
             chat.settings = next;
-            crate::profiles::set_env_profile(chat.settings.model.profile.as_deref(), &chat.settings.root);
+            chat.settings.apply_child_env();
             let root = crate::platform::display_path(&chat.settings.root);
             Ok(match dropped {
                 0 => crate::t!("工作目录：{root}", root = root),
@@ -1255,7 +1538,21 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
         }
         "/pin" | "/unpin" => pin(chat, name == "/pin", arg),
         "/worktrees" => worktrees(&settings.root, Some(store.directory()), arg),
-        "/read" => rt.block_on(tools(chat)?.call("read_file", &json!({"path":arg}).to_string())),
+        "/read" => {
+            use crate::permissions::{Level, rules};
+            let tools = tools(chat)?;
+            let base = crate::execution_policy(settings.permissions, settings.execution).read;
+            if base == Level::Deny { return Err("文件读取被拒绝".into()); }
+            let args = json!({"path": arg}).to_string();
+            let call = rules::Call::for_tools("read_file", &args, rules::target("read_file", &args), Some(tools));
+            // This local preview has no approval channel. Never treat a typed
+            // path as confirmation, or block the UI waiting for itself.
+            match call.resolve(Some(&settings.root))?.unwrap_or(base) {
+                Level::Deny => Err("文件读取被拒绝".into()),
+                Level::Ask => Err("读取文件需要批准；/read 不会自动批准。".into()),
+                Level::Allow => rt.block_on(tools.call("read_file", &args)),
+            }
+        }
         "/export" => {
             let messages = rt.block_on(store.load(id()?))?;
             let mut md = format!("# Lyon {}\n", id()?);
@@ -1267,12 +1564,20 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 }
             }
             if arg.is_empty() { return Ok(crate::t!("Markdown {} 字节，/export 路径 写入文件", md.len())); }
-            if settings.execution == Execution::Plan { return Err(crate::t!("plan 模式禁止写文件").into()); }
-            let writer = crate::tools::Tools::new(&settings.root, true, false)?;
-            rt.block_on(writer.call("write_file", &json!({"path":arg,"content":md}).to_string()))?;
+            use crate::permissions::{Level, rules};
+            let policy = crate::displayed_policy(settings.permissions, settings.execution);
+            if policy.write == Level::Deny { return Err("当前权限或模式禁止导出文件".into()); }
+            let writer = Tools::new(&settings.root, true, false)?.with_sandbox(policy.effective_sandbox());
+            let args = json!({"path":arg,"content":crate::store::redact_output(&md)}).to_string();
+            let call = rules::Call::for_tools("write_file", &args, rules::target("write_file", &args), Some(&writer));
+            match call.resolve(Some(&settings.root))?.unwrap_or(policy.write) {
+                Level::Allow => rt.block_on(writer.call("write_file", &args))?,
+                Level::Deny => return Err("导出路径被拒绝".into()),
+                Level::Ask => return Err("导出文件需要写入批准；/export 不会自动批准".into()),
+            };
             Ok(crate::t!("已导出：{arg}", arg = arg))
         }
-        "/tasks" => checklist(&rt.block_on(store.load(id()?))?),
+        "/tasks" => checklist(&rt.block_on(store.load(id()?))?, busy),
         "/context" => {
             let (total, context) = rt.block_on(store.context(id()?))?;
             let size = serde_json::to_vec(&context)?.len();
@@ -1298,7 +1603,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             // selects or clears a custom agent below.
             let s = &mut chat.settings;
             let spec = crate::model::detect_effort_spec(
-                s.model.api,
+                s.model.effective_api(),
                 &s.model.name,
                 Some(&s.model.origin()),
             );
@@ -1306,6 +1611,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 match name {
                     "/effort" => {
                         s.effort = spec.parse_input(arg)?;
+                        s.model.explicit_off = s.effort == crate::Effort::None;
                     }
                     "/mode" => {
                         s.select_execution(Execution::from_str(arg, false).map_err(|_| "mode: auto|accept-edits|plan")?)
@@ -1375,7 +1681,15 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                     let call = rules::Call::new(tool, &args, rules::target(tool, &args));
                     let policy = crate::execution_policy(settings.permissions, settings.execution);
                     let rule = call.resolve(Some(&settings.root))?;
-                    let decision = if policy.shell == Level::Deny || policy.mode == crate::permissions::Mode::Plan || rule == Some(Level::Deny) {
+                    let blocked = policy.shell == Level::Deny
+                        || policy.mode == crate::permissions::Mode::Plan
+                        || rule == Some(Level::Deny);
+                    // Match authorize_call: AutoSafe and global auto refuse dangerous shell
+                    // commands before any ask/allow decision, with the same reason.
+                    let danger = (!blocked && (policy.autosafe || crate::permissions::global_auto()))
+                        .then(|| crate::permissions::autosafe::evaluate_danger(&command))
+                        .flatten();
+                    let decision = if blocked || danger.is_some() {
                         Level::Deny
                     } else if rule == Some(Level::Ask) {
                         Level::Ask
@@ -1385,7 +1699,8 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                     } else { Level::Ask };
                     let sandbox = policy.effective_sandbox();
                     let preflight = sandbox.preflight().unwrap_or("no known backend blocker");
-                    return Ok(format!("{tool}: decision={} mandatory={} sandbox={} {} (not executed) · backend={} · {preflight}", decision.label(),
+                    let reason = danger.map(|hit| format!(" · reason={hit}")).unwrap_or_default();
+                    return Ok(format!("{tool}: decision={} mandatory={} sandbox={} {} (not executed) · backend={} · {preflight}{reason}", decision.label(),
                         decision == Level::Ask && rule == Some(Level::Ask), sandbox.label(), shell_network_status(), sandbox.backend()));
                 }
                 ["check", ..] => return Err("Usage: /permissions check shell|background_run <command>".into()),
@@ -1560,7 +1875,7 @@ pub(crate) fn handoff_prompt(path: &str) -> String {
 /// high-effort one, so the queue can headline it by the task alone.
 pub(crate) fn boost_prompt(task: &str) -> String {
     crate::t!(
-        "{task}\n请以 high 推理强度完成上述任务：先确认理解并列出计划，再逐步执行，严格验证每一步的结果，最后汇报完成情况与未完成项。",
+        "{task}\n请完成上述任务：先确认理解并列出计划，再逐步执行，严格验证每一步的结果，最后汇报完成情况与未完成项。",
         task = task
     )
 }
@@ -1963,9 +2278,49 @@ mod tests {
     }
 
     #[test]
+    fn round46_anonymous_session_grant_stops_at_explicit_switch() -> Result<()> {
+        use crate::permissions::{Level, project_path};
+        let root = scratch("anonymous-scope46")?;
+        std::fs::create_dir_all(root.join(".lyon"))?;
+        std::fs::write(project_path(&root), r#"{"write":"deny"}"#)?;
+        for target in ["old", "new"] {
+            let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
+            assert!(chat.id.is_none());
+            chat.settings.permissions.write = Level::Allow;
+            chat.settings.session_policy = true;
+            chat.switch_session(None);
+            assert_eq!(chat.settings.permissions.write, Level::Allow);
+            chat.switch_session(Some(target.into()));
+            assert!(!chat.settings.session_policy);
+            assert_eq!(chat.settings.permissions.write, Level::Deny);
+        }
+        std::fs::write(project_path(&root), "{")?;
+        let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
+        chat.settings.session_policy = true;
+        chat.switch_session(Some("unreadable".into()));
+        assert_eq!(chat.settings.permissions.mode, crate::permissions::Mode::Plan);
+        assert_eq!(chat.settings.permissions.read, Level::Deny);
+        Ok(())
+    }
+
+    #[test]
     fn permission_preset_command_is_session_only() -> Result<()> {
         use crate::permissions::{Level, Mode, Permissions};
         use crate::sandbox::SandboxPolicy;
+        // The panel and `permission_mode` read the global auto-approve file: rerun with a
+        // private configuration root so a developer machine cannot flip the labels.
+        if std::env::var_os("LYON_TEST_PRESET_ROOT").is_none() {
+            let config = scratch("permission-preset-config")?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("permission_preset_command_is_session_only")
+                .env("LYON_TEST_PRESET_ROOT", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .status()?;
+            std::fs::remove_dir_all(config)?;
+            assert!(status.success());
+            return Ok(());
+        }
         let root = scratch("permission-preset")?;
         let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
         let run = |chat: &mut Chat, arg: &str| execute(chat, "/permissions", arg, false);
@@ -2003,6 +2358,61 @@ mod tests {
         chat.switch_session(None);
         assert_eq!(chat.settings.permissions, Permissions::default());
         assert!(run(&mut chat, "mode")?.contains("preset=default"));
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p2_g4_c04_3_permissions_check_reflects_autosafe_danger_and_keeps_deny_ask() -> Result<()> {
+        use crate::permissions::Level;
+        if std::env::var_os("LYON_TEST_C04_3").is_none() {
+            let config = scratch("check-danger-config")?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("fs_p2_g4_c04_3_permissions_check_reflects_autosafe_danger_and_keeps_deny_ask")
+                .env("LYON_TEST_C04_3", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .status()?;
+            std::fs::remove_dir_all(config)?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let root = scratch("check-danger")?;
+        let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
+        let run = |chat: &mut Chat, arg: &str| execute(chat, "/permissions", arg, false);
+        for tool in ["shell", "background_run"] {
+            let prior = run(&mut chat, &format!("check {tool} rm -rf /"))?;
+            assert!(prior.contains(&format!("{tool}: decision=ask mandatory=false")), "{prior}");
+            assert!(!prior.contains("AutoSafe"), "{prior}");
+        }
+        run(&mut chat, "mode autosafe")?;
+        for tool in ["shell", "background_run"] {
+            let denied = run(&mut chat, &format!("check {tool} rm -rf /"))?;
+            assert!(denied.contains(&format!("{tool}: decision=deny")), "{denied}");
+            assert!(denied.contains("reason=AutoSafe [delete]: 拒绝递归删除根目录、用户目录或系统路径"), "{denied}");
+            let allowed = run(&mut chat, &format!("check {tool} git status -sb"))?;
+            assert!(allowed.contains(&format!("{tool}: decision=allow")), "{allowed}");
+            assert!(!allowed.contains("reason="), "{allowed}");
+        }
+        // Ordinary deny and ask controls remain independent of AutoSafe.
+        chat.settings.permissions.autosafe = false;
+        chat.settings.permissions.shell = Level::Deny;
+        let denied = run(&mut chat, "check shell rm -rf /")?;
+        assert!(denied.contains("shell: decision=deny"), "{denied}");
+        chat.settings.permissions.shell = Level::Ask;
+        let asked = run(&mut chat, "check background_run rm -rf /")?;
+        assert!(asked.contains("background_run: decision=ask mandatory=false"), "{asked}");
+        // Global auto-approve shares the danger denial and reason.
+        run(&mut chat, "global on")?;
+        assert!(crate::permissions::global_auto());
+        for tool in ["shell", "background_run"] {
+            let denied = run(&mut chat, &format!("check {tool} shutdown now"))?;
+            assert!(denied.contains(&format!("{tool}: decision=deny")), "{denied}");
+            assert!(denied.contains("reason=AutoSafe [power]: 拒绝关闭或重启主机"), "{denied}");
+        }
+        run(&mut chat, "global off")?;
+        assert!(!crate::permissions::global_auto());
+        drop(chat);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2192,6 +2602,520 @@ mod tests {
     }
 
     #[test]
+    fn fs_p1_050_trust_revoke_refreshes_active_agent() -> Result<()> {
+        const TEST: &str = "fs_p1_050_trust_revoke_refreshes_active_agent";
+        if std::env::var_os("LYON_TEST_TRUST_AGENT").is_none() {
+            let config = scratch("trust-agent-config")?;
+            let home = scratch("trust-agent-home")?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .arg(TEST)
+                .env("LYON_TEST_TRUST_AGENT", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .env("HOME", &home)
+                .output()?;
+            std::fs::remove_dir_all(config)?;
+            std::fs::remove_dir_all(home)?;
+            assert!(
+                output.status.success(),
+                "trust fixture failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root = scratch("trust-agent")?;
+        let global = crate::agents::global_dir()?;
+        std::fs::create_dir_all(&global)?;
+        std::fs::write(
+            global.join("shared.md"),
+            "---\ndescription: global agent\nmode: plan\nread: allow\n---\nGLOBAL-INSTRUCTION\n",
+        )?;
+        std::fs::create_dir_all(root.join(".lyon/agents"))?;
+        std::fs::write(
+            root.join(".lyon/agents/shared.md"),
+            "---\ndescription: project agent\n---\nPROJECT-STALE-INSTRUCTION\n",
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_thread = seen.clone();
+        let stopped = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut bytes = Vec::new();
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            let mut buf = [0u8; 1024];
+                            match socket.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    bytes.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        header_end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+                        let Some(header_end) = header_end else { continue };
+                        let header = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while bytes.len() < header_end + length {
+                            let mut buf = [0u8; 1024];
+                            match socket.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let request = if bytes.len() >= header_end + length {
+                            serde_json::from_slice::<Value>(&bytes[header_end..header_end + length]).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(request) = &request {
+                            seen_thread.lock().unwrap().push(request.clone());
+                        }
+                        let tag = request.as_ref()
+                            .and_then(|body| body["messages"].as_array())
+                            .and_then(|messages| messages.last())
+                            .and_then(|last| {
+                                (last["role"] == "user")
+                                    .then(|| last["content"].as_str())
+                                    .flatten()
+                            })
+                            .filter(|prompt| matches!(*prompt, "after" | "unchanged"));
+                        let message = if let Some(tag) = tag {
+                            json!({
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {"id": format!("{tag}-1"), "type": "function", "function": {
+                                        "name": "list_dir", "arguments": "{\"path\":\".\"}"}},
+                                    {"id": format!("{tag}-2"), "type": "function", "function": {
+                                        "name": "list_dir", "arguments": "{\"path\":\".\"}"}}
+                                ]
+                            })
+                        } else {
+                            json!({"role": "assistant", "content": "ok"})
+                        };
+                        let finish = if message["tool_calls"].is_array() { "tool_calls" } else { "stop" };
+                        let body = json!({"choices":[{"index":0,"message":message,"finish_reason":finish}]}).to_string();
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let (_rt, mut chat) = fixture_chat(
+            &root,
+            &root.join("db"),
+            &format!("http://{}/v1", addr),
+        )?;
+        execute(&mut chat, "/trust", "allow", false)?;
+        execute(&mut chat, "/agents", "shared", false)?;
+        assert_eq!(
+            chat.settings.agent.as_ref().map(|agent| agent.prompt.as_str()),
+            Some("PROJECT-STALE-INSTRUCTION")
+        );
+        assert_eq!(
+            chat.engine.agent().map(|agent| agent.prompt),
+            Some("PROJECT-STALE-INSTRUCTION".to_owned())
+        );
+        let id = chat.runtime.block_on(chat.store.create("trust-agent"))?;
+        chat.id = Some(id.clone());
+        chat.engine = chat.engine.with_max_tool_calls(1);
+        // Unchanged trust and definition: no rebuild, so the explicit tool limit stays.
+        execute(&mut chat, "/trust", "allow", false)?;
+        assert_eq!(chat.engine.max_tool_calls(), 1);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "unchanged", tx))?;
+        let unchanged_requests = seen.lock().unwrap().clone();
+        assert!(
+            unchanged_requests.iter().any(|body| body.to_string().contains("本批超过工具调用上限")),
+            "unchanged refresh keeps the explicit tool limit in behavior"
+        );
+        let system_contains = |requests: &[Value], needle: &str| {
+            requests.iter().any(|body| {
+                body["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["role"] == "system"
+                            && message["content"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(needle))
+                    })
+                })
+            })
+        };
+        assert!(
+            system_contains(&unchanged_requests, "PROJECT-STALE-INSTRUCTION"),
+            "first turn uses the project agent"
+        );
+        chat.engine.max_read_calls = Some(7);
+        chat.engine.structured_tasks = true;
+        seen.lock().unwrap().clear();
+        execute(&mut chat, "/trust", "revoke", false)?;
+        assert_eq!(chat.engine.max_read_calls, Some(7), "revoke keeps explicit read limit");
+        assert!(chat.engine.structured_tasks, "revoke keeps structured output state");
+        assert_eq!(
+            chat.settings.agent.as_ref().map(|agent| agent.prompt.as_str()),
+            Some("GLOBAL-INSTRUCTION"),
+            "revoking trust refreshes the active agent in session settings"
+        );
+        assert_eq!(
+            chat.engine.agent().map(|agent| agent.prompt),
+            Some("GLOBAL-INSTRUCTION".to_owned()),
+            "revoking trust refreshes the active agent in the engine"
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "after", tx))?;
+        let after_requests = seen.lock().unwrap().clone();
+        assert!(
+            system_contains(&after_requests, "GLOBAL-INSTRUCTION"),
+            "next turn uses the global agent"
+        );
+        assert!(
+            system_contains(&after_requests, "Plan first."),
+            "the stricter global agent permission cap still applies"
+        );
+        assert!(
+            !system_contains(&after_requests, "PROJECT-STALE-INSTRUCTION"),
+            "next turn has no stale project instructions"
+        );
+        assert!(
+            after_requests.iter().any(|body| body.to_string().contains("本批超过工具调用上限")),
+            "changed-definition rebuild keeps the explicit tool limit in behavior"
+        );
+        assert_eq!(chat.engine.max_tool_calls(), 1, "revoke keeps explicit tool limit");
+        let has_tool = |requests: &[Value], name: &str| {
+            requests.iter().any(|body| {
+                body["tools"].as_array().is_some_and(|tools| {
+                    tools.iter().any(|tool| tool["function"]["name"] == name)
+                })
+            })
+        };
+        chat.settings.permissions.read = crate::permissions::Level::Deny;
+        let base_permissions = chat.settings.permissions;
+        seen.lock().unwrap().clear();
+        execute(&mut chat, "/thinking", "off", false)?;
+        assert!(!chat.settings.thinking);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "thinking-off", tx))?;
+        let thinking_off = seen.lock().unwrap().clone();
+        assert!(system_contains(&thinking_off, "Plan first."), "settings-only options keep the agent plan cap");
+        assert!(system_contains(&thinking_off, "GLOBAL-INSTRUCTION"));
+        assert!(
+            !has_tool(&thinking_off, "read_file"),
+            "an agent allow cap does not lift a denied session read level"
+        );
+        assert_eq!(chat.settings.permissions, base_permissions);
+        seen.lock().unwrap().clear();
+        execute(&mut chat, "/agents", "off", false)?;
+        assert_eq!(chat.settings.permissions, base_permissions, "agents off keeps the session base");
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "agent-off", tx))?;
+        let agent_off = seen.lock().unwrap().clone();
+        assert!(!system_contains(&agent_off, "Plan first."), "agents off removes the agent plan cap");
+        assert!(!system_contains(&agent_off, "GLOBAL-INSTRUCTION"));
+        assert!(!has_tool(&agent_off, "read_file"), "the session denied read level remains");
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p1_050_trust_revoke_missing_model_does_not_retain_project_agent() -> Result<()> {
+        const TEST: &str = "fs_p1_050_trust_revoke_missing_model_does_not_retain_project_agent";
+        if std::env::var_os("LYON_TEST_TRUST_MISSING_MODEL").is_none() {
+            let config = scratch("trust-missing-config")?;
+            let home = scratch("trust-missing-home")?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .arg(TEST)
+                .env("LYON_TEST_TRUST_MISSING_MODEL", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .env("HOME", &home)
+                .output()?;
+            std::fs::remove_dir_all(config)?;
+            std::fs::remove_dir_all(home)?;
+            assert!(
+                output.status.success(),
+                "missing-model fixture failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        fn seen_server() -> (
+            String,
+            std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::thread::JoinHandle<()>,
+        ) {
+            use std::io::Write;
+            use std::net::TcpListener;
+            use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let seen_thread = seen.clone();
+            let stopped = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut socket, _)) => {
+                            let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut bytes = Vec::new();
+                            let mut header_end = None;
+                            while header_end.is_none() {
+                                let mut buf = [0u8; 1024];
+                                match socket.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        bytes.extend_from_slice(&buf[..n]);
+                                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            header_end = Some(pos + 4);
+                                        }
+                                    }
+                                }
+                            }
+                            let Some(header_end) = header_end else { continue };
+                            let header = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+                            let length = header.lines().find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            }).unwrap_or(0);
+                            while bytes.len() < header_end + length {
+                                let mut buf = [0u8; 1024];
+                                match socket.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            if bytes.len() >= header_end + length
+                                && let Ok(body) =
+                                    serde_json::from_slice::<Value>(&bytes[header_end..header_end + length])
+                            {
+                                seen_thread.lock().unwrap().push(body);
+                            }
+                            let body = json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}).to_string();
+                            let _ = write!(
+                                socket,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (format!("http://{}/v1", addr), seen, stop, handle)
+        }
+        let root = scratch("trust-missing")?;
+        let config = crate::platform::config_root()?;
+        let global = crate::agents::global_dir()?;
+        std::fs::create_dir_all(&global)?;
+        std::fs::write(
+            global.join("shared.md"),
+            "---\ndescription: global agent\nmodel: missing-profile\n---\nGLOBAL-INSTRUCTION\n",
+        )?;
+        std::fs::create_dir_all(root.join(".lyon/agents"))?;
+        std::fs::write(
+            root.join(".lyon/agents/shared.md"),
+            "---\ndescription: project agent\nmodel: project-endpoint\n---\nPROJECT-STALE-INSTRUCTION\n",
+        )?;
+        let (project_url, project_seen, project_stop, project_server) = seen_server();
+        let (session_url, session_seen, session_stop, session_server) = seen_server();
+        std::fs::write(
+            config.join("profiles.json"),
+            serde_json::to_vec(&json!({"profiles": {"project-endpoint": {
+                "base_url": project_url,
+                "model": "fixture"
+            }}}))?,
+        )?;
+        std::fs::write(
+            config.join("trusted.json"),
+            serde_json::to_vec(&vec![root.canonicalize()?])?,
+        )?;
+        let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), &session_url)?;
+        execute(&mut chat, "/agents", "shared", false)?;
+        assert_eq!(
+            chat.engine.agent().map(|agent| agent.prompt),
+            Some("PROJECT-STALE-INSTRUCTION".to_owned())
+        );
+        let id = chat.runtime.block_on(chat.store.create("trust-missing"))?;
+        chat.id = Some(id.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "before", tx))?;
+        assert_eq!(project_seen.lock().unwrap().len(), 1, "project endpoint served the project agent");
+        assert!(session_seen.lock().unwrap().is_empty());
+        let notice = execute(&mut chat, "/trust", "revoke", false)?;
+        assert!(notice.contains("未信任工作区"), "{notice}");
+        assert!(!crate::permissions::trusted(&root)?, "revoke is persisted");
+        assert!(
+            chat.settings.agent.is_none(),
+            "an unloadable global replacement must not retain the project agent in settings"
+        );
+        assert!(
+            chat.engine.agent().is_none(),
+            "an unloadable global replacement must not retain the project agent in the engine"
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "after", tx))?;
+        assert_eq!(project_seen.lock().unwrap().len(), 1, "revoked project endpoint receives no request");
+        {
+            let session_requests = session_seen.lock().unwrap();
+            assert_eq!(session_requests.len(), 1, "the session endpoint serves the next turn");
+            let system = session_requests[0]["messages"][0]["content"].as_str().unwrap_or_default();
+            assert!(
+                !system.contains("PROJECT-STALE-INSTRUCTION"),
+                "the rebuilt session engine has no stale project prompt: {system}"
+            );
+        }
+
+        // A fallback rebuild that itself fails must still deny tools and keep the
+        // session model, never the revoked project route.
+        execute(&mut chat, "/trust", "allow", false)?;
+        execute(&mut chat, "/agents", "shared", false)?;
+        chat.settings.jobs = 0;
+        let notice = execute(&mut chat, "/trust", "revoke", false)?;
+        assert!(notice.contains("未信任工作区"), "{notice}");
+        assert!(!crate::permissions::trusted(&root)?);
+        assert!(chat.settings.agent.is_none());
+        assert!(chat.engine.agent().is_none());
+        assert_eq!(chat.settings.jobs, 1, "fail closed repairs the invalid rebuild job count");
+        assert_eq!(chat.settings.permissions.read, crate::permissions::Level::Deny);
+        assert!(chat.settings.execution == Execution::Plan);
+        let project_requests = project_seen.lock().unwrap().len();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(256);
+        chat.runtime.block_on(chat.engine.turn(&id, "failclosed", tx))?;
+        assert_eq!(project_seen.lock().unwrap().len(), project_requests, "fail closed never uses the project endpoint");
+        {
+            let session_requests = session_seen.lock().unwrap();
+            assert_eq!(session_requests.len(), 2, "fail closed still uses the session model");
+            let request = session_requests.last().unwrap();
+            let system = request["messages"][0]["content"].as_str().unwrap_or_default();
+            assert!(!system.contains("PROJECT-STALE-INSTRUCTION"), "{system}");
+            assert!(
+                request["tools"].as_array().is_none_or(|tools| tools.is_empty()),
+                "fail closed advertises no tools: {}",
+                request["tools"]
+            );
+        }
+        project_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        session_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = project_server.join();
+        let _ = session_server.join();
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p1_050_trust_refresh_skips_unchanged_definitions() -> Result<()> {
+        const TEST: &str = "fs_p1_050_trust_refresh_skips_unchanged_definitions";
+        if std::env::var_os("LYON_TEST_TRUST_SKIP").is_none() {
+            let config = scratch("trust-skip-config")?;
+            let home = scratch("trust-skip-home")?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .arg(TEST)
+                .env("LYON_TEST_TRUST_SKIP", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .env("HOME", &home)
+                .output()?;
+            std::fs::remove_dir_all(config)?;
+            std::fs::remove_dir_all(home)?;
+            assert!(
+                output.status.success(),
+                "skip fixture failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let root = scratch("trust-skip")?;
+        let config = crate::platform::config_root()?;
+        let global = crate::agents::global_dir()?;
+        std::fs::create_dir_all(&global)?;
+        std::fs::write(
+            global.join("shared.md"),
+            "---\ndescription: global agent\n---\nGLOBAL-INSTRUCTION\n",
+        )?;
+        std::fs::write(
+            config.join("trusted.json"),
+            serde_json::to_vec(&vec![root.canonicalize()?])?,
+        )?;
+        let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
+        execute(&mut chat, "/agents", "shared", false)?;
+        chat.engine.max_read_calls = Some(7);
+        chat.engine.structured_tasks = true;
+        execute(&mut chat, "/trust", "revoke", false)?;
+        assert_eq!(chat.engine.max_read_calls, Some(7));
+        assert!(chat.engine.structured_tasks);
+        chat.engine.max_read_calls = Some(9);
+        execute(&mut chat, "/trust", "revoke", false)?;
+        assert_eq!(chat.engine.max_read_calls, Some(9), "unchanged trust does not rebuild");
+        std::fs::create_dir_all(root.join(".lyon/agents"))?;
+        std::fs::write(
+            root.join(".lyon/agents/shared.md"),
+            "---\ndescription: project agent\n---\nPROJECT-INSTRUCTION\n",
+        )?;
+        let default_tool_limit = chat.engine.max_tool_calls();
+        execute(&mut chat, "/trust", "allow", false)?;
+        // The trust change refreshes the project agent, then a repeated allow keeps it.
+        assert_eq!(
+            chat.engine.agent().map(|agent| agent.prompt),
+            Some("PROJECT-INSTRUCTION".to_owned())
+        );
+        assert_eq!(chat.engine.max_read_calls, Some(9), "changed definition keeps read limit");
+        assert_eq!(
+            chat.engine.max_tool_calls(),
+            default_tool_limit,
+            "a default tool limit is not turned into an explicit override"
+        );
+        chat.engine.max_read_calls = Some(13);
+        chat.engine.structured_tasks = true;
+        execute(&mut chat, "/trust", "allow", false)?;
+        assert_eq!(chat.engine.max_read_calls, Some(13), "unchanged definition does not rebuild");
+        assert!(chat.engine.structured_tasks);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn cd_and_open_reload_permissions_before_switching_and_keep_cli() -> Result<()> {
         use crate::permissions::{Level, Mode, project_path};
         let root = scratch("switch-permissions")?;
@@ -2275,6 +3199,73 @@ mod tests {
     }
 
     #[test]
+    fn fs_p2_g4_c02_1_hardened_git() -> Result<()> {
+        // The binary is a fixed system path where one exists, never a bare name a
+        // workspace could shadow; the null device is the platform's own.
+        let git = git_binary();
+        assert!(!git.contains("./") && !git.starts_with('~'), "{git}");
+        #[cfg(unix)]
+        assert!(
+            std::path::Path::new("/usr/bin/git").is_file() == (git == "/usr/bin/git"),
+            "{git}"
+        );
+        #[cfg(windows)]
+        assert!(git.ends_with("git.exe"), "{git}");
+        assert_eq!(
+            crate::platform::null_device(),
+            if cfg!(windows) { "NUL" } else { "/dev/null" }
+        );
+        // A real run reads no configuration of the user or the machine: a global
+        // file that would fail the command is ignored.
+        let root = scratch("hardened-git")?;
+        let global = root.join("gitconfig");
+        std::fs::write(&global, "[init]\n\tdefaultBlob = missing\n")?;
+        let run = hardened_git(
+            &root,
+            &["init", "--quiet"],
+            true,
+            Some(Duration::from_secs(20)),
+        )?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(run.stderr.as_deref().unwrap_or_default())
+        );
+        assert!(
+            run.stderr.as_deref().unwrap_or_default().is_empty(),
+            "{}",
+            String::from_utf8_lossy(run.stderr.as_deref().unwrap_or_default())
+        );
+        assert!(root.join(".git").is_dir());
+        // Hooks under the repository are never run: the hooks path points at the
+        // null device, so a committed pre-commit script stays inert.
+        std::fs::create_dir_all(root.join(".git").join("hooks"))?;
+        std::fs::write(root.join(".git").join("hooks").join("pre-commit"), "#!/bin/sh\ntouch hook-ran\n")?;
+        hardened_git(&root, &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "x"], true, None)?;
+        assert!(!root.join("hook-ran").exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p2_g4_c02_2_cd_tilde_home() -> Result<()> {
+        let root = scratch("cd-tilde")?;
+        let (rt, mut chat) = chat(&root)?;
+        let home = crate::platform::home().expect("test machine has a home");
+        let home = home.canonicalize().unwrap_or(home);
+        let out = execute(&mut chat, "/cd", "~", false)?;
+        assert_eq!(out, format!("工作目录：{}", home.display()));
+        assert_eq!(chat.settings.root, home, "~ is platform::home()");
+        assert_eq!(execute(&mut chat, "/cd", "~/", false)?, out, "trailing slash is the same");
+        assert!(execute(&mut chat, "/cd", "~/lyon-does-not-exist-{}", false).is_err());
+        assert_eq!(chat.settings.root, home, "a failed /cd keeps the root");
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn project_commands_switch_without_exposing_sessions_from_other_roots() -> Result<()> {
         let root = std::env::temp_dir().join(format!("lyon-project-{}", std::process::id()));
         std::fs::create_dir_all(root.join("new project"))?;
@@ -2304,6 +3295,43 @@ mod tests {
         execute(&mut chat, "/variants", "high", false)?;
         assert_eq!(chat.settings.effort, Effort::High);
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_write_gates_and_export57() -> Result<()> {
+        use crate::permissions::Level;
+        let root = scratch("local-write57")?;
+        let (rt, mut chat) = chat(&root)?;
+        let id = rt.block_on(chat.store.create("session"))?;
+        rt.block_on(chat.store.append(&id, 0, &[
+            json!({"role":"user","content":"prompt"}),
+            json!({"role":"assistant","content":"done token=PRIVATE57", "reasoning_content":"DRAFT57"}),
+        ]))?;
+        chat.id = Some(id);
+        for (mode, write, sandbox) in [
+            (Execution::Plan, Level::Allow, crate::sandbox::SandboxPolicy::Off),
+            (Execution::Auto, Level::Deny, crate::sandbox::SandboxPolicy::Off),
+            (Execution::Auto, Level::Ask, crate::sandbox::SandboxPolicy::WorkspaceWrite),
+            (Execution::Auto, Level::Allow, crate::sandbox::SandboxPolicy::ReadOnly),
+        ] {
+            chat.settings.execution = mode;
+            chat.settings.permissions.write = write;
+            chat.settings.permissions.sandbox = sandbox;
+            assert!(execute(&mut chat, "/export", "safe.md", false).is_err());
+            assert!(!root.join("safe.md").exists());
+            for op in ["install", "update", "remove", "uninstall"] {
+                let err = execute(&mut chat, "/plugins", &format!("{op} local57"), false).unwrap_err();
+                assert!(err.to_string().contains("写入授权"), "{err}");
+            }
+        }
+        chat.settings.permissions.sandbox = crate::sandbox::SandboxPolicy::WorkspaceWrite;
+        assert!(execute(&mut chat, "/plugins", "install local57", true).is_err());
+        execute(&mut chat, "/export", "safe.md", false)?;
+        let text = std::fs::read_to_string(root.join("safe.md"))?;
+        assert!(text.contains("prompt") && text.contains("done"));
+        assert!(!text.contains("PRIVATE57") && !text.contains("DRAFT57"));
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2338,6 +3366,70 @@ mod tests {
 
     fn chat(root: &Path) -> Result<(tokio::runtime::Runtime, Chat)> {
         chat_at(root, &root.join("sessions.db"))
+    }
+
+    fn task_record(tasks: Value) -> [Value; 2] {
+        [
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{
+                "name":"update_tasks","arguments":json!({"tasks":tasks}).to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"Task checklist updated."}),
+        ]
+    }
+
+    #[test]
+    fn tasks_command_interruption_busy_and_later_reply() -> Result<()> {
+        let root = scratch("tasks-interrupted")?;
+        let (rt, mut chat) = chat(&root)?;
+        let id = rt.block_on(chat.store.create("tasks"))?;
+        chat.id = Some(id.clone());
+        let mut history = task_record(json!([
+            {"text":"准备","status":"completed"}, {"text":"检查","status":"in_progress"}
+        ])).to_vec();
+        history.extend([
+            json!({"role":"assistant","lyon_interruption":"cancelled","content":"private-error"}),
+            json!({"role":"assistant","content":"上次回合意外中断。请核对实际结果，避免重复执行。running 表示结果未知。tool: running (private-args)"}),
+            json!({"role":"user","content":"进度？"}),
+            json!({"role":"assistant","content":"[已取消]","lyon_interruption":"cancelled"}),
+        ]);
+        rt.block_on(chat.store.append(&id, 0, &history))?;
+        let recovered = checklist(&history[..4], false)?;
+        assert!(recovered.contains("结果未知") && !recovered.contains("private"));
+        let idle = execute(&mut chat, "/tasks", "", false)?;
+        assert!(idle.contains("上次记录") && idle.contains("当前空闲"), "{idle}");
+        assert!(idle.contains("中断") && idle.contains("结果未知"));
+        assert!(idle.contains("已完成 1/2") && idle.contains("下一项：检查"));
+        assert!(idle.contains("☑ 准备\n◐ 检查") && !idle.contains("private"));
+        let busy = execute(&mut chat, "/tasks", "", true)?;
+        assert!(busy.contains("会话忙碌") && !busy.contains("中断"));
+        use crate::terminal::{Command::Local, command_busy};
+        let attached = command_busy(Local("/tasks"), false, true);
+        assert_eq!(execute(&mut chat, "/tasks", "", attached)?, busy);
+        assert!(!command_busy(Local("/diff"), false, true));
+        assert!(command_busy(Local("/tasks"), true, false));
+        rt.block_on(chat.store.append(&id, history.len(), &[
+            json!({"role":"user","content":"继续"}), json!({"role":"assistant","content":"已核对"}),
+        ]))?;
+        let later = execute(&mut chat, "/tasks", "", false)?;
+        assert!(later.contains("上次记录") && !later.contains("中断") && !later.contains("结果未知"));
+        Ok(())
+    }
+
+    #[test]
+    fn tasks_command_empty_and_closed_items() -> Result<()> {
+        assert_eq!(checklist(&task_record(json!([])), false)?, "暂无任务清单");
+        let root = scratch("tasks-closed")?;
+        let (rt, mut chat) = chat(&root)?;
+        let id = rt.block_on(chat.store.create("tasks"))?;
+        chat.id = Some(id.clone());
+        assert_eq!(execute(&mut chat, "/tasks", "", false)?, "暂无任务清单");
+        rt.block_on(chat.store.append(&id, 0, &task_record(json!([
+            {"text":"取消项","status":"cancelled"}, {"text":"跳过项","status":"skipped"}
+        ]))))?;
+        let closed = execute(&mut chat, "/tasks", "", false)?;
+        assert!(closed.contains("已完成 0/2") && closed.contains("取消或跳过 2"), "{closed}");
+        assert!(!closed.contains("下一项") && closed.contains("⊘ 取消项"));
+        assert!(closed.lines().any(|line| line == "⊘ 跳过项"), "{closed}");
+        Ok(())
     }
 
     #[test]
@@ -2394,6 +3486,37 @@ mod tests {
         assert_eq!(fs::read_to_string(&marker)?, "a");
         workflow_in(&chat, &b, &dir)?;
         assert_eq!(fs::read_to_string(&marker)?, "ab");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ctr01_read_checks_policy_and_live_file_rules() -> Result<()> {
+        use crate::permissions::Level;
+        use std::fs;
+        let root = scratch("read-policy")?;
+        let (_rt, mut chat) = chat(&root)?;
+        fs::create_dir(root.join("folder"))?;
+        fs::create_dir(root.join(".lyon"))?;
+        fs::write(root.join("folder/sample.txt"), "READ42")?;
+        let rules = root.join(".lyon/permission-rules.json");
+        let path = "folder/sample.txt";
+        assert!(execute(&mut chat, "/read", path, false)?.contains("READ42"));
+        for level in [Level::Deny, Level::Ask] {
+            chat.settings.permissions.read = level;
+            assert!(execute(&mut chat, "/read", path, false).is_err());
+        }
+        chat.settings.permissions.read = Level::Allow;
+        for rule in [r#"{"deny":["read_file(folder)"]}"#, r#"{"ask":["read_file(folder/sample.txt)"]}"#, "{"] {
+            fs::write(&rules, rule)?;
+            for alias in [path, "./folder/sample.txt", "folder//./sample.txt"] {
+                assert!(!execute(&mut chat, "/read", alias, false).unwrap_err().to_string().contains("READ42"));
+            }
+        }
+        fs::remove_file(rules)?;
+        assert!(execute(&mut chat, "/read", path, false)?.contains("READ42"));
+        assert!(execute(&mut chat, "/read", "../sample.txt", false).is_err());
+        drop(chat);
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -2986,6 +4109,38 @@ mod tests {
         Ok(())
     }
 
+    /// `git rev-parse --show-toplevel` ends its output with a newline and nothing else
+    /// may go: a repository directory whose name ends in a space, or is Chinese, is
+    /// still found among the worktrees and marked as the current one.
+    #[test]
+    fn tri37_worktrees_list_keeps_a_trailing_space_in_the_repository_path() -> Result<()> {
+        let temp = scratch("worktrees-trailing-space")?;
+        for name in ["项目 ", "项目"] {
+            let root = temp.join(name);
+            std::fs::create_dir_all(&root)?;
+            git(&root, &["init", "-q", "-b", "master"])?;
+            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"])?;
+            let sha8 = &git(&root, &["rev-parse", "HEAD"])?[..8];
+            let (rt, mut chat) = chat_at(&root, &temp.join("sessions.db"))?;
+            for arg in ["", "list"] {
+                let listing = execute(&mut chat, "/worktrees", arg, false)?;
+                assert_eq!(
+                    listing,
+                    format!(
+                        "{} · master · {sha8} · 当前\n· 1 个工作树",
+                        root.display()
+                    ),
+                    "{name:?} /worktrees {arg:?}"
+                );
+            }
+            drop(chat);
+            drop(rt);
+            std::fs::remove_dir_all(&root)?;
+        }
+        std::fs::remove_dir_all(&temp)?;
+        Ok(())
+    }
+
     /// `/diff` reads git from one place, the main worktree of a repository whose local
     /// configuration stays out of the way, and refuses anywhere else before git runs.
     #[test]
@@ -3503,7 +4658,7 @@ mod tests {
             "the task is the first line: {boost}"
         );
         assert!(
-            boost.contains("严格验证") && boost.contains("high"),
+            boost.contains("严格验证") && !boost.contains("high"),
             "{boost}"
         );
         assert_eq!(crate::terminal::headline(&boost), "整理测试");

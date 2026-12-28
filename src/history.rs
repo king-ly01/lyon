@@ -144,7 +144,15 @@ pub fn show(
     };
     let end = boundary(&tx, &id)?;
     let start: Option<i64> = match limit {
-        Some(n) => tx.query_row("SELECT seq FROM session_message WHERE session_id = ?1 AND (?3 IS NULL OR id < ?3) ORDER BY seq DESC LIMIT 1 OFFSET ?2", (&id, n-1,&end), |r| r.get(0)).optional()?,
+        Some(n) => tx.query_row(
+            "SELECT seq FROM session_message
+            WHERE session_id = ?1 AND (?3 IS NULL OR id < ?3)
+              AND (NOT json_valid(data) OR (json_type(data,'$.summary') IS NOT 'true' AND json_type(data,'$.internal') IS NOT 'true'))
+            ORDER BY seq DESC LIMIT 1 OFFSET ?2",
+            (&id, n - 1, &end),
+            |r| r.get(0),
+        )
+        .optional()?,
         None => None,
     };
     let mut messages = tx.prepare(
@@ -271,6 +279,54 @@ mod import_tests {
         let missing = dir.join("missing.db");
         assert!(import(&missing, &store, None).await.is_err());
         assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn tri41_replay_limit_counts_only_visible_messages() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lyon-show-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = tri41_exercise(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        result
+    }
+
+    fn tri41_exercise(dir: &Path) -> Result<()> {
+        let path = dir.join("legacy.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(r#"
+            CREATE TABLE session_v2(id, title, directory, parent_id, time_archived, time_updated);
+            CREATE TABLE session_message(id, session_id, seq, type, data);
+            CREATE TABLE session_part(message_id, ordinal, type, data);
+            INSERT INTO session_message VALUES
+                ('u','s',3,'user','{"text":"question\u001b\u0007"}'),
+                ('a','s',20,'assistant','{"content":[{"type":"text","text":"tail"},{"type":"tool","text":"secret"}]}'),
+                ('c','s',26,'compaction','{"summary":"internal"}'),
+                ('summary','s',27,'assistant','{"summary":true,"content":[{"type":"text","text":"internal"}]}'),
+                ('internal','s',28,'assistant','{"internal":true,"content":[{"type":"text","text":"internal"}]}');
+            INSERT INTO session_part VALUES
+                ('a',2,'text','{"type":"text","text":"middle"}'),
+                ('a',1,'text','{"type":"text","text":"first\u0000"}');
+        "#)?;
+        let cwd = std::env::current_dir()?.canonicalize()?;
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('s','title',?1,NULL,NULL,1)",
+            [cwd.to_str().unwrap()],
+        )?;
+        drop(db);
+        let replay = |limit: Option<i64>| -> Result<String> {
+            let mut out = Vec::new();
+            show(&path, false, Some("s"), limit, false, &mut out)?;
+            Ok(String::from_utf8(out)?)
+        };
+        assert_eq!(replay(Some(1))?, "正在压缩上下文\n");
+        assert_eq!(
+            replay(Some(2))?,
+            "first\nmiddle\ntail\n正在压缩上下文\n"
+        );
+        let full = "› question\nfirst\nmiddle\ntail\n正在压缩上下文\n";
+        assert_eq!(replay(Some(5))?, full);
+        assert_eq!(replay(None)?, full);
         Ok(())
     }
 }

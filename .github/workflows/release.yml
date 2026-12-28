@@ -14,6 +14,22 @@ permissions:
   contents: write
 
 jobs:
+  tag-check:
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Reject non-version refs before distribution
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          n='(0|[1-9][0-9]*)'
+          part="($n|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          pattern="^v$n[.]$n[.]$n(-$part([.]$part)*)?([+][0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$"
+          [[ $TAG =~ $pattern ]] || { echo 'Expected a v-prefixed semantic version' >&2; exit 1; }
+
   build:
     name: ${{ matrix.asset }}
     if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
@@ -143,7 +159,7 @@ jobs:
 
   release:
     name: Publish
-    needs: build
+    needs: [build, tag-check]
     if: startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 25
     runs-on: ubuntu-latest
@@ -166,14 +182,21 @@ jobs:
 
   npm:
     name: Offline npm tarballs & npmmirror sync
-    needs: release
-    if: always() && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    needs: [release, tag-check]
+    if: always() && !cancelled() && needs.tag-check.result == 'success' && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Require the manifest version to match the release
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          test "v$version" = "$TAG"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -271,8 +294,8 @@ jobs:
 
   aliyun-oss:
     name: Sync China Aliyun OSS mirror
-    needs: [release, npm]
-    if: always() && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success' && needs.npm.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != '' && needs.npm.result == 'success'))
+    needs: [release, npm, tag-check]
+    if: always() && !cancelled() && needs.tag-check.result == 'success' && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success' && needs.npm.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != '' && needs.npm.result == 'success'))
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -301,14 +324,15 @@ jobs:
           fi
           mkdir -p dist/npm
           gh release download "$TAG" -D dist --pattern 'lyon-*.tar.gz' --pattern 'lyon-*.zip' --pattern 'SHA256SUMS'
-          gh release download "$TAG" -D dist/npm --pattern '*.tgz' || true
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release download "$TAG" -D dist/npm --pattern '*.tgz'
           node --test scripts/sync-aliyun-oss.test.mjs
           node scripts/sync-aliyun-oss.mjs dist "$TAG"
 
   gitee-dist:
     name: Sync China Gitee mirror (lyon-dist)
-    needs: [release]
-    if: always() && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    needs: [release, tag-check]
+    if: always() && !cancelled() && needs.tag-check.result == 'success' && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:

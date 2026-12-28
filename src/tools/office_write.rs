@@ -120,6 +120,8 @@ pub(super) fn create(v: &Value) -> Result<Vec<u8>> {
 }
 fn para(s: &str, props: &str) -> String {
     let body = s
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .split('\n')
         .map(|t| format!(r#"<w:t xml:space="preserve">{t}</w:t>"#))
         .collect::<Vec<_>>()
@@ -167,6 +169,7 @@ fn word(p: &mut Package, v: &Value) -> Result<&'static str> {
             "heading" => {
                 let n = section
                     .get("level")
+                    .filter(|v| !v.is_null())
                     .map_or(Some(1), Value::as_u64)
                     .filter(|n| (1..=3).contains(n))
                     .ok_or("heading level must be 1-3")?;
@@ -176,7 +179,7 @@ fn word(p: &mut Package, v: &Value) -> Result<&'static str> {
             "callout" => {
                 s += &para(
                     &text(value),
-                    r#"<w:shd w:fill="E4F3FF"/><w:ind w:left="200"/>"#,
+                    r#"<w:shd w:val="clear" w:fill="E4F3FF"/><w:ind w:left="200"/>"#,
                 )
             }
             "bullets" => {
@@ -189,7 +192,7 @@ fn word(p: &mut Package, v: &Value) -> Result<&'static str> {
             }
             "table" => {
                 let rows = table(section.get("table").unwrap_or(section))?;
-                s += "<w:tbl><w:tblGrid>";
+                s += r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid>"#;
                 s += &"<w:gridCol/>".repeat(rows[0].len());
                 s += "</w:tblGrid>";
                 for (i, row) in rows.iter().enumerate() {
@@ -197,7 +200,7 @@ fn word(p: &mut Package, v: &Value) -> Result<&'static str> {
                     for cell in *row {
                         s += "<w:tc>";
                         if i == 0 {
-                            s += r#"<w:tcPr><w:shd w:fill="D0E4F7"/></w:tcPr>"#
+                            s += r#"<w:tcPr><w:shd w:val="clear" w:fill="D0E4F7"/></w:tcPr>"#
                         }
                         s += &para(&text(cell), "");
                         s += "</w:tc>"
@@ -258,14 +261,14 @@ fn excel(p: &mut Package, v: &Value) -> Result<&'static str> {
                 let a = format!("{}{r}", col(c + 1));
                 let cell = match value {
                     Value::String(s) if s.starts_with('=') => {
-                        if s[1..].trim().is_empty() || s.len() > 8193 {
+                        if s[1..].trim().is_empty() || s.encode_utf16().count() > 8193 {
                             return Err("invalid formula length".into());
                         }
                         format!("><f>{}</f>", esc(&s[1..]))
                     }
                     Value::String(s) if s.encode_utf16().count() <= 32767 => format!(
                         r#" t="inlineStr"><is><t xml:space="preserve">{}</t></is>"#,
-                        esc(s)
+                        esc(s).replace('\r', "&#13;")
                     ),
                     Value::Bool(b) => format!(r#" t="b"><v>{}</v>"#, u8::from(*b)),
                     Value::Number(n) => format!("><v>{n}</v>"),
@@ -292,14 +295,27 @@ fn excel(p: &mut Package, v: &Value) -> Result<&'static str> {
     )?;
     Ok(main)
 }
+fn drawing_runs(escaped: &str, props: &str) -> String {
+    escaped
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(|line| format!("<a:r>{props}<a:t>{line}</a:t></a:r>"))
+        .collect::<Vec<_>>()
+        .join("<a:br/>")
+}
 fn shape(id: u32, kind: &str, y: u32, height: u32, size: u32, lines: &[String]) -> String {
     let mut s = format!(
         r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{kind}"/><p:cNvSpPr/><p:nvPr><p:ph type="{kind}" idx="{id}"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="520000" y="{y}"/><a:ext cx="11000000" cy="{height}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>"#
     );
+    let props = format!(
+        r#"<a:rPr lang="en-US" sz="{size}"><a:solidFill><a:srgbClr val="204060"/></a:solidFill></a:rPr>"#
+    );
     for line in lines {
         s += &format!(
-            r#"<a:p><a:pPr><a:buNone/></a:pPr><a:r><a:rPr lang="en-US" sz="{size}"><a:solidFill><a:srgbClr val="204060"/></a:solidFill></a:rPr><a:t>{line}</a:t></a:r></a:p>"#
-        )
+            "<a:p><a:pPr><a:buNone/></a:pPr>{}</a:p>",
+            drawing_runs(line, &props)
+        );
     }
     s + "</p:txBody></p:sp>"
 }
@@ -318,8 +334,8 @@ fn ppt_table(v: &Value, y: u32) -> Result<String> {
         let color = if i == 0 { "B4D6ED" } else { "EDF4FA" };
         for cell in *row {
             s += &format!(
-                r#"<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400"/><a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:tcPr></a:tc>"#,
-                text(cell)
+                r#"<a:tc><a:txBody><a:bodyPr/><a:p>{}</a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:tcPr></a:tc>"#,
+                drawing_runs(&text(cell), r#"<a:rPr sz="1400"/>"#)
             );
         }
         s += "</a:tr>";
@@ -436,6 +452,7 @@ fn slides(p: &mut Package, v: &Value) -> Result<&'static str> {
         )?;
         let notes_path = format!("ppt/{note}");
         let lines = text(&slide["notes"])
+            .replace("\r\n", "\n")
             .split('\n')
             .map(str::to_owned)
             .collect::<Vec<_>>();
@@ -463,4 +480,244 @@ fn slides(p: &mut Package, v: &Value) -> Result<&'static str> {
     p.rels(main, &rels)?;
     p.part(main,"presentationml.presentation.main",&(pres+r#"</p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>"#))?;
     Ok(main)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const READER_TIMEOUT: Duration = Duration::from_secs(120);
+
+    fn sample() -> Value {
+        json!({
+            "path": "t.docx",
+            "format": "docx",
+            "title": "T",
+            "sections": [
+                {"type": "table", "headers": ["A", "B", "C"], "rows": [["1", "2", "3"], ["x", "<&>", "z"]]},
+                {"callout": "note"},
+                {"table": {"headers": ["Name"], "rows": [["v1"], ["v2"]]}},
+                {"type": "bullets", "items": ["b"]},
+                {"type": "table", "headers": ["Name", "Units"], "rows": [["R&D", 42]]}
+            ]
+        })
+    }
+    /// The `word/document.xml` unpacked from a generated package.
+    fn document(bytes: &[u8]) -> String {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        Read::read_to_string(&mut zip.by_name("word/document.xml").unwrap(), &mut xml).unwrap();
+        xml
+    }
+    fn available(program: &str) -> bool {
+        Command::new(program)
+            .arg(if program == "pdftotext" {
+                "-v"
+            } else {
+                "--version"
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    /// Runs a reader to completion, giving up after `READER_TIMEOUT` so it cannot hang the suite.
+    fn run(command: &mut Command) -> Result<()> {
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait()? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => return Err(format!("reader exited with {status}").into()),
+                None if start.elapsed() > READER_TIMEOUT => {
+                    child.kill()?;
+                    child.wait()?;
+                    return Err("reader timed out".into());
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
+    #[test]
+    fn docx_tables_have_properties_then_grid_then_rows() -> Result<()> {
+        let xml = document(&create(&sample())?);
+        let mut tables = xml.split("<w:tbl>").skip(1);
+        for (cols, count) in [(3, 3), (1, 3), (2, 2)] {
+            let (table, _) = tables.next().unwrap().split_once("</w:tbl>").unwrap();
+            let (props, rest) = table
+                .strip_prefix("<w:tblPr>")
+                .unwrap()
+                .split_once("</w:tblPr>")
+                .unwrap();
+            assert!(props.contains("<w:tblW "));
+            let (grid, rows) = rest
+                .strip_prefix("<w:tblGrid>")
+                .unwrap()
+                .split_once("</w:tblGrid>")
+                .unwrap();
+            assert_eq!(grid.matches("<w:gridCol").count(), cols);
+            assert!(rows.starts_with("<w:tr>"));
+            assert_eq!(rows.matches("<w:tr>").count(), count);
+            for row in rows.split("<w:tr>").skip(1) {
+                assert_eq!(row.matches("<w:tc>").count(), cols);
+            }
+        }
+        assert!(tables.next().is_none());
+        Ok(())
+    }
+
+    fn xlsx_cells(bytes: &[u8]) -> Vec<String> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        Read::read_to_string(
+            &mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(),
+            &mut xml,
+        )
+        .unwrap();
+        xml.split("<t xml:space=\"preserve\">")
+            .skip(1)
+            .map(|t| t.split_once("</t>").unwrap().0.to_owned())
+            .collect()
+    }
+
+    /// XML parsers normalize a literal CR in a document to LF; only `&#13;` survives the round trip.
+    #[test]
+    fn tri34_xlsx_inline_strings_preserve_carriage_returns() -> Result<()> {
+        let bytes = create(&json!({
+            "format": "xlsx",
+            "path": "a.xlsx",
+            "sheets": [{"name": "S", "rows": [["A\rB", "A\r\nB", "A\nB", "<&>\r"]]}]
+        }))?;
+        let cells = xlsx_cells(&bytes);
+        assert_eq!(
+            cells,
+            ["A&#13;B", "A&#13;\nB", "A\nB", "&lt;&amp;&gt;&#13;"]
+        );
+        assert!(
+            !cells.iter().any(|c| c.contains('\r')),
+            "literal CR is normalized to LF by XML parsers: {cells:?}"
+        );
+        // Serialized text is not proof: the reader must decode `&#13;` back to the original bytes.
+        // `multimodal::office` is private, so go through the real `read_file` entry on disk.
+        let root = std::env::temp_dir().join(format!("lyon-tri34-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let tools = crate::tools::Tools::new(&root, false, false)?;
+        tools.restore_file_state("a.xlsx", None, Some(&bytes), false)?;
+        let (text, images) =
+            super::super::multimodal::read(&tools, "read_file", &json!({"path": "a.xlsx"}))?
+                .ok_or("read_file returned no media summary")?;
+        assert!(images.is_empty());
+        assert_eq!(
+            text,
+            "Sheets: 1\nSheet 1: S\nA1: A\rB\nB1: A\r\nB\nC1: A\nB\nD1: <&>\r\n"
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+    #[test]
+    fn tri34_other_formats_keep_standard_escaping() -> Result<()> {
+        let xml = document(&create(&json!({
+            "path": "t.docx",
+            "format": "docx",
+            "title": "T",
+            "sections": [{"type": "bullets", "items": ["A\rB"]}]
+        }))?);
+        // Normalize lone CR to a Word line break, not a literal control or entity.
+        assert!(xml.contains(r#"A</w:t><w:br/><w:t xml:space="preserve">B"#));
+        assert!(!xml.contains('\r'));
+        assert!(!xml.contains("&#13;"));
+        Ok(())
+    }
+
+    /// LibreOffice and pdftotext are optional: without them the check is skipped, with them the
+    /// generated package must load and every cell must survive to the rendered text.
+    #[test]
+    fn docx_tables_load_in_optional_external_reader() -> Result<()> {
+        if !available("soffice") {
+            eprintln!("soffice is not installed: external reader check skipped");
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!(
+            "lyon-office-write-{}-{}",
+            std::process::id(),
+            crate::platform::serial()
+        ));
+        std::fs::create_dir(&root)?;
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _temp = Temp(root.clone());
+        std::fs::write(root.join("t.docx"), create(&sample())?)?;
+        run(Command::new("soffice")
+            .current_dir(&root)
+            .arg(format!(
+                "-env:UserInstallation=file://{}",
+                root.join("lo").display()
+            ))
+            .args(["--headless", "--convert-to", "pdf", "t.docx"]))?;
+        let pdf = root.join("t.pdf");
+        assert!(
+            std::fs::read(&pdf).is_ok_and(|b| b.starts_with(b"%PDF-")),
+            "soffice produced no pdf"
+        );
+        if !available("pdftotext") {
+            eprintln!("pdftotext is not installed: cell text check skipped");
+            return Ok(());
+        }
+        run(Command::new("pdftotext")
+            .arg("-layout")
+            .arg(&pdf)
+            .arg(root.join("t.txt")))?;
+        let text = std::fs::read_to_string(root.join("t.txt"))?;
+        eprintln!("{text}");
+        for cell in ["Name", "Units", "R&D", "42", "v1", "v2", "<&>"] {
+            assert!(
+                text.contains(cell),
+                "{cell} missing from rendered text:\n{text}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch45 {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn word_crlf() {
+        assert!(!para("a\r\nb", "").contains('\r'));
+    }
+    #[test]
+    fn nullable_heading() {
+        create(&json!({"format":"docx","path":"a.docx","title":"T","sections":[{"heading":"Hi","level":null}]})).unwrap();
+    }
+    #[test]
+    fn shape_lines() {
+        assert!(shape(2, "title", 1, 2, 3, &["a\nb".into()]).contains("<a:br/>"));
+    }
+    #[test]
+    fn table_lines() {
+        assert!(
+            ppt_table(&json!({"headers":["a\nb"],"rows":[]}), 1)
+                .unwrap()
+                .contains("<a:br/>")
+        );
+    }
+    #[test]
+    fn formula_unicode() {
+        create(&json!({"format":"xlsx","path":"a.xlsx","sheets":[{"name":"a","rows":[[format!("=LEN(\"{}\")","中".repeat(3000))]]}]})).unwrap();
+    }
 }

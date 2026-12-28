@@ -134,19 +134,67 @@ async fn ensure_session(slot: &mut Option<BrowserSession>) -> crate::Result<&mut
     Ok(slot.as_mut().expect("session just initialized"))
 }
 
-struct BrowserSession {
+struct BrowserProcess {
     child: Child,
+    group: crate::platform::Group,
     user_data_dir: PathBuf,
+}
+
+impl BrowserProcess {
+    fn new(mut child: Child, user_data_dir: PathBuf) -> crate::Result<Self> {
+        let Some(group) = crate::platform::Group::of(&child) else {
+            terminate_child(&mut child);
+            remove_profile_dir(&user_data_dir);
+            return Err("browser: failed to start process group".into());
+        };
+        Ok(Self {
+            child,
+            group,
+            user_data_dir,
+        })
+    }
+}
+
+impl Drop for BrowserProcess {
+    fn drop(&mut self) {
+        self.group.kill();
+        terminate_child(&mut self.child);
+        remove_profile_dir(&self.user_data_dir);
+    }
+}
+
+struct BrowserSession {
+    _process: BrowserProcess,
     ws: WsClient,
     next_id: u64,
     page_enabled: bool,
     broken: bool,
 }
 
-impl Drop for BrowserSession {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = std::fs::remove_dir_all(&self.user_data_dir);
+fn terminate_child(child: &mut Child) {
+    let _ = child.start_kill();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn remove_profile_dir(path: &Path) {
+    for attempt in 0..10 {
+        if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+            return;
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -155,68 +203,39 @@ impl BrowserSession {
         let bin = discover_binary().ok_or(
             "browser: no Chromium/Chrome binary found (set LYON_CHROME_BIN or install chromium)",
         )?;
+        Self::launch_with_bin(bin).await
+    }
+
+    async fn launch_with_bin(bin: PathBuf) -> crate::Result<Self> {
         let user_data_dir = create_private_profile_dir()?;
 
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--headless")
-            .arg("--disable-gpu")
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", user_data_dir.display()));
-        if matches!(
-            std::env::var("LYON_BROWSER_NO_SANDBOX").ok().as_deref(),
-            Some("1" | "true" | "TRUE")
-        ) {
-            cmd.arg("--no-sandbox");
-        }
-        cmd.arg("about:blank")
-            .stdin(Stdio::null())
+        let mut cmd = browser_command(&bin, &user_data_dir);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
-                let _ = std::fs::remove_dir_all(&user_data_dir);
+                remove_profile_dir(&user_data_dir);
                 return Err(format!("browser: failed to launch {}: {err}", bin.display()).into());
             }
         };
+        let mut process = BrowserProcess::new(child, user_data_dir)?;
 
-        let stderr = child
+        let stderr = process
+            .child
             .stderr
             .take()
             .ok_or("browser: failed to capture Chromium stderr")?;
 
-        let (host, port) = match read_devtools_endpoint(stderr).await {
-            Ok(ep) => ep,
-            Err(err) => {
-                let _ = child.start_kill();
-                let _ = std::fs::remove_dir_all(&user_data_dir);
-                return Err(err);
-            }
-        };
-
-        let ws_url = match fetch_page_ws_url(&host, port).await {
-            Ok(url) => url,
-            Err(err) => {
-                let _ = child.start_kill();
-                let _ = std::fs::remove_dir_all(&user_data_dir);
-                return Err(err);
-            }
-        };
-
-        let ws = match WsClient::connect(&ws_url).await {
-            Ok(ws) => ws,
-            Err(err) => {
-                let _ = child.start_kill();
-                let _ = std::fs::remove_dir_all(&user_data_dir);
-                return Err(err);
-            }
-        };
+        let (host, port) = read_devtools_endpoint(stderr).await?;
+        let ws_url = fetch_page_ws_url(&host, port).await?;
+        let ws = WsClient::connect(&ws_url).await?;
 
         Ok(Self {
-            child,
-            user_data_dir,
+            _process: process,
             ws,
             next_id: 1,
             page_enabled: false,
@@ -230,6 +249,17 @@ impl BrowserSession {
         params: Value,
         watch_event: Option<&str>,
     ) -> crate::Result<(Value, bool)> {
+        self.send_cdp_with_timeout(method, params, watch_event, CDP_TIMEOUT)
+            .await
+    }
+
+    async fn send_cdp_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        watch_event: Option<&str>,
+        timeout: Duration,
+    ) -> crate::Result<(Value, bool)> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({
@@ -242,11 +272,12 @@ impl BrowserSession {
             return Err(err);
         }
 
-        let deadline = Instant::now() + CDP_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut saw_event = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.broken = true;
                 return Err(format!("browser: CDP command {method} timed out").into());
             }
             let text = match tokio::time::timeout(remaining, self.ws.recv_text()).await {
@@ -255,7 +286,10 @@ impl BrowserSession {
                     self.broken = true;
                     return Err(err);
                 }
-                Err(_) => return Err(format!("browser: CDP command {method} timed out").into()),
+                Err(_) => {
+                    self.broken = true;
+                    return Err(format!("browser: CDP command {method} timed out").into());
+                }
             };
             let msg: Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
@@ -473,6 +507,23 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     let mut out = text[..end].to_owned();
     out.push_str("\n...[truncated]");
     out
+}
+
+fn browser_command(bin: &Path, user_data_dir: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--headless")
+        .arg("--disable-gpu")
+        .arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", user_data_dir.display()));
+    if matches!(
+        std::env::var("LYON_BROWSER_NO_SANDBOX").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.arg("about:blank");
+    crate::platform::own_group(&mut cmd);
+    cmd
 }
 
 fn create_private_profile_dir() -> crate::Result<PathBuf> {
@@ -1302,6 +1353,317 @@ pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn hanging_cdp_ws_url() -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let request = String::from_utf8_lossy(&buf);
+            let key = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap();
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept_key(&key)
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut sink = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        format!("ws://{addr}/devtools/page/test")
+    }
+
+    fn idle_child() -> Child {
+        let mut cmd;
+        #[cfg(windows)]
+        {
+            cmd = Command::new("cmd");
+            cmd.args(["/C", "ping -n 31 127.0.0.1 > NUL"]);
+        }
+        #[cfg(not(windows))]
+        {
+            cmd = Command::new("sleep");
+            cmd.arg("30");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::platform::own_group(&mut cmd);
+        cmd.kill_on_drop(true).spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cdp_timeout_marks_session_broken() {
+        let ws_url = hanging_cdp_ws_url().await;
+        let ws = WsClient::connect(&ws_url).await.unwrap();
+        let user_data_dir = std::env::temp_dir().join(format!(
+            "lyon-browser-timeout-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+        let mut session = BrowserSession {
+            _process: BrowserProcess::new(idle_child(), user_data_dir).unwrap(),
+            ws,
+            next_id: 1,
+            page_enabled: false,
+            broken: false,
+        };
+        let result = session
+            .send_cdp_with_timeout(
+                "Runtime.evaluate",
+                json!({}),
+                None,
+                Duration::from_millis(150),
+            )
+            .await;
+        assert!(
+            result.unwrap_err().to_string().contains("timed out"),
+            "expected a CDP timeout"
+        );
+        assert!(
+            session.broken,
+            "CDP timeout must mark the session broken"
+        );
+        drop(session);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_running(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next());
+                !matches!(state, Some('Z') | Some('X'))
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancel_during_launch_cleans_profile_and_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (handshake_tx, handshake_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = format!(
+                r#"[{{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/test"}}]"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            drop(stream);
+            let (mut ws_stream, _) = listener.accept().await.unwrap();
+            let _ = handshake_tx.send(());
+            let mut sink = [0u8; 1024];
+            while let Ok(n) = ws_stream.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "lyon-browser-cancel-test-{}-{}",
+            std::process::id(),
+            PROFILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let script_path = base.join("fake-chromium");
+        let profile_path_file = base.join("profile.path");
+        let grandchild_pid_file = base.join("grandchild.pid");
+        let child_pid_file = base.join("child.pid");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho $$ > '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in --user-data-dir=*) printf '%s' \"${{arg#--user-data-dir=}}\" > '{}' ;; esac\ndone\necho 'DevTools listening on ws://127.0.0.1:{}/devtools/browser/test' >&2\nwait\n",
+                grandchild_pid_file.display(),
+                child_pid_file.display(),
+                profile_path_file.display(),
+                port,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handle = tokio::spawn(BrowserSession::launch_with_bin(script_path));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (profile_dir, grandchild_pid) = loop {
+            let profile = std::fs::read_to_string(&profile_path_file)
+                .ok()
+                .map(|s| PathBuf::from(s.trim()));
+            let grandchild = std::fs::read_to_string(&grandchild_pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            if let (Some(profile), Some(grandchild)) = (profile, grandchild) {
+                break (profile, grandchild);
+            }
+            assert!(Instant::now() < deadline, "fake Chromium did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(3), handshake_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(profile_dir.exists());
+        assert!(process_running(grandchild_pid));
+
+        handle.abort();
+        let _ = handle.await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (profile_dir.exists() || process_running(grandchild_pid))
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let profile_removed = !profile_dir.exists();
+        let grandchild_running = process_running(grandchild_pid);
+        if grandchild_running {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            profile_removed,
+            "profile directory leaked after cancelling launch"
+        );
+        assert!(
+            !grandchild_running,
+            "process group survived cancelling launch"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn drop_kills_process_group_and_removes_profile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "lyon-browser-drop-test-{}-{}",
+            std::process::id(),
+            PROFILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let profile_dir = base.join("profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::write(profile_dir.join("marker"), b"x").unwrap();
+        let script_path = base.join("fake-chromium");
+        let grandchild_pid_path = base.join("grandchild.pid");
+        let child_pid_path = base.join("child.pid");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nsleep 30 &\necho $! > \"$LYON_TEST_GRANDCHILD_PID\"\necho $$ > \"$LYON_TEST_CHILD_PID\"\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = browser_command(&script_path, &profile_dir);
+        cmd.env("LYON_TEST_GRANDCHILD_PID", &grandchild_pid_path)
+            .env("LYON_TEST_CHILD_PID", &child_pid_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (grandchild_pid, child_pid) = loop {
+            let grandchild = std::fs::read_to_string(&grandchild_pid_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            let direct = std::fs::read_to_string(&child_pid_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            if let (Some(grandchild), Some(direct)) = (grandchild, direct) {
+                break (grandchild, direct);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fake Chromium did not write its pid files"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(Some(child_pid), child.id().map(|pid| pid as i32));
+        assert!(process_running(grandchild_pid));
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let session = BrowserSession {
+            _process: BrowserProcess::new(child, profile_dir.clone()).unwrap(),
+            ws: WsClient {
+                stream,
+                read_buf: Vec::new(),
+            },
+            next_id: 1,
+            page_enabled: false,
+            broken: false,
+        };
+        drop(session);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut running = process_running(grandchild_pid);
+        while running && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            running = process_running(grandchild_pid);
+        }
+        let profile_removed = !profile_dir.exists();
+        if running {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            !running,
+            "grandchild in the browser process group survived Drop"
+        );
+        assert!(
+            profile_removed,
+            "profile directory was not removed on Drop"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires a launchable Chromium"]

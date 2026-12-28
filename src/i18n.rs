@@ -272,7 +272,7 @@ fn read_language(path: &Path) -> Option<Lang> {
         return None;
     }
     let text = std::str::from_utf8(&bytes[..read]).ok()?;
-    Lang::parse(text)
+    Lang::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
 /// The translation macro. `t!("就绪")` looks the string up; `t!("含 {} 张图片", n)`
@@ -355,6 +355,13 @@ mod tests {
         assert!(matrix.iter().all(|row| row.len() == ALL.len()));
         let reference: Vec<_> = matrix.iter().map(|r| r[0].as_str()).collect();
         for key in [
+            "再按一次 Ctrl+C 退出",
+            "再按一次 Esc 清空输入（并存入历史）",
+            "并行工具 ({}): {}",
+            "正在检查更新…",
+            "选择思考强度",
+            "插件与扩展检索中心（输入关键词过滤）",
+            "用法：/boost [--effort none|minimal|low|medium|high|xhigh|max] <任务>",
             "发现新版本 Lyon v{}（当前 v{}）",
             "包含重要修复",
             "立即更新",
@@ -412,12 +419,12 @@ mod tests {
         }
     }
 
-    /// The placeholder names of a template in order: `{}` as the running index
-    /// `N`, `{0}` as `0`, `{name}` as `name`.
+    /// The placeholder tokens of a template in order. `{}` stays distinct from
+    /// `{0}` because an anonymous placeholder advances the running positional
+    /// index while a numbered one addresses that index without advancing.
     fn placeholders(template: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut rest = template;
-        let mut running = 0usize;
         while let Some(open) = rest.find('{') {
             let after = &rest[open + 1..];
             if let Some(stripped) = after.strip_prefix('{') {
@@ -427,8 +434,7 @@ mod tests {
             let Some(close) = after.find('}') else { break };
             let spec = &after[..close];
             if spec.is_empty() {
-                out.push(format!("{running}"));
-                running += 1;
+                out.push("{}".to_owned());
             } else if spec.bytes().all(|byte| byte.is_ascii_digit())
                 || spec.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             {
@@ -437,6 +443,15 @@ mod tests {
             rest = &after[close + 1..];
         }
         out
+    }
+
+    #[test]
+    fn placeholders_keep_anonymous_and_numbered_forms_distinct() {
+        assert_eq!(placeholders("{} 与 {}"), vec!["{}", "{}"]);
+        assert_eq!(placeholders("{0} 与 {1}"), vec!["0", "1"]);
+        assert_ne!(placeholders("{} 与 {}"), placeholders("{0} 与 {1}"));
+        assert_eq!(placeholders("{name} {}"), vec!["name", "{}"]);
+        assert_eq!(placeholders("{{literal}} {}"), vec!["{}"]);
     }
 
     #[test]
@@ -525,4 +540,17 @@ mod tests {
         assert_eq!(current(), Lang::En);
         assert_eq!(text("就绪"), lookup(Lang::En, "就绪"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batch45_language_bom() {
+    let d = std::env::temp_dir().join(format!("lang45-{}", std::process::id()));
+    std::fs::create_dir(&d).unwrap();
+    let f = d.join("lang");
+    std::fs::write(&f, "\u{feff}en\n").unwrap();
+    let lang = read_language(&f);
+    std::fs::remove_file(f).unwrap();
+    std::fs::remove_dir(d).unwrap();
+    assert_eq!(lang, Some(Lang::En));
 }

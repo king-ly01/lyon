@@ -22,8 +22,9 @@ const modelState = { currentModelId: 'lyon-default', availableModels: [{ modelId
 const workspace = realpathSync(process.cwd())
 const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'lyon-orca')
 const backend = realpathSync(binary)
+const SESSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const statePath = id => {
-  if (typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) throw Error('Invalid session ID')
+  if (typeof id !== 'string' || !SESSION_ID.test(id)) throw Error('Invalid session ID')
   if (!isAbsolute(stateDir)) throw Error('Expected absolute state directory')
   let parent = stateDir
   while (!lstatSync(parent, { throwIfNoEntry: false })) {
@@ -232,22 +233,31 @@ function tree(child) {
   return found
 }
 
+class InvalidParams extends Error {}
+
+function activeSession(params) {
+  const session = sessions.get(params?.sessionId)
+  if (!session) throw new InvalidParams('Unknown session')
+  return session
+}
+
 async function turn(session, { sessionId, prompt }) {
-  if (session.child) throw Error('Turn already running')
-  if (!Array.isArray(prompt) || prompt.some(block => block.type !== 'text' || typeof block.text !== 'string')) {
-    throw Error('Only text prompts are supported')
+  if (!Array.isArray(prompt) || prompt.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
+    throw new InvalidParams('Only text prompts are supported')
   }
   let text = prompt.map(block => block.text).join('\n')
-  if (!text.trim()) throw Error('Expected nonempty text')
+  if (!text.trim()) throw new InvalidParams('Expected nonempty text')
   if (!session.resume && session.rules) text = `${session.rules}\n\n${text}`
-  if (Buffer.byteLength(text) > 4194304) throw Error('Expected 1–4194304 bytes of text')
+  if (Buffer.byteLength(text) > 4194304) throw new InvalidParams('Expected 1–4194304 bytes of text')
   const args = ['--output-format', 'stream-json']
   if (flags.has('--allow-read')) args.push('--allow-read')
   if (session.resume) args.push('--resume', session.resume)
   if (flags.has('--legacy-argv')) {
-    if (Buffer.byteLength(text) > 12000 || text.includes('\0')) throw Error('Legacy CLI requires text up to 12000 bytes without NUL')
+    if (Buffer.byteLength(text) > 12000 || text.includes('\0')) throw new InvalidParams('Legacy CLI requires text up to 12000 bytes without NUL')
     args.push(`--prompt=${text}`)
   } else args.push('--prompt-stdin')
+  // The request is well formed by now; a turn already running is a state conflict.
+  if (session.child) throw Error('Turn already running')
   const child = spawn(backend, args, { cwd: workspace, detached: !windows, windowsHide: true })
   const stderr = Buffer.alloc(4096)
   let used = 0
@@ -379,35 +389,60 @@ async function turn(session, { sessionId, prompt }) {
 async function handle(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) return send({ id: null, error: { code: -32600, message: 'Invalid request' } })
   const { id, method, params = {} } = request
-  if (method === 'session/cancel') {
-    const s = sessions.get(params?.sessionId)
-    if (s?.child) { s.cancelled = true; stop(s.child) }
-    return
+  if (id != null && typeof id !== 'string' && !Number.isSafeInteger(id)) {
+    return send({ id: null, error: { code: -32600, message: 'Invalid request id' } })
   }
-  if (id == null) return
+  const notification = id == null
+  if (notification && method !== 'session/cancel') return
   try {
     let result
     if (method === 'initialize') {
-      if (params.protocolVersion !== 1) throw Error('Expected ACP protocol version 1')
+      if (!params || typeof params !== 'object' || Array.isArray(params) || params.protocolVersion !== 1) throw new InvalidParams('Expected ACP protocol version 1')
       initialized = true
       result = { protocolVersion: 1, agentInfo: { name: 'lyon', title: 'Lyon', version: '1.0.0' }, agentCapabilities: { loadSession: false, sessionCapabilities: { resume: {} } }, authMethods: [], _meta: { modelState } }
     } else if (!initialized) throw Error('Initialize first')
     else if (method === 'x.ai/models/list') result = modelState
-    else if (method === 'session/set_model' && sessions.has(params.sessionId) && params.modelId === modelState.currentModelId) result = {}
-    else if (method === 'session/new' || method === 'session/resume') {
-      if (!isAbsolute(params.cwd) || realpathSync(params.cwd) !== workspace) throw Error('Workspace does not match the launch directory')
-      if (params.mcpServers?.length) throw Error('External MCP configuration is unsupported')
-      if (params.additionalDirectories?.length) throw Error('Additional directories are unsupported')
+    else if (method === 'session/cancel') {
+      const s = activeSession(params)
+      if (s.child) { s.cancelled = true; stop(s.child) }
+      result = {}
+    } else if (method === 'session/set_model') {
+      activeSession(params)
+      if (params.modelId !== modelState.currentModelId) throw new InvalidParams('Unknown model')
+      result = {}
+    } else if (method === 'session/new' || method === 'session/resume') {
+      // These are caller-supplied parameters: a shape the bridge cannot use is
+      // -32602 Invalid params, never an internal -32603.
+      if (!params || typeof params !== 'object' || Array.isArray(params)) throw new InvalidParams('Expected a params object')
+      const cwd = params.cwd
+      let resolved
+      try { resolved = typeof cwd === 'string' && isAbsolute(cwd) ? realpathSync(cwd) : null }
+      catch { resolved = null }
+      if (resolved !== workspace) throw new InvalidParams('Workspace does not match the launch directory')
+      // Unsupported they may be, but the optional fields still have a shape: checked
+      // before any session is created or any state is read.
+      if (params.mcpServers !== undefined && (!Array.isArray(params.mcpServers) || params.mcpServers.some(server => !server || typeof server !== 'object' || Array.isArray(server)))) {
+        throw new InvalidParams('Expected mcpServers to be an array of objects')
+      }
+      if (params.additionalDirectories !== undefined && (!Array.isArray(params.additionalDirectories) || params.additionalDirectories.some(dir => typeof dir !== 'string'))) {
+        throw new InvalidParams('Expected additionalDirectories to be an array of strings')
+      }
+      if (params.mcpServers?.length) throw new InvalidParams('External MCP configuration is unsupported')
+      if (params.additionalDirectories?.length) throw new InvalidParams('Additional directories are unsupported')
       if (method === 'session/new') {
         const sessionId = randomUUID()
         statePath(sessionId)
         sessions.set(sessionId, { rules: typeof params._meta?.rules === 'string' ? params._meta.rules : '' })
         result = { sessionId, models: modelState }
       } else {
+        if (typeof params.sessionId !== 'string' || !SESSION_ID.test(params.sessionId)) throw new InvalidParams('Invalid session ID')
         const file = statePath(params.sessionId)
         let fd
         try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)) }
-        catch (err) { throw err.code === 'ELOOP' ? Error('Unsafe session state') : err }
+        catch (err) {
+          if (err.code === 'ENOENT') throw new InvalidParams('Unknown session')
+          throw err.code === 'ELOOP' ? Error('Unsafe session state') : err
+        }
         let saved
         try {
           const info = fstatSync(fd)
@@ -424,12 +459,12 @@ async function handle(request) {
         sessions.set(params.sessionId, { resume: saved.resume })
         result = { models: modelState }
       }
-    } else if (method === 'session/prompt' && sessions.has(params.sessionId)) {
-      result = await turn(sessions.get(params.sessionId), params)
-    } else return send({ id, error: { code: -32601, message: 'Unknown method or session' } })
-    send({ id, result })
+    } else if (method === 'session/prompt') {
+      result = await turn(activeSession(params), params)
+    } else return send({ id, error: { code: -32601, message: 'Unknown method' } })
+    if (!notification) send({ id, result })
   } catch (error) {
-    send({ id, error: { code: -32603, message: error instanceof SyntaxError ? 'Invalid CLI stream' : error.message } })
+    if (!notification) send({ id, error: { code: error instanceof InvalidParams ? -32602 : -32603, message: error instanceof SyntaxError ? 'Invalid CLI stream' : error.message } })
   }
 }
 let stopping = false
@@ -446,7 +481,13 @@ process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 try {
   for await (const line of boundedLines(process.stdin, 'Request')) {
-    try { void handle(JSON.parse(line)) }
+    // Await non-turn dispatch; a running prompt must not block its own cancel.
+    try {
+      const request = JSON.parse(line)
+      const result = handle(request)
+      if (request?.method === 'session/prompt') result.catch(shutdown)
+      else await result
+    }
     catch { send({ id: null, error: { code: -32700, message: 'Invalid JSON' } }) }
   }
 } catch (err) {

@@ -308,11 +308,11 @@ def check_requests(requests, expected):
     for index, body_ in enumerate(requests):
         if body_.get("stream") is not True:
             raise BenchError(f"request {index} was not sent with \"stream\": true")
-        if "stream_options" in body_:
-            raise BenchError(f"request {index} carried a stream_options key")
+        if body_.get("stream_options") != {"include_usage": True}:
+            raise BenchError(f"request {index} did not request usage")
         if body_.get("model") != "bench":
             raise BenchError(f"request {index} used model {body_.get('model')!r}, not 'bench'")
-    log(f"sanity: {len(requests)} chat request(s) all used stream=true, no stream_options, model=bench")
+    log(f"sanity: {len(requests)} chat request(s) all used stream=true, include_usage=true, model=bench")
 
 
 def table(rows):

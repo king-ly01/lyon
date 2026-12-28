@@ -15,6 +15,12 @@ import threading
 import time
 
 
+# The checked checklist row reaches the PTY styled: the dock paints the glyph and
+# the task text with separate SGR attributes, so '✓ check-it' never appears
+# literally. Match the glyph and text through any run of style codes or spaces.
+CHECKED_ROW = re.compile(r'[☑✓](?:\x1b\[[0-9;]*m|\s)+check-it')
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -58,6 +64,13 @@ class Model(http.server.BaseHTTPRequestHandler):
             reason = 'tool_calls'
         elif prompt.startswith('Summarize this conversation'):
             delta = dict(content='PRIVATE_COMPACTION')
+        if last['role'] == 'tool' and last['content'] == 'Task checklist updated.':
+            # The checklist follow-up request ends with the tool result, so its last
+            # message is the tool role with that content — not the 'tasks-probe'
+            # prompt. Hold the answer until the PTY watcher reports the styled
+            # checked row, which makes the dock render deterministic; bounded by the
+            # watcher timeout so a missing row still fails the assertion promptly.
+            server.tasks_seen.wait(5)
         events = [({'reasoning_content': 'THOUGHT_PROBE'}, None), (delta, reason)]
         data = ''.join('data: ' + json.dumps(dict(choices=[dict(index=0, delta=d, finish_reason=r)]))
                        + '\n\n' for d, r in events) + 'data: [DONE]\n\n'
@@ -197,7 +210,7 @@ def check(binary, server, mode):
         server.started.clear()
         server.release.clear()
 
-        def send(keys, expected):
+        def send(keys, expected, seen=None):
             os.write(master, keys.encode())
             data = bytearray()
             deadline = time.monotonic() + 5
@@ -211,6 +224,8 @@ def check(binary, server, mode):
                 if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
                     raise AssertionError((keys, expected, data[-1200:].decode(errors='replace')))
                 data.extend(os.read(master, 65536))
+                if seen is not None and CHECKED_ROW.search(data.decode(errors='replace')):
+                    seen.set()
             for hidden in (b'SECRET_URL', b'HIDDEN_ARG', b'PRIVATE_COMPACTION', '任务完成。'.encode()):
                 assert hidden not in data
             return data.decode(errors='replace')
@@ -248,10 +263,11 @@ def check(binary, server, mode):
             send('/forget persistent-note\r', 'plan 模式禁止修改记忆')
             send('/thinking off\r', 'thinking off ·')
             out = send('probe\r', None)
-            assert 'THOUGHT_PROBE' not in out and '▸ 思考过程 · ' in out and 'ANSWER_probe' in out
+            assert 'THOUGHT_PROBE' not in out and '▸ 思考 · ' in out and 'ANSWER_probe' in out
             req = server.requests[-1]
             assert req['model'] == 'beta' and req['reasoning_effort'] == 'high'
-            assert json.loads((config / 'profiles.json').read_text())['profiles']['beta']['effort'] == 'high'
+            saved = json.loads((config / 'profiles.json').read_text())['profiles']['beta']
+            assert saved['model_efforts']['beta'] == 'high' and 'effort' not in saved, saved
             assert req['messages'][0]['role'] == 'system'
             send('/thinking on\r', 'thinking on ·')
             assert 'THOUGHT_PROBE' in send('visible\r', None)
@@ -313,17 +329,20 @@ def check(binary, server, mode):
                             '/usr/bin/touch unexpected; /usr/bin/cat'], cwd=root, env=env, check=True)
             send('/diff\r', '无法安全读取差异')
             assert not (root / 'unexpected').exists()
-            assert '☑ check-it' in send('tasks-probe\r', None)
+            server.tasks_seen.clear()
+            tasks_out = send('tasks-probe\r', None, server.tasks_seen)
+            plain = re.sub(r'\x1b\[[0-9;]*m', '', tasks_out)
+            assert ('☑ check-it' in plain or '✓ check-it' in plain), tasks_out[-800:]
             send('/tasks\r', '☑ check-it')
             send('\x1b', '就绪')
             server.started.clear()
             server.release.clear()
             send('blocking\r', 'Ctrl+C 取消')
             assert server.started.wait(3)
-            send('discarded\r', '排队 1')
+            send('/later discarded\r', '排队 1')
             send('/queue\r', 'discarded')
             send('/queue clear\r', '已清空排队（1 项）')
-            send('queued\r', '排队 1')
+            send('/later queued\r', '排队 1')
             assert 'ANSWER_queued' in send('\x03', None)
             server.release.set()
             send('/compact\r', None)
@@ -431,6 +450,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
     server.requests = []
     server.started = threading.Event()
     server.release = threading.Event()
+    server.tasks_seen = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         plain_approval(Path(sys.argv[1]).resolve(), server)

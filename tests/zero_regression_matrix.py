@@ -54,7 +54,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             event(dict(choices=[dict(index=0, delta=delta, finish_reason=reason)]))
 
         if prompt == 'partial':
-            fn = dict(name='shell', arguments=json.dumps(dict(command='printf PARTIAL_RESULT; exit 1')))
+            fn = dict(name='shell', arguments=json.dumps(dict(command="printf '%s_%s' PARTIAL RESULT; exit 1")))
             send(dict(tool_calls=[dict(index=0, id='cmd', type='function', function=fn)]), 'tool_calls')
         else:
             if prompt == 'long':
@@ -157,7 +157,7 @@ def check(p, server):
     print('PASS B27 model rows')
     p.tm('send-keys', 'Escape')
     p.wait('就绪')
-    frame = p.ask('partial', '部分完成', '/verbose')
+    frame = p.ask('partial', 'TURN_OK', '!')
     assert 'PARTIAL_RESULT' not in frame
     ansi = p.tm('capture-pane', '-pe')
     assert re.search(r'\x1b\[(?:[0-9;]*;)?(?:38;5;222|33|93|38;2;255;208;128)m!', ansi), ansi

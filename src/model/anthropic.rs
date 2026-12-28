@@ -1,5 +1,5 @@
 //! Anthropic Messages: `/v1/messages` over SSE (or one JSON document), extended
-//! thinking with signed replay, one ephemeral cache breakpoint and paged `/models`.
+//! thinking with signed replay, prefix and message-tail cache breakpoints and paged `/models`.
 use super::wire::Failure;
 use super::{
     Api, Result,
@@ -32,7 +32,7 @@ pub(crate) fn max_tokens(options: &Options, effort: Effort) -> Result<u32> {
 }
 
 /// The request body: leading system as text blocks, strict alternating turns, tools
-/// with object schemas, thinking only on explicit effort, one cache marker.
+/// with object schemas, thinking only on explicit effort, prefix and tail cache markers.
 pub(super) fn encode(
     model: &str,
     groups: &[Group],
@@ -121,6 +121,7 @@ pub(super) fn encode(
         {
             block["cache_control"] = json!({"type":"ephemeral"});
         }
+        mark_messages_tail_cache_control(&mut merged);
     }
     if !system.is_empty() { body["system"] = Value::Array(system); }
     if !tool_blocks.is_empty() { body["tools"] = Value::Array(tool_blocks); }
@@ -130,6 +131,22 @@ pub(super) fn encode(
     body["messages"] =
         Value::Array(merged.into_iter().map(|(role, blocks)| json!({"role": role, "content": blocks})).collect());
     Ok(body)
+}
+
+fn mark_messages_tail_cache_control(merged: &mut [(&'static str, Vec<Value>)]) {
+    if let Some(last) = merged
+        .iter_mut()
+        .rev()
+        .flat_map(|(_, blocks)| blocks.iter_mut().rev())
+        .find(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("text" | "image" | "tool_use" | "tool_result")
+            )
+        })
+    {
+        last["cache_control"] = json!({"type":"ephemeral"});
+    }
 }
 
 fn tool_use(call: &Call) -> Result<Value> {
@@ -228,11 +245,16 @@ impl<'a> State<'a> {
                     },
                 );
                 if matches!(kind, Some("text" | "tool_use")) { self.out.end_thought(tx).await?; }
-                if let Block::Text(text) = &self.blocks[&index]
-                    && !text.is_empty()
-                {
-                    let text = text.clone();
-                    self.out.text(&text, tx).await?;
+                match &self.blocks[&index] {
+                    Block::Text(text) if !text.is_empty() => {
+                        let text = text.clone();
+                        self.out.text(&text, tx).await?;
+                    }
+                    Block::Thinking { thinking, .. } if !thinking.is_empty() => {
+                        let thinking = thinking.clone();
+                        self.out.thinking(&thinking, tx).await?;
+                    }
+                    _ => (),
                 }
                 self.open = Some(index);
                 Ok(None)
@@ -407,6 +429,12 @@ impl<'a> State<'a> {
                     input,
                     initial,
                 } => {
+                    // A truncated reply may carry a half-streamed `tool_use` block whose
+                    // JSON was cut mid-argument; it is not a runnable call, so drop it and
+                    // keep the text that was streamed before the cut.
+                    if self.stop.as_deref() == Some("max_tokens") {
+                        continue;
+                    }
                     let arguments = if input.is_empty() {
                         initial.to_string()
                     } else {
@@ -423,8 +451,13 @@ impl<'a> State<'a> {
                 }
             }
         }
-        let signed = parts.iter().any(|p| matches!(p["kind"].as_str(), Some("thinking" | "redacted_thinking")));
-        Ok((text, calls, if signed { parts } else { Vec::new() }))
+        // Signed blocks, or text interleaved with calls, only replay in provider
+        // order through parts; a plain tool-only or text-only reply needs none.
+        let kinds: Vec<&str> = parts.iter().filter_map(|p| p["kind"].as_str()).collect();
+        let signed = kinds.iter().any(|k| matches!(*k, "thinking" | "redacted_thinking"));
+        let interleaved =
+            kinds.iter().any(|k| *k == "text") && kinds.iter().any(|k| *k == "call");
+        Ok((text, calls, if signed || interleaved { parts } else { Vec::new() }))
     }
 
     fn merge_usage(&mut self, usage: &Value) {
@@ -896,6 +929,120 @@ mod tests {
         assert_eq!(whole.message["content"], "whole");
     }
 
+    /// `tool_use(read,x) → text → tool_use(read,y)` without thinking: decoded
+    /// over SSE and from one JSON document, then re-encoded for the same source.
+    fn tri26_interleaved_blocks() -> Vec<Value> {
+        vec![
+            json!({"type": "tool_use", "id": "toolu_x", "name": "read", "input": {"path": "x"}}),
+            json!({"type": "text", "text": "再读"}),
+            json!({"type": "tool_use", "id": "toolu_y", "name": "read", "input": {"path": "y"}}),
+        ]
+    }
+
+    fn tri26_expected_parts() -> Vec<Value> {
+        vec![
+            json!({"kind": "call", "id": "toolu_x"}),
+            json!({"kind": "text", "text": "再读"}),
+            json!({"kind": "call", "id": "toolu_y"}),
+        ]
+    }
+
+    fn tri26_reencode(reply: &super::Reply) -> Vec<Value> {
+        let calls: Vec<Call> = reply.message["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| Call {
+                id: call["id"].as_str().unwrap().to_owned(),
+                name: call["function"]["name"].as_str().unwrap().to_owned(),
+                arguments: call["function"]["arguments"].as_str().unwrap().to_owned(),
+            })
+            .collect();
+        let mut message = reply.message.clone();
+        message["lyon_native"] = json!({"v": 1, "api": "anthropic", "source": "src", "parts": &reply.parts});
+        let groups = vec![
+            Group::User(vec![Part::Text("hi".into())]),
+            Group::Assistant {
+                text: reply.message["content"].as_str().unwrap().to_owned(),
+                calls,
+                native: Some(message["lyon_native"].clone()),
+                results: vec![
+                    ToolResult { call: 0, output: "x out".into(), failed: false },
+                    ToolResult { call: 1, output: "y out".into(), failed: false },
+                ],
+                updates: vec![],
+            },
+        ];
+        let body = encode("m", &groups, &[], Effort::None, &Options::default(), "src").unwrap();
+        body["messages"][1]["content"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn tri26_interleaved_text_and_calls_keep_provider_order() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let secrets = Secrets::default();
+        let expected = tri26_expected_parts();
+
+        let streamed = runtime()
+            .block_on(async {
+                let mut state = State::new(&secrets, None, Instant::now());
+                let mut reply = None;
+                let events = vec![
+                    (Some("message_start"), json!({"type": "message_start", "message": {"usage": {}}})),
+                    (Some("content_block_start"), json!({"type": "content_block_start", "index": 0, "content_block": tri26_interleaved_blocks()[0]})),
+                    (Some("content_block_stop"), json!({"type": "content_block_stop", "index": 0})),
+                    (Some("content_block_start"), json!({"type": "content_block_start", "index": 1, "content_block": tri26_interleaved_blocks()[1]})),
+                    (Some("content_block_stop"), json!({"type": "content_block_stop", "index": 1})),
+                    (Some("content_block_start"), json!({"type": "content_block_start", "index": 2, "content_block": tri26_interleaved_blocks()[2]})),
+                    (Some("content_block_stop"), json!({"type": "content_block_stop", "index": 2})),
+                    (Some("message_delta"), json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})),
+                    (Some("message_stop"), json!({"type": "message_stop"})),
+                ];
+                for (name, value) in &events {
+                    if let Some(found) = state.event(name.as_deref(), value, &tx).await? {
+                        reply = Some(found);
+                    }
+                }
+                Result::Ok(reply.unwrap())
+            })
+            .unwrap();
+        assert_eq!(streamed.message["content"], "再读");
+        assert_eq!(streamed.message["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(streamed.parts, expected, "interleaved reply keeps its parts");
+        assert_eq!(tri26_reencode(&streamed), tri26_interleaved_blocks());
+
+        let whole = runtime()
+            .block_on(async {
+                let mut state = State::new(&secrets, None, Instant::now());
+                state
+                    .whole(
+                        &json!({"role": "assistant", "content": tri26_interleaved_blocks(), "stop_reason": "tool_use", "usage": {"input_tokens": 3, "output_tokens": 2}}),
+                        &tx,
+                    )
+                    .await
+            })
+            .unwrap();
+        assert_eq!(whole.parts, expected);
+        assert_eq!(tri26_reencode(&whole), tri26_interleaved_blocks());
+
+        // Pure tool calls: no parts, text first then calls, as before.
+        let tools_only = tri26_interleaved_blocks();
+        let tools_only: Vec<Value> = tools_only.into_iter().filter(|b| b["type"] == "tool_use").collect();
+        let plain = runtime()
+            .block_on(async {
+                let mut state = State::new(&secrets, None, Instant::now());
+                state
+                    .whole(
+                        &json!({"role": "assistant", "content": tools_only, "stop_reason": "tool_use", "usage": {}}),
+                        &tx,
+                    )
+                    .await
+            })
+            .unwrap();
+        assert!(plain.parts.is_empty());
+        assert_eq!(tri26_reencode(&plain), tools_only);
+    }
+
     #[test]
     fn model_pages_follow_last_id() {
         let (ids, next) = list_ids(br#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Sonnet"}],"has_more":true,"last_id":"claude-sonnet-4-5"}"#).unwrap();
@@ -906,5 +1053,230 @@ mod tests {
         assert!(next.is_none());
         assert!(list_ids(br#"{"data":[],"has_more":true}"#).is_err());
         assert!(list_ids(b"{}").is_err());
+    }
+
+    #[test]
+    fn fs_p2_g3_c02_1_first_thinking_frame_reaches_callback_once() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let secrets = Secrets::new(Some("sk-ant-secret"));
+        let events = [
+            (Some("message_start"), json!({"type": "message_start", "message": {"role": "assistant", "usage": {}}})),
+            (Some("content_block_start"), json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "first "}})),
+            (Some("content_block_delta"), json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "second"}})),
+            (Some("content_block_delta"), json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}})),
+            (Some("content_block_stop"), json!({"type": "content_block_stop", "index": 0})),
+            (Some("content_block_start"), json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": "Hi"}})),
+            (Some("content_block_stop"), json!({"type": "content_block_stop", "index": 1})),
+            (Some("message_delta"), json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}})),
+            (Some("message_stop"), json!({"type": "message_stop"})),
+        ];
+        let reply = runtime()
+            .block_on(async {
+                let mut state = State::new(&secrets, Some(true), Instant::now());
+                let mut reply = None;
+                for (name, value) in &events {
+                    if let Some(found) = state.event(name.as_deref(), value, &tx).await.unwrap() {
+                        reply = Some(found);
+                    }
+                }
+                reply.unwrap()
+            });
+        let mut thinking = String::new();
+        let mut shown = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Event::Thinking(piece) => thinking.push_str(&piece),
+                Event::Delta(text) => shown.push_str(&text),
+                _ => (),
+            }
+        }
+        assert_eq!(thinking, "first second");
+        assert_eq!(shown, "Hi");
+        assert_eq!(reply.parts[0]["thinking"], "first second");
+    }
+
+    #[test]
+    fn fs_p2_g3_c02_2_prompt_cache_marks_messages_tail() {
+        let groups = vec![
+            Group::Prefix(vec!["S".into()]),
+            Group::User(vec![Part::Text("first".into())]),
+            Group::Assistant {
+                text: "answer".into(),
+                calls: vec![],
+                native: None,
+                results: vec![],
+                updates: vec![],
+            },
+            Group::User(vec![Part::Text("last".into())]),
+        ];
+        let cached = Options {
+            prompt_cache: Some(true),
+            ..Default::default()
+        };
+        let body = encode("claude-sonnet-4-5", &groups, &[], Effort::None, &cached, "s").unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages[0]["content"][0].get("cache_control").is_none());
+        assert!(messages[1]["content"][0].get("cache_control").is_none());
+        let tail = messages.last().unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(tail["text"], "last");
+        assert_eq!(tail["cache_control"], json!({"type": "ephemeral"}));
+        let plain = encode(
+            "claude-sonnet-4-5",
+            &groups,
+            &[],
+            Effort::None,
+            &Options::default(),
+            "s",
+        )
+        .unwrap();
+        assert!(!plain.to_string().contains("cache_control"));
+    }
+
+    #[test]
+    fn fs_p2_g3_c02_2_return_skips_thinking_and_redacted_tails() {
+        for (part, kind) in [
+            (
+                json!({"kind": "thinking", "thinking": "t", "signature": "sig"}),
+                "thinking",
+            ),
+            (
+                json!({"kind": "redacted_thinking", "data": "opaque"}),
+                "redacted_thinking",
+            ),
+        ] {
+            let groups = vec![
+                Group::Prefix(vec!["S".into()]),
+                Group::User(vec![Part::Text("hi".into())]),
+                Group::Assistant {
+                    text: "answer".into(),
+                    calls: vec![],
+                    native: Some(json!({
+                        "v": 1,
+                        "api": "anthropic",
+                        "source": "s",
+                        "parts": [{"kind": "text", "text": "answer"}, part.clone()]
+                    })),
+                    results: vec![],
+                    updates: vec![],
+                },
+            ];
+            let body = encode(
+                "claude-sonnet-4-5",
+                &groups,
+                &[],
+                Effort::None,
+                &Options {
+                    prompt_cache: Some(true),
+                    ..Default::default()
+                },
+                "s",
+            )
+            .unwrap();
+            let content = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(content.len(), 2);
+            assert_eq!(content[1]["type"], kind);
+            assert!(
+                content[1].get("cache_control").is_none(),
+                "{kind} tail got cache_control: {body}"
+            );
+            assert_eq!(
+                content[0]["cache_control"],
+                json!({"type": "ephemeral"})
+            );
+            if kind == "thinking" {
+                assert_eq!(content[1]["signature"], "sig");
+            } else {
+                assert_eq!(content[1]["data"], "opaque");
+            }
+        }
+        let mut ineligible: Vec<(&'static str, Vec<Value>)> = vec![(
+            "assistant",
+            vec![
+                json!({"type": "thinking", "thinking": "t", "signature": "sig"}),
+                json!({"type": "redacted_thinking", "data": "opaque"}),
+            ],
+        )];
+        mark_messages_tail_cache_control(&mut ineligible);
+        assert!(!json!(ineligible).to_string().contains("cache_control"));
+        let mut empty: Vec<(&'static str, Vec<Value>)> = vec![];
+        mark_messages_tail_cache_control(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn fs_p2_g3_c02_2_cache_tail_uses_tool_result_and_honors_option() {
+        let groups = vec![
+            Group::Prefix(vec!["S".into()]),
+            Group::User(vec![Part::Text("hi".into())]),
+            Group::Assistant {
+                text: "".into(),
+                calls: vec![Call {
+                    id: "toolu_1".into(),
+                    name: "read".into(),
+                    arguments: "{\"path\":\"x\"}".into(),
+                }],
+                native: None,
+                results: vec![ToolResult {
+                    call: 0,
+                    output: "out".into(),
+                    failed: false,
+                }],
+                updates: vec![],
+            },
+        ];
+        let body = encode(
+            "claude-sonnet-4-5",
+            &groups,
+            &[],
+            Effort::None,
+            &Options {
+                prompt_cache: Some(true),
+                ..Default::default()
+            },
+            "s",
+        )
+        .unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let tail = messages.last().unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(tail["type"], "tool_result");
+        assert_eq!(tail["cache_control"], json!({"type": "ephemeral"}));
+        assert!(messages[1]["content"][0].get("cache_control").is_none());
+        assert!(messages[0]["content"][0].get("cache_control").is_none());
+        for options in [
+            Options {
+                prompt_cache: Some(false),
+                ..Default::default()
+            },
+            Options::default(),
+        ] {
+            let plain = encode(
+                "claude-sonnet-4-5",
+                &groups,
+                &[],
+                Effort::None,
+                &options,
+                "s",
+            )
+            .unwrap();
+            assert!(!plain.to_string().contains("cache_control"));
+        }
     }
 }

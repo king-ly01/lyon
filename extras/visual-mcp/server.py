@@ -191,7 +191,11 @@ def inspect_image(files, a):
             x, y, w, h = a['crop']
             check(w and h and x + w <= image.width and y + h <= image.height, 'crop_outside_image')
             image = image.crop((x, y, x + w, y + h))
-        if image.mode not in ('RGB', 'RGBA'):
+        if image.mode.startswith('I;16'):
+            # Pillow clips 16-bit samples above 255 to white instead of scaling them.
+            image = image.convert('I').point([round(v * 255 / 65535) for v in range(65536)], 'L')
+        if image.mode not in ('RGB', 'RGBA') or 'transparency' in image.info:
+            # Colour keys must become alpha before resampling, or they leave opaque fringes.
             image = image.convert('RGBA')
         image.thumbnail((cell, side), Image.Resampling.LANCZOS)
         panels.append(image.convert('RGBA'))
@@ -317,8 +321,12 @@ def inspect_video(files, a):
     n = a.get('frames', 8)
     tw, th, caption = 448, 252, 26
     frame_bytes = tw * th * 3
+    # Fit the display aspect ratio (storage size times sample aspect ratio) into the cell so
+    # anamorphic video keeps its proportions; an unknown sample aspect ratio counts as 1:1.
+    wider = f'gte(dar*{th},{tw})'
     filters = (f'setpts=PTS-STARTPTS,fps=fps={n}/{seconds:.8f}:start_time=0:round=near,'
-               f'scale={tw}:{th}:force_original_aspect_ratio=decrease,'
+               f"scale=w='if({wider},{tw},max(2,trunc({th}*dar)))'"
+               f":h='if({wider},max(2,trunc({tw}/dar)),{th})',"
                f'pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop={n}')
     raw = media('ffmpeg', ['-nostdin', '-filter_threads', '1', *source,
                 '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', filters, '-frames:v', str(n),
@@ -452,9 +460,26 @@ DOM = '''() => ({
   canvasCount: document.querySelectorAll('canvas').length,
   canvases: Array.from(document.querySelectorAll('canvas')).slice(0,16).map(c => {
     const b = c.getBoundingClientRect(); const s = getComputedStyle(c);
+    // Opacity is not inherited and clipping comes from ancestor boxes, so walk the chain
+    // and intersect with every box that clips the canvas. Absolute and fixed canvases only
+    // clip once their containing block (a positioned or transformed ancestor) is reached.
+    const absolute = s.position === 'absolute';
+    let l = 0, t = 0, r = innerWidth, bt = innerHeight, opacity = Number(s.opacity);
+    let clips = s.position !== 'absolute' && s.position !== 'fixed';
+    for (let e = c.parentElement; e; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      opacity *= Number(cs.opacity);
+      if (!clips && ((absolute && cs.position !== 'static') || cs.transform !== 'none'
+                     || cs.filter !== 'none' || cs.perspective !== 'none')) clips = true;
+      if (clips) {
+        const eb = e.getBoundingClientRect();
+        if (cs.overflowX !== 'visible') {l = Math.max(l, eb.left); r = Math.min(r, eb.right);}
+        if (cs.overflowY !== 'visible') {t = Math.max(t, eb.top); bt = Math.min(bt, eb.bottom);}
+      }
+    }
     return {width:c.width,height:c.height,cssWidth:Math.round(b.width),cssHeight:Math.round(b.height),
-      visible:b.width>0 && b.height>0 && b.right>0 && b.bottom>0 && b.x<innerWidth && b.y<innerHeight
-        && s.visibility==='visible' && Number(s.opacity)>0};
+      visible:b.width>0 && b.height>0 && b.right>l && b.bottom>t && b.left<r && b.top<bt
+        && s.visibility==='visible' && opacity>0};
   })
 })'''
 
@@ -467,8 +492,9 @@ def screenshot_image(raw):
 
 
 def visual_stats(image):
-    small = image.resize((96, 54), Image.Resampling.BOX)
-    deviation = max(ImageStat.Stat(small).stddev)
+    # Measure at the native viewport scale: box-averaged thumbnails fold periodic textures
+    # such as checkerboards into a flat colour and understate their contrast.
+    deviation = max(ImageStat.Stat(image).stddev)
     return {'likelyBlank': deviation < 3, 'maxChannelStddev': round(deviation, 2), 'viewport': VIEW}
 
 
@@ -883,14 +909,60 @@ def read_line():
     return data
 
 
+async def input_lines():
+    fd = sys.stdin.fileno()
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        while (line := read_line()) != b'':
+            yield line
+        return
+    if os.name != 'posix':
+        while (line := await asyncio.to_thread(read_line)) != b'':
+            yield line
+        return
+
+    # A thread blocked in readline prevents asyncio.run from exiting on Ctrl-C.
+    loop = asyncio.get_running_loop()
+    pending = bytearray()
+    oversized = False
+    ready = asyncio.Event()
+    while True:
+        ready.clear()
+        try:
+            loop.add_reader(fd, ready.set)
+        except PermissionError:  # e.g. /dev/null cannot be registered with epoll
+            while (line := await asyncio.to_thread(read_line)) != b'':
+                yield line
+            return
+        try:
+            await ready.wait()
+        finally:
+            loop.remove_reader(fd)
+        chunk = os.read(fd, 16384)
+        if not chunk:
+            if oversized or pending:
+                yield None if oversized else bytes(pending)
+            return
+        parts = chunk.split(b'\n')
+        for index, part in enumerate(parts):
+            complete = index < len(parts) - 1
+            if not oversized:
+                pending.extend(part)
+                if complete:
+                    pending.append(10)
+                oversized = len(pending) > LINE
+            if complete:
+                yield None if oversized else bytes(pending)
+                pending.clear()
+                oversized = False
+
+
 async def serve(options, files):
     browser = Browser(options, files)
     try:
-        while True:
-            line = await asyncio.to_thread(read_line)
-            if line == b'':
-                break
+        async for line in input_lines():
             try:
+                if line is None:
+                    raise ValueError("oversized frame")
                 msg = parse(line)
             except (ValueError, TypeError, RecursionError, Denied):
                 msg = None

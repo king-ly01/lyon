@@ -92,35 +92,56 @@ fn cells(s: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
 fn is_table_divider(row: &[String]) -> bool {
     !row.is_empty()
         && row.iter().all(|cell| {
             let d = cell.strip_prefix(':').unwrap_or(cell);
             let d = d.strip_suffix(':').unwrap_or(d);
-            d.len() >= 3 && d.bytes().all(|b| b == b'-')
+            !d.is_empty() && d.bytes().all(|b| b == b'-')
         })
 }
 
-fn inline_code_in_bold(out: &mut String, mut s: &str, color: bool) {
-    while let Some(i) = s.find('`') {
-        let before = &s[..i];
-        if !before.is_empty() {
-            out.push_str(&styled(before, "1", color));
-        }
-        s = &s[i + 1..];
-        if let Some((body, rest)) = s.split_once('`')
-            && !body.is_empty()
-            && body.trim() == body
-        {
-            out.push_str(&styled(&paint(body, 11, color), "1", color));
-            s = rest;
-        } else {
-            out.push_str(&styled("`", "1", color));
+#[derive(Clone, Copy, Default)]
+struct Style {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    color: Option<usize>,
+}
+
+fn span(out: &mut String, text: &str, style: Style, color: bool) {
+    if text.is_empty() {
+        return;
+    }
+    if !color {
+        out.push_str(text);
+        return;
+    }
+    let mut attrs = String::new();
+    for (on, code) in [
+        (style.bold, "1"),
+        (style.italic, "3"),
+        (style.underline, "4"),
+    ] {
+        if on {
+            if !attrs.is_empty() {
+                attrs.push(';');
+            }
+            attrs.push_str(code);
         }
     }
-    if !s.is_empty() {
-        out.push_str(&styled(s, "1", color));
-    }
+    let body = match style.color {
+        Some(i) => paint(text, i, true),
+        None => text.to_owned(),
+    };
+    out.push_str(&styled(&body, &attrs, true));
 }
 
 fn parse_markdown_link(s: &str) -> Option<(&str, &str, &str)> {
@@ -133,68 +154,174 @@ fn parse_markdown_link(s: &str) -> Option<(&str, &str, &str)> {
     if url.is_empty()
         || url.chars().any(|c| c.is_control() || c.is_whitespace())
         || !(url.starts_with("http://")
-            || url.starts_with("https://")
-            || url.starts_with("file://"))
+            || url.starts_with("https://"))
     {
         return None;
     }
     Some((label, url, tail))
 }
 
-fn inline(out: &mut String, mut s: &str, color: bool) {
+fn code_span(s: &str) -> Option<(&str, &str)> {
+    let n = s.bytes().take_while(|&b| b == b'`').count();
+    if n == 0 {
+        return None;
+    }
+    let rest = &s[n..];
+    let mut from = 0;
+    while let Some(pos) = rest[from..].find('`') {
+        let at = from + pos;
+        let len = rest[at..].bytes().take_while(|&b| b == b'`').count();
+        if len == n {
+            let body = &rest[..at];
+            return (!body.is_empty() && body.trim() == body).then_some((body, &rest[at + len..]));
+        }
+        from = at + len;
+    }
+    None
+}
+
+enum Closing<'a> {
+    Found(&'a str, &'a str),
+    Missing,
+    Deferred,
+}
+
+fn link_may_complete(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('[') else {
+        return false;
+    };
+    if rest.contains(['\n', '\r']) {
+        return false;
+    }
+    let Some((label, after)) = rest.split_once("](") else {
+        return !rest.contains('[');
+    };
+    if label.is_empty() || label.contains('[') || after.contains(')') {
+        return false;
+    }
+    if after.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    ["http://", "https://"]
+        .iter()
+        .any(|scheme| scheme.starts_with(after) || after.starts_with(scheme))
+}
+
+fn find_closing<'a>(s: &'a str, mark: &str, defer: bool) -> Closing<'a> {
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with(mark) {
+            let body = &s[..i];
+            return if !body.is_empty() && body.trim() == body {
+                Closing::Found(body, &rest[mark.len()..])
+            } else {
+                Closing::Missing
+            };
+        }
+        if rest.starts_with('`') {
+            if let Some((_, tail)) = code_span(rest) {
+                i = s.len() - tail.len();
+            } else if defer {
+                return Closing::Deferred;
+            } else {
+                i += rest.bytes().take_while(|&b| b == b'`').count();
+            }
+            continue;
+        }
+        if rest.starts_with('[') {
+            if let Some((_, _, tail)) = parse_markdown_link(rest) {
+                i = s.len() - tail.len();
+                continue;
+            }
+            if defer && link_may_complete(rest) {
+                return Closing::Deferred;
+            }
+        }
+        i += rest.chars().next().map_or(1, |c| c.len_utf8());
+    }
+    Closing::Missing
+}
+
+fn inline_span(out: &mut String, mut s: &str, style: Style, color: bool) {
     while let Some(i) = s.find(['`', '*', '[']) {
-        out.push_str(&s[..i]);
+        span(out, &s[..i], style, color);
         s = &s[i..];
         if s.starts_with('[') {
             if let Some((label, url, tail)) = parse_markdown_link(s) {
+                let link = Style {
+                    underline: true,
+                    color: Some(4),
+                    ..style
+                };
                 if color {
                     out.push_str("\x1b]8;;");
                     out.push_str(url);
                     out.push_str("\x1b\\");
-                    out.push_str(&styled(&paint(label, 4, true), "4", true));
+                }
+                inline_span(out, label, link, color);
+                if color {
                     out.push_str("\x1b]8;;\x1b\\");
-                } else {
-                    out.push_str(label);
                 }
                 s = tail;
                 continue;
             }
-            out.push('[');
+            span(out, "[", style, color);
             s = &s[1..];
             continue;
         }
-        let mark = if s.starts_with('`') {
-            "`"
-        } else if s.starts_with("**") {
-            "**"
-        } else {
-            out.push('*');
-            s = &s[1..];
-            continue;
-        };
-        s = &s[mark.len()..];
-        if let Some((body, rest)) = s.split_once(mark)
-            && !body.is_empty()
-            && body.trim() == body
-        {
-            if mark == "`" {
-                out.push_str(&paint(body, 11, color));
-            } else if body.contains('`') {
-                inline_code_in_bold(out, body, color);
+        if s.starts_with('`') {
+            let n = s.bytes().take_while(|&b| b == b'`').count();
+            if let Some((body, tail)) = code_span(s) {
+                span(out, body, Style { color: Some(11), ..style }, color);
+                s = tail;
             } else {
-                out.push_str(&styled(body, "1", color));
+                span(out, &s[..n], style, color);
+                s = &s[n..];
             }
-            s = rest;
-        } else {
-            out.push_str(mark);
+            continue;
+        }
+        for (mark, extra) in [("***", (true, true)), ("**", (true, false))] {
+            if s.starts_with(mark) {
+                let rest = &s[mark.len()..];
+                if let Closing::Found(body, tail) = find_closing(rest, mark, false) {
+                    inline_span(
+                        out,
+                        body,
+                        Style {
+                            bold: true,
+                            italic: style.italic || extra.1,
+                            ..style
+                        },
+                        color,
+                    );
+                    s = tail;
+                } else {
+                    span(out, mark, style, color);
+                    s = rest;
+                }
+                break;
+            }
+        }
+        if s.starts_with('*') && !s.starts_with("**") {
+            span(out, "*", style, color);
+            s = &s[1..];
         }
     }
-    out.push_str(s);
+    span(out, s, style, color);
+}
+
+fn inline(out: &mut String, s: &str, color: bool) {
+    inline_span(out, s, Style::default(), color);
 }
 
 fn inline_str(s: &str, color: bool) -> String {
+    inline_str_style(s, Style::default(), color)
+}
+
+fn inline_str_style(s: &str, style: Style, color: bool) -> String {
     let mut out = String::with_capacity(s.len());
-    inline(&mut out, s, color);
+    inline_span(&mut out, s, style, color);
     out
 }
 
@@ -204,33 +331,43 @@ fn strip_inline_width(s: &str) -> usize {
 
 // Commit only spans whose interpretation can no longer change with the next token.
 fn stable_prefix(s: &str) -> &str {
+    let mut limit = s.len();
+    while limit > 0 && matches!(s.as_bytes()[limit - 1], b'`' | b'*') {
+        limit -= 1;
+    }
+    if limit < s.len() {
+        // A run at the chunk edge may still grow in the next chunk.
+        return stable_prefix(&s[..limit]);
+    }
     let mut rest = s;
     while let Some(i) = rest.find(['*', '`', '[']) {
         rest = &rest[i..];
         if rest.len() == 1 {
             break;
         }
-        let (skip, end) = if rest.starts_with('[') {
+        if rest.starts_with('[') {
             if let Some((_, _, tail)) = parse_markdown_link(rest) {
                 rest = tail;
                 continue;
             }
             break;
-        } else if rest.starts_with("**") {
-            (2, "**")
-        } else if rest.starts_with('`') {
-            (1, "`")
-        } else {
-            rest = &rest[1..];
-            continue;
-        };
-        let Some((body, tail)) = rest[skip..].split_once(end) else {
-            break;
-        };
-        if body.trim().is_empty() || body.trim() != body {
-            break;
         }
-        rest = tail;
+        if rest.starts_with("***") || rest.starts_with("**") {
+            let mark = if rest.starts_with("***") { "***" } else { "**" };
+            let Closing::Found(_, tail) = find_closing(&rest[mark.len()..], mark, true) else {
+                break;
+            };
+            rest = tail;
+            continue;
+        }
+        if rest.starts_with('`') {
+            let Some((_, tail)) = code_span(rest) else {
+                break;
+            };
+            rest = tail;
+            continue;
+        }
+        rest = &rest[1..];
     }
     if rest.starts_with(['*', '`', '[']) {
         s[..s.len() - rest.len()].trim_end_matches([' ', '\t'])
@@ -269,7 +406,7 @@ impl Layout {
                     && !self.streamed
                     && (s.len() < 8
                         || s.starts_with([' ', '\t', '#', '|', '>', '~', '-', '*', '`', '+'])
-                        || s.starts_with(|c: char| c.is_ascii_digit()))
+                        || s.starts_with(|c: char| c.is_whitespace() || c.is_ascii_digit()))
                 {
                     continue;
                 }
@@ -337,11 +474,15 @@ impl Layout {
             return;
         }
         let n = parsed[0].as_ref().unwrap().len();
-        let right: Vec<bool> = parsed[1]
+        let align: Vec<Align> = parsed[1]
             .as_ref()
             .unwrap()
             .iter()
-            .map(|c| c.ends_with(':'))
+            .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
             .collect();
         let mut col_widths = vec![0usize; n];
         for (i, row) in parsed.iter().enumerate() {
@@ -357,8 +498,19 @@ impl Layout {
         let total_w = col_widths.iter().sum::<usize>() + n.saturating_sub(1) * 2;
         // Keep tiny two-column tables readable even on a narrow screen.
         let tiny = n <= 2 && total_w <= 18;
-        if parsed.len() > 2 && (total_w > width.saturating_sub(2) || (width < 60 && !tiny)) {
+        if parsed.len() >= 2 && (total_w > width.saturating_sub(2) || (width < 60 && !tiny)) {
             let headings = parsed[0].as_ref().unwrap();
+            if parsed.len() == 2 {
+                for (j, heading) in headings.iter().enumerate() {
+                    out.push_str("  ");
+                    inline(out, heading, self.color);
+                    out.push(':');
+                    if j + 1 < n || raw_rows[0].1 {
+                        out.push('\n');
+                    }
+                }
+                return;
+            }
             for (i, row) in parsed.iter().enumerate().skip(2) {
                 if i > 2 {
                     out.push('\n');
@@ -400,21 +552,36 @@ impl Layout {
                 let cell_w = strip_inline_width(cell);
                 let pad = col_widths[j].saturating_sub(cell_w);
                 let formatted = if i == 0 {
-                    if cell.contains('`') || cell.contains("**") || cell.contains('[') {
-                        styled(&inline_str(cell, self.color), "1", self.color)
-                    } else {
-                        styled(&paint(cell, 2, self.color), "1", self.color)
-                    }
+                    inline_str_style(
+                        cell,
+                        Style {
+                            bold: true,
+                            color: Some(2),
+                            ..Style::default()
+                        },
+                        self.color,
+                    )
                 } else {
                     inline_str(cell, self.color)
                 };
-                if right[j] {
-                    rendered.push_str(&" ".repeat(pad));
-                    rendered.push_str(&formatted);
-                } else {
-                    rendered.push_str(&formatted);
-                    if j + 1 < n {
+                match align[j] {
+                    Align::Right => {
                         rendered.push_str(&" ".repeat(pad));
+                        rendered.push_str(&formatted);
+                    }
+                    Align::Center => {
+                        let left = pad / 2;
+                        rendered.push_str(&" ".repeat(left));
+                        rendered.push_str(&formatted);
+                        if j + 1 < n {
+                            rendered.push_str(&" ".repeat(pad - left));
+                        }
+                    }
+                    Align::Left => {
+                        rendered.push_str(&formatted);
+                        if j + 1 < n {
+                            rendered.push_str(&" ".repeat(pad));
+                        }
                     }
                 }
             }
@@ -525,12 +692,14 @@ impl Layout {
                     if self.color && !q.is_empty() {
                         *out += &paint("▎ ", 1, true);
                     }
-                    let rendered = inline_str(q, self.color);
-                    if self.color && !q.contains('`') && !q.contains("**") && !q.contains('[') {
-                        *out += &paint(&rendered, 1, true);
-                    } else {
-                        *out += &rendered;
-                    }
+                    *out += &inline_str_style(
+                        q,
+                        Style {
+                            color: Some(1),
+                            ..Style::default()
+                        },
+                        self.color,
+                    );
                 }
             } else if let Some((prefix, title)) = s.split_once(' ')
                 && (1..=6).contains(&prefix.len())
@@ -542,11 +711,15 @@ impl Layout {
                     3 => 3,
                     _ => 12,
                 };
-                if title.contains('`') || title.contains("**") || title.contains('[') {
-                    *out += &styled(&inline_str(title, self.color), "1", self.color);
-                } else {
-                    *out += &styled(&paint(title, palette_idx, self.color), "1", self.color);
-                }
+                *out += &inline_str_style(
+                    title,
+                    Style {
+                        bold: true,
+                        color: Some(palette_idx),
+                        ..Style::default()
+                    },
+                    self.color,
+                );
             } else if matches!(trimmed, "---" | "***") {
                 out.truncate(start);
                 let rule = self.hr(width);
@@ -602,6 +775,30 @@ impl Layout {
 mod tests {
     use super::super::Markdown;
     use super::*;
+
+    #[test]
+    fn tri39_fullwidth_indent_list_stream_matches_whole_line() {
+        let line = "\u{3000}- hello\n";
+        let mut whole = Markdown::default();
+        let expected = whole.push(line, false, 80) + &whole.finish(80);
+        assert_eq!(expected, "      • hello\n");
+        for parts in [["\u{3000}- hello", "\n"], ["\u{3000}- hel", "lo\n"]] {
+            let mut md = Markdown::default();
+            let mut out = String::new();
+            for p in parts {
+                out += &md.push(p, false, 80);
+            }
+            out += &md.finish(80);
+            assert_eq!(out, expected, "segments {parts:?}");
+        }
+        let mut md = Markdown::default();
+        let mut out = String::new();
+        for c in line.chars() {
+            out += &md.push(&c.to_string(), false, 80);
+        }
+        out += &md.finish(80);
+        assert_eq!(out, expected, "char-by-char");
+    }
 
     #[test]
     fn narrow_and_overflow_tables_preserve_values_and_final_newline() {
@@ -699,10 +896,10 @@ mod tests {
         assert_eq!(out3, "  包含 加粗 和 code。\n  粗体里的 代码\n");
 
         let mut md4 = Markdown::default();
-        let agy = "- 见 [clean.rs](file:///tmp/clean.rs#L1)\n  - 子项\n    - 三级\n> [!TIP] 提示\n";
+        let agy = "- 见 [clean.rs](https://example.invalid/tmp/clean.rs#L1)\n  - 子项\n    - 三级\n> [!TIP] 提示\n";
         let out4 = md4.push(agy, true, 80) + &md4.finish(80);
         assert!(
-            out4.contains("\x1b]8;;file:///tmp/clean.rs#L1\x1b\\"),
+            out4.contains("\x1b]8;;https://example.invalid/tmp/clean.rs#L1\x1b\\"),
             "missing OSC 8 link:\n{out4:?}"
         );
         assert!(
@@ -710,5 +907,205 @@ mod tests {
             "missing AGY bullets:\n{out4:?}"
         );
         assert!(out4.contains("▎ "), "missing quote accent bar:\n{out4:?}");
+    }
+
+    fn styled_before(out: &str, needle_pos: usize) -> &str {
+        let head = &out[..needle_pos];
+        head.rsplit("\x1b[0m").next().unwrap_or(head)
+    }
+
+    fn plain(out: &str) -> String {
+        let re = regex::Regex::new("\x1b\\[[0-9;]*m|\x1b\\]8;;[^\x1b]*\x1b\\\\").unwrap();
+        re.replace_all(out, "").into_owned()
+    }
+
+    #[test]
+    fn clean_inline_styles_survive_inner_spans_and_bold_links_nest() {
+        let mut md = Markdown::default();
+        let heading = md.push("# Hello `foo` world\n", true, 80) + &md.finish(80);
+        assert_eq!(plain(&heading).trim(), "Hello foo world");
+        let word = heading.find("world").unwrap();
+        let seg = styled_before(&heading, word);
+        assert!(
+            seg.contains("\x1b[1m") && seg.matches("\x1b[").count() >= 2,
+            "heading lost bold/colour after inline code: {heading:?}"
+        );
+        let foo = heading.find("foo").unwrap();
+        assert!(
+            styled_before(&heading, foo).contains("\x1b[1m"),
+            "heading bold lost inside inline code: {heading:?}"
+        );
+
+        let mut md = Markdown::default();
+        let table = md.push("| `col` name | other |\n| --- | --- |\n| x | y |\n", true, 80)
+            + &md.finish(80);
+        assert_eq!(plain(&table).lines().next().unwrap().trim(), "col name  other");
+        let name = table.find("name").unwrap();
+        let seg = styled_before(&table, name);
+        assert!(
+            seg.contains("\x1b[1m") && seg.matches("\x1b[").count() >= 2,
+            "table header lost bold/colour after inline code: {table:?}"
+        );
+
+        let mut md = Markdown::default();
+        let quote = md.push(
+            "> 引用 `code` 和 **粗体** 和 [tag](https://example.com) [x]\n",
+            true,
+            120,
+        ) + &md.finish(120);
+        let stripped = plain(&quote);
+        assert!(
+            stripped.contains("引用 code 和 粗体 和 tag [x]"),
+            "{stripped:?}"
+        );
+        let start = quote.find("引用").unwrap();
+        assert!(
+            styled_before(&quote, start).contains("\x1b["),
+            "quote colour lost before markup: {quote:?}"
+        );
+        let code = quote.find("code").unwrap();
+        let after = quote[code..].find(" 和 ").unwrap() + code;
+        assert!(
+            styled_before(&quote, after).contains("\x1b["),
+            "quote colour not restored after inline code: {quote:?}"
+        );
+        let bold_at = quote.find("粗体").unwrap();
+        let seg = styled_before(&quote, bold_at);
+        assert!(
+            seg.contains("\x1b[1m") && seg.matches("\x1b[").count() >= 2,
+            "quote bold lost quote colour: {quote:?}"
+        );
+        let tag = quote.find("tag").unwrap();
+        assert!(
+            quote.contains("\x1b]8;;https://example.com\x1b\\")
+                && styled_before(&quote, tag).contains("\x1b[4"),
+            "quote link lost underline/link: {quote:?}"
+        );
+
+        for (src, word) in [
+            ("**[link](https://example.com)**\n", "link"),
+            ("[**bold**](https://example.com)\n", "bold"),
+        ] {
+            let mut md = Markdown::default();
+            let out = md.push(src, true, 80) + &md.finish(80);
+            assert_eq!(plain(&out).trim(), word);
+            assert!(
+                out.contains("\x1b]8;;https://example.com\x1b\\"),
+                "nested link missing: {out:?}"
+            );
+            let pos = out.find(word).unwrap();
+            assert!(
+                styled_before(&out, pos).contains("\x1b[1;4m"),
+                "bold/link nesting lost combined style: {out:?}"
+            );
+        }
+
+        let mut md = Markdown::default();
+        assert_eq!(
+            md.push("***bold italic*** and ``a ` b``\n", false, 80) + &md.finish(80),
+            "  bold italic and a ` b\n"
+        );
+    }
+
+    #[test]
+    fn gfm_table_short_dividers_center_alignment_and_two_row_downgrade() {
+        let mut md = Markdown::default();
+        let short = "|#|Name|\n|-|---|\n|1|Ada|\n";
+        let out = md.push(short, false, 80) + &md.finish(80);
+        assert!(!out.contains('|'), "{out:?}");
+        assert_eq!(out, "#  Name\n───────\n1  Ada\n");
+
+        let mut md = Markdown::default();
+        let aligned = "| A | C | D |\n| - | :-: | -: |\n| x | wide | zzz |\n| y | z | q |\n";
+        let out = md.push(aligned, false, 80) + &md.finish(80);
+        assert!(!out.contains('|'), "{out:?}");
+        assert_eq!(
+            out,
+            "A   C      D\n────────────\nx  wide  zzz\ny   z      q\n"
+        );
+
+        let header_only = "| 很长的表头一 | 很长的表头二 |\n| --- | --- |\n";
+        for (width, fallback) in [(20, true), (100, false)] {
+            let mut md = Markdown::default();
+            let out = md.push(header_only, false, width) + &md.finish(width);
+            assert!(!out.contains('|'), "{width}: {out:?}");
+            assert!(
+                out.contains("很长的表头一") && out.contains("很长的表头二"),
+                "{width}: {out:?}"
+            );
+            assert!(out.lines().all(|line| line.width() <= width), "{width}: {out:?}");
+            if fallback {
+                assert!(
+                    out.lines().any(|line| line.contains("表头一:")),
+                    "{width}: {out:?}"
+                );
+            } else {
+                assert!(out.contains('─'), "{width}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_pending_backtick_runs_match_whole_line() {
+        for line in [
+            "prefix `a` then `b`",
+            "prefix ``a`` then ``b``",
+            "prefix ``a ` b`` then `c`",
+            "prefix `a` and ``b`` end",
+            "prefix ``a``` then `b`",
+            "prefix ``a```` then ``b``",
+            "prefix **a** then **b**",
+            "prefix **see [x](https://e.com/a**b) end**",
+            "**see [x](https://e.com/a**b) end**",
+            "prefix **see [x](https://e.com/a**b then ) end**",
+        ] {
+            for color in [false, true] {
+                let mut whole = Markdown::default();
+                let expected = whole.push(&format!("{line}\n"), color, 80) + &whole.finish(80);
+                for split in 0..=line.len() {
+                    if !line.is_char_boundary(split) {
+                        continue;
+                    }
+                    let mut md = Markdown::default();
+                    let second = format!("{}\n", &line[split..]);
+                    let got = md.push(&line[..split], color, 80)
+                        + &md.push(&second, color, 80)
+                        + &md.finish(80);
+                    assert_eq!(got, expected, "split {split} color {color} of {line:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clean_bold_closers_skip_links_and_code_and_keep_italic() {
+        let mut md = Markdown::default();
+        let out = md.push(
+            "prefix **see [x](https://e.com/a**b) end**\n",
+            true,
+            120,
+        ) + &md.finish(120);
+        assert_eq!(plain(&out).trim(), "prefix see x end");
+        assert!(out.contains("\x1b]8;;https://e.com/a**b\x1b\\"), "{out:?}");
+        let end = out.find("end").unwrap();
+        assert!(styled_before(&out, end).contains("\x1b[1m"), "{out:?}");
+
+        let mut md = Markdown::default();
+        let out = md.push("**bold `a ** b` end**\n", true, 80) + &md.finish(80);
+        assert_eq!(plain(&out).trim(), "bold a ** b end");
+        assert!(!plain(&out).contains('`'), "{out:?}");
+        let end = out.find("end").unwrap();
+        assert!(styled_before(&out, end).contains("\x1b[1m"), "{out:?}");
+
+        let mut md = Markdown::default();
+        let out = md.push("***alpha **beta** omega***\n", true, 80) + &md.finish(80);
+        assert_eq!(plain(&out).trim(), "alpha beta omega");
+        for needle in ["beta", "omega"] {
+            let pos = out.find(needle).unwrap();
+            assert!(
+                styled_before(&out, pos).contains("\x1b[1;3m"),
+                "{needle}: {out:?}"
+            );
+        }
     }
 }

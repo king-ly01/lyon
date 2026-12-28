@@ -148,6 +148,7 @@ fn worker_args(user: &[OsString]) -> Vec<OsString> {
 
 /// `user` without the prompt in every form clap accepts: `-p x`, `-px`, a group ending
 /// in it such as `-cpx` or `-cp x`, `--prompt x`, `--prompt=x`, and `--prompt-stdin`.
+/// The worker owns its output format, even if an internal caller supplied one.
 /// Short options that take a value come from the definition itself, so `-mp` stays a
 /// model named `p`. After `--` nothing is touched.
 fn strip_prompt(user: &[OsString]) -> Vec<OsString> {
@@ -176,7 +177,7 @@ fn strip_prompt(user: &[OsString]) -> Vec<OsString> {
                 break;
             }
             let (name, attached) = long.split_once('=').map_or((long, false), |(name, _)| (name, true));
-            if name == "prompt" {
+            if matches!(name, "prompt" | "output-format") {
                 if !attached {
                     args.next(); // clap took the next token as the value
                 }
@@ -245,11 +246,23 @@ fn open_run(path: &Path, id: &str) -> Result<(File, File)> {
     Ok((events, lock))
 }
 
-pub fn adopt_lock() -> Result<()> {
-    if let Some(value) = std::env::var_os(LOCK_FD) {
+/// # Safety
+/// Only call at single-threaded startup. Never pass these worker credentials
+/// to a helper, even on parse failure or an unexpected non-worker invocation.
+pub unsafe fn take_lock_env() -> (Option<OsString>, Option<OsString>) {
+    let pair = (std::env::var_os(LOCK_FD), std::env::var_os(RUN_ID));
+    unsafe {
+        std::env::remove_var(LOCK_FD);
+        std::env::remove_var(RUN_ID);
+    }
+    pair
+}
+
+pub fn adopt_lock((value, id): (Option<OsString>, Option<OsString>)) -> Result<()> {
+    if let Some(value) = value {
         let fd = value.to_str().ok_or("invalid detached lock fd")?.parse()?;
         set_cloexec(fd)?;
-        let id = std::env::var(RUN_ID)?;
+        let id = id.as_deref().and_then(OsStr::to_str).ok_or("missing detached run id")?;
         let dir = runs(&platform::data_root()?, false)?;
         let named = private(&dir, &id, "lock")?.ok_or("missing run lock")?;
         let meta = named.metadata()?;
@@ -898,5 +911,245 @@ mod tests {
         assert!(!cloexec(other), "nothing else is touched");
         drop((lock, bystander));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod detach249_qa {
+    use super::*;
+    use clap::Parser;
+    use clap::error::ErrorKind;
+
+    const MARKER: &str = "QA249_PROMPT_SECRET";
+    const PROMPT_EQ: &str = "--prompt=QA249_PROMPT_SECRET";
+    const PROMPT_ATTACHED: &str = "-pQA249_PROMPT_SECRET";
+    const GROUPED_PROMPT: &str = "-cpQA249_PROMPT_SECRET";
+    const PROMPT_EQ_DASH: &str = "--prompt=-QA249_PROMPT_SECRET";
+    const PROMPT_DASH: &str = "-p-QA249_PROMPT_SECRET";
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    fn parse_cli(args: &[&str]) -> std::result::Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("Lyon").chain(args.iter().copied()))
+    }
+
+    fn reparse_worker(user: &[OsString]) -> std::result::Result<Args, clap::Error> {
+        let mut full = vec![OsString::from("Lyon")];
+        full.extend(worker_args(user));
+        Args::try_parse_from(full)
+    }
+
+    fn no_marker(argv: &[OsString], marker: &str) {
+        for arg in argv {
+            assert!(
+                !arg.to_string_lossy().contains(marker),
+                "prompt value leaked into worker argv: {argv:?}"
+            );
+        }
+        assert!(
+            !argv.iter().any(|arg| arg.as_os_str() == OsStr::new("-p") || arg.as_os_str() == OsStr::new("--prompt")),
+            "unexpected prompt flag in worker argv: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn detach249_args_reports_conflict_for_detach_and_output_format() {
+        for argv in [
+            vec!["--detach", "--output-format", "json", "-p", MARKER],
+            vec!["--detach", "-p", MARKER, "--output-format", "stream-json"],
+            vec!["--output-format=json", "--detach", "-p", MARKER],
+            vec!["--detach", "--prompt=secret", "--output-format=text"],
+        ] {
+            let error = match parse_cli(&argv) {
+                Ok(_) => panic!("--detach conflicts with --output-format: {argv:?}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{argv:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn detach249_args_reports_conflict_for_detach_and_detached_turn() {
+        for argv in [
+            vec!["--detach", "--detached-turn", "-p", MARKER],
+            vec!["--detached-turn", "--detach", "-p", MARKER],
+            vec!["--detach", "--detached-turn", "--prompt-stdin"],
+        ] {
+            let error = match parse_cli(&argv) {
+                Ok(_) => panic!("--detach conflicts with --detached-turn: {argv:?}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{argv:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn detach249_worker_args_drops_output_format_equals_and_reparses() {
+        let user = os(&["--output-format=json", "--prompt=secret", "-c"]);
+        let argv = worker_args(&user);
+        assert_eq!(
+            argv,
+            os(&["--detached-turn", "--output-format", "stream-json", "--prompt-stdin", "-c"]),
+            "attached --output-format must be removed"
+        );
+        assert_eq!(argv.iter().filter(|arg| arg.as_os_str() == OsStr::new("--output-format")).count(), 1);
+        let reparsed = reparse_worker(&user).unwrap_or_else(|error| {
+            panic!("worker argv {argv:?} must reparse: {error}")
+        });
+        assert!(reparsed.detached_turn);
+        assert!(matches!(reparsed.output_format, crate::Output::StreamJson));
+        assert!(reparsed.prompt_stdin);
+        assert!(reparsed.prompt.is_none());
+    }
+
+    #[test]
+    fn detach249_worker_args_drops_output_format_space_value_and_reparses() {
+        let user = os(&["--output-format", "json", "-p", "secret", "-c"]);
+        let argv = worker_args(&user);
+        assert_eq!(
+            argv,
+            os(&["--detached-turn", "--output-format", "stream-json", "--prompt-stdin", "-c"]),
+            "separate --output-format value must not remain in worker argv: {argv:?}"
+        );
+        assert_eq!(argv.iter().filter(|arg| arg.as_os_str() == OsStr::new("--output-format")).count(), 1);
+        let reparsed = reparse_worker(&user).unwrap_or_else(|error| {
+            panic!("worker argv {argv:?} must reparse: {error}")
+        });
+        assert!(reparsed.detached_turn);
+        assert!(matches!(reparsed.output_format, crate::Output::StreamJson));
+        assert!(reparsed.prompt_stdin);
+        assert!(reparsed.prompt.is_none());
+    }
+
+    #[test]
+    fn detach249_worker_args_preserves_value_taking_long_options_equals_and_dash() {
+        for (user, kept) in [
+            (vec!["--model", "gpt", "-p", "secret"], vec!["--model", "gpt"]),
+            (vec!["--model=gpt", "--prompt", "secret"], vec!["--model=gpt"]),
+            (vec!["--model", "-", "-p", "secret"], vec!["--model", "-"]),
+            (vec!["--model=-gpt", "-p", "secret"], vec!["--model=-gpt"]),
+            (vec!["-m-gpt", "-p", "secret"], vec!["-m-gpt"]),
+            (vec!["-cm", "gpt", "-p", "secret"], vec!["-cm", "gpt"]),
+            (
+                vec!["--model=--prompt=not-the-prompt", "-p", "secret"],
+                vec!["--model=--prompt=not-the-prompt"],
+            ),
+            (
+                vec!["--model=--output-format=json", "-p", "secret"],
+                vec!["--model=--output-format=json"],
+            ),
+        ] {
+            let mut expected = vec!["--detached-turn", "--output-format", "stream-json", "--prompt-stdin"];
+            expected.extend(kept);
+            assert_eq!(worker_args(&os(&user)), os(&expected), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn detach249_reachable_long_prompt_space_value_is_not_leaked() {
+        let original = parse_cli(&["--detach", "--prompt", MARKER, "--model", "gpt"])
+            .expect("original detach command must parse");
+        assert!(original.detach && !original.detached_turn);
+        let user = os(&["--prompt", MARKER, "--model", "gpt"]);
+        let argv = worker_args(&user);
+        assert_eq!(
+            argv,
+            os(&["--detached-turn", "--output-format", "stream-json", "--prompt-stdin", "--model", "gpt"]),
+            "separate --prompt value leaked into worker argv: {argv:?}"
+        );
+        no_marker(&argv, MARKER);
+        let reparsed = reparse_worker(&user).unwrap_or_else(|error| {
+            panic!("worker argv {argv:?} must reparse: {error}")
+        });
+        assert!(reparsed.detached_turn);
+        assert!(matches!(reparsed.output_format, crate::Output::StreamJson));
+        assert!(reparsed.prompt_stdin);
+        assert!(reparsed.prompt.is_none());
+    }
+
+    #[test]
+    fn detach249_reachable_prompt_forms_and_prompt_stdin_reparse_without_leak() {
+        for argv in [
+            vec!["--detach", "-p", MARKER, "--model", "gpt"],
+            vec!["--detach", PROMPT_EQ, "--model", "gpt"],
+            vec!["--detach", PROMPT_ATTACHED, "-m", "gpt"],
+            vec!["--detach", GROUPED_PROMPT, "--sandbox", "read-only"],
+            vec!["--detach", PROMPT_EQ_DASH, "--model", "gpt"],
+            vec!["--detach", PROMPT_DASH, "--model", "gpt"],
+            vec!["--detach", "--prompt-stdin", "--model", "gpt"],
+            vec!["--detach", "--prompt-stdin", "--model=gpt", "-c"],
+        ] {
+            let original = parse_cli(&argv).unwrap_or_else(|error| {
+                panic!("original command {argv:?} must parse: {error}")
+            });
+            assert!(original.detach && !original.detached_turn);
+            let user = os(&argv[1..]);
+            let worker = worker_args(&user);
+            assert_eq!(
+                &worker[..4],
+                &os(&["--detached-turn", "--output-format", "stream-json", "--prompt-stdin"])[..],
+                "{argv:?} -> {worker:?}"
+            );
+            assert_eq!(worker.iter().filter(|arg| arg.as_os_str() == OsStr::new("--detached-turn")).count(), 1);
+            assert_eq!(worker.iter().filter(|arg| arg.as_os_str() == OsStr::new("--output-format")).count(), 1);
+            assert_eq!(worker.iter().filter(|arg| arg.as_os_str() == OsStr::new("--prompt-stdin")).count(), 1);
+            no_marker(&worker, MARKER);
+            let reparsed = reparse_worker(&user).unwrap_or_else(|error| {
+                panic!("worker argv {worker:?} must reparse: {error}")
+            });
+            assert!(reparsed.detached_turn && !reparsed.detach);
+            assert!(matches!(reparsed.output_format, crate::Output::StreamJson));
+            assert!(reparsed.prompt_stdin);
+            assert!(reparsed.prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn detach249_reachable_hyphen_like_values_reparse_without_leak() {
+        for argv in [
+            vec!["--detach", "-p", MARKER, "--model", "-"],
+            vec!["--detach", "-p", MARKER, "--model=-gpt"],
+            vec!["--detach", "-p", MARKER, "-m-gpt"],
+            vec!["--detach", "-p", MARKER, "-m", "-"],
+            vec!["--detach", "-p", MARKER, "--model", "gpt", "--compact-bytes", "0"],
+            vec!["--detach", "-p", MARKER, "--model=--prompt=not-the-prompt"],
+            vec!["--detach", "-p", MARKER, "--model=--output-format=json"],
+        ] {
+            let original = parse_cli(&argv).unwrap_or_else(|error| {
+                panic!("original command {argv:?} must parse: {error}")
+            });
+            assert!(original.detach);
+            let user = os(&argv[1..]);
+            let worker = worker_args(&user);
+            no_marker(&worker, MARKER);
+            assert_eq!(worker.iter().filter(|arg| arg.as_os_str() == OsStr::new("--detached-turn")).count(), 1);
+            assert_eq!(worker.iter().filter(|arg| arg.as_os_str() == OsStr::new("--output-format")).count(), 1);
+            let reparsed = reparse_worker(&user).unwrap_or_else(|error| {
+                panic!("worker argv {worker:?} must reparse: {error}")
+            });
+            assert!(reparsed.detached_turn && !reparsed.detach);
+            assert!(matches!(reparsed.output_format, crate::Output::StreamJson));
+            assert!(reparsed.prompt_stdin);
+            assert!(reparsed.prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn detach249_args_rejects_separate_hyphen_like_option_values() {
+        for argv in [
+            vec!["--detach", "-p", MARKER, "--model", "-gpt"],
+            vec!["--detach", "-p", MARKER, "--model", "--prompt=other"],
+            vec!["--detach", "-p", MARKER, "--model", "--output-format=json"],
+            vec!["--detach", "-p", MARKER, "--model", "--"],
+            vec!["--detach", "-p", MARKER, "--model", "-p", "other"],
+        ] {
+            let error = match parse_cli(&argv) {
+                Ok(_) => panic!("clap must reject an option-like separate value: {argv:?}"),
+                Err(error) => error,
+            };
+            assert!(!error.to_string().is_empty(), "{argv:?}");
+        }
     }
 }

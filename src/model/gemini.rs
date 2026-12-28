@@ -247,6 +247,19 @@ fn schema_error() -> Failure {
     "invalid tool schema".into()
 }
 
+/// `(min: 1, max: 6, default: 80)` for the numeric bounds and default a node carries,
+/// in that order; `None` when it has none.
+fn constraint_note(object: &Map<String, Value>) -> Option<String> {
+    let mut parts = Vec::new();
+    for (key, label) in [("minimum", "min"), ("maximum", "max"), ("default", "default")] {
+        if let Some(value) = object.get(key).filter(|v| !v.is_null() && !v.is_object()) {
+            let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            parts.push(format!("{label}: {text}"));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("({})", parts.join(", ")))
+}
+
 impl<'a> Expander<'a> {
     /// Resolves `#/definitions/…` and `#/$defs/…` with JSON Pointer unescaping;
     /// anything else, including a cyclic chain, is refused.
@@ -339,6 +352,16 @@ impl<'a> Expander<'a> {
         if let Some(description) = object.get("description").and_then(Value::as_str) {
             out.insert("description".to_owned(), json!(description));
         }
+        // Gemini takes no bounds or defaults: they are kept where the model still reads
+        // them, at the end of the description, once.
+        if let Some(note) = constraint_note(object) {
+            let description = match out.get("description").and_then(Value::as_str) {
+                Some(text) if text.contains(&note) => text.to_owned(),
+                Some(text) => format!("{text} {note}"),
+                None => note,
+            };
+            out.insert("description".to_owned(), json!(description));
+        }
         if let Some(list) = object.get("enum").and_then(Value::as_array)
             && !list.is_empty()
             && list.iter().all(|item| item.is_string())
@@ -380,6 +403,21 @@ fn is_null(value: &Value) -> bool {
     value["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("null"))
 }
 
+// Check the declarations actually sent on this attempt. Missing args are
+// valid for zero-argument functions, not for a call with required fields.
+pub(super) fn validate_calls(request: &Value, parts: &[Value]) -> Result<()> {
+    let declarations = request.pointer("/tools/0/functionDeclarations").and_then(Value::as_array);
+    for call in parts.iter().filter(|p| p["kind"] == "call") {
+        let declaration = declarations.and_then(|list| list.iter().find(|d| d["name"] == call["name"]));
+        if let Some(required) = declaration.and_then(|d| d.pointer("/parameters/required")).and_then(Value::as_array)
+            && required.iter().any(|key| key.as_str().is_none_or(|k| call["args"].get(k).is_none()))
+        {
+            return Err("incomplete tool call arguments".into());
+        }
+    }
+    Ok(())
+}
+
 const PART_LIMIT: usize = 1024;
 
 /// One Gemini stream's state: candidate 0's parts in provider order, usage merged
@@ -395,6 +433,8 @@ pub(super) struct State<'a> {
     allocated: Vec<String>,
     usage: wire::Counters<5>,
     stopped: bool,
+    /// The candidate stopped at its output limit; the text it produced is kept.
+    cut: bool,
     secrets: &'a Secrets,
 }
 
@@ -409,6 +449,7 @@ impl<'a> State<'a> {
             allocated: Vec::new(),
             usage: Default::default(),
             stopped: false,
+            cut: false,
             secrets,
         }
     }
@@ -434,6 +475,7 @@ impl<'a> State<'a> {
         self.out.flush(tx).await?;
         // The reply is the engine's canonical assistant turn whatever the wire calls it.
         let mut message = json!({"role": "assistant", "content": self.text});
+        if self.cut { message["lyon_truncated"] = Value::Bool(true); }
         if !self.calls.is_empty() { message["tool_calls"] = Value::Array(self.calls.clone()); }
         self.secrets.reject(&message)?;
         self.out.emitted = true;
@@ -471,8 +513,12 @@ impl<'a> State<'a> {
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             if self.stopped { return Err("data after model stream end".into()); }
             if reason != "STOP" {
-                let code = wire::error_code(&json!({"code": reason}), &["/code"]).unwrap_or_else(|| "UNKNOWN".to_owned());
-                return Err(format!("model response stopped ({code})").into());
+                if reason == "MAX_TOKENS" && !self.text.trim().is_empty() {
+                    self.cut = true;
+                } else {
+                    let code = wire::error_code(&json!({"code": reason}), &["/code"]).unwrap_or_else(|| "UNKNOWN".to_owned());
+                    return Err(format!("model response stopped ({code})").into());
+                }
             }
             self.stopped = true;
         }
@@ -485,12 +531,21 @@ impl<'a> State<'a> {
     async fn part(&mut self, part: &Value, tx: &Sender<Event>) -> Result<()> {
         if self.parts.len() >= PART_LIMIT { return Err("too many model stream parts".into()); }
         let signature = part.get("thoughtSignature").filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
-        if let Some(call) = part.get("functionCall").filter(|c| c.is_object()) {
+        if let Some(call) = part.get("functionCall") {
+            // Do not interpret an incomplete argument stream as a complete call,
+            // or silently fall through to text on a malformed oneof.
+            if !call.is_object() || part.get("text").is_some()
+                || call.get("willContinue").is_some_and(|v| v != false)
+                || call.get("partialArgs").is_some()
+                || call.get("id").is_some_and(|v| v.as_str().is_none_or(|id| id.trim().is_empty()))
+            {
+                return Err("invalid tool call".into());
+            }
             self.out.end_thought(tx).await?;
             self.out.emitted = true;
-            let name = call["name"].as_str().filter(|n| !n.is_empty()).ok_or("invalid tool call")?;
+            let name = call["name"].as_str().filter(|n| !n.trim().is_empty()).ok_or("invalid tool call")?;
             let args = match call.get("args") {
-                None | Some(Value::Null) => json!({}),
+                None => json!({}),
                 Some(args) if args.is_object() => args.clone(),
                 Some(_) => return Err("invalid tool call arguments".into()),
             };
@@ -682,6 +737,52 @@ mod tests {
             bad(json!({"type": "object", "properties": {"d": {"type": "datetime"}}})),
             "invalid tool schema"
         );
+    }
+
+    #[test]
+    fn r64_stripped_bounds_and_defaults_survive_in_the_description() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "limit_lines": {"type": "integer", "minimum": 1, "default": 80},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5,
+                                "description": "How many results to return."},
+                "flag": {"type": "boolean"},
+                "mode": {"type": "string", "enum": ["r", "w"], "default": "r"},
+                "repeated": {"type": "integer", "minimum": 2, "maximum": 9, "default": 3,
+                             "description": "Range (min: 2, max: 9, default: 3) of allowed values."},
+                "text": {"type": "string", "default": {"$ref": "#/definitions/x"}},
+                "path": {"type": "string", "minLength": 1},
+            },
+            "definitions": {"x": {"type": "object"}},
+            "additionalProperties": false
+        });
+        let out = sanitize_schema(&schema).unwrap();
+        let props = &out["properties"];
+        assert_eq!(
+            props["limit_lines"],
+            json!({"type": "INTEGER", "description": "(min: 1, default: 80)"})
+        );
+        assert_eq!(
+            props["max_results"]["description"],
+            "How many results to return. (min: 1, max: 10, default: 5)"
+        );
+        for key in ["minimum", "maximum", "default"] {
+            assert!(props["max_results"].get(key).is_none(), "{key}");
+        }
+        assert_eq!(props["flag"], json!({"type": "BOOLEAN"}), "no bounds, no note");
+        assert_eq!(
+            props["mode"],
+            json!({"type": "STRING", "enum": ["r", "w"], "description": "(default: r)"})
+        );
+        // An already-mentioned constraint is not repeated.
+        assert_eq!(
+            props["repeated"]["description"],
+            "Range (min: 2, max: 9, default: 3) of allowed values."
+        );
+        // A structured default is not a value a model could read as a bound.
+        assert!(props["text"].get("description").is_none());
+        assert!(props["path"].get("description").is_none(), "minLength is not a kept bound");
     }
 
     #[test]
@@ -895,6 +996,32 @@ mod tests {
         });
         assert_eq!(cut.unwrap_err().to_string(), "truncated model stream");
         drop(rx);
+    }
+
+    #[test]
+    fn incomplete_calls_cannot_dispatch_or_degrade_to_text() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let secrets = Secrets::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for part in [
+            json!({"functionCall":null,"text":"fallback"}),
+            json!({"functionCall":{"name":"read","args":{}},"text":"mixed"}),
+            json!({"functionCall":{"name":"read","willContinue":true}}),
+            json!({"functionCall":{"name":"read","partialArgs":[{}]}}),
+            json!({"functionCall":{"name":"read","args":null}}),
+            json!({"functionCall":{"name":"read","id":42}}),
+            json!({"functionCall":{"name":"  "}}),
+        ] {
+            let mut state = State::new(&secrets, Ids::new(Api::Gemini, &[]), None, Instant::now());
+            assert!(runtime.block_on(state.part(&part, &tx)).is_err(), "{part}");
+            assert!(state.calls.is_empty());
+        }
+        let body = json!({"tools":[{"functionDeclarations":[{"name":"read_tasks"},
+            {"name":"read", "parameters":{"required":["path"]}}]}]});
+        let zero = json!({"kind":"call","name":"read_tasks","args":{}});
+        let read = json!({"kind":"call","name":"read","args":{"path":"x"}});
+        assert!(validate_calls(&body, &[zero.clone(), read]).is_ok());
+        assert!(validate_calls(&body, &[zero, json!({"kind":"call","name":"read","args":{}})]).is_err());
     }
 
     #[test]

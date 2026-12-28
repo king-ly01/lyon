@@ -60,6 +60,9 @@ impl McpPanel {
     }
 
     pub(super) fn reload(&mut self) {
+        if let Some(previous) = self.task.take() {
+            previous.abort();
+        }
         let path = self.path.clone();
         let discover = !self.plan;
         self.task = Some(
@@ -154,6 +157,14 @@ impl McpPanel {
                 .filter(|c| !c.is_control())
                 .take(64usize.saturating_sub(self.query.chars().count())),
         );
+    }
+
+    /// Whether `insert` would change the filter: the selection resets only then.
+    fn inserts(&self, text: &str) -> bool {
+        self.view == McpView::List
+            && text
+                .chars()
+                .any(|c| !c.is_control() && self.query.chars().count() < 64)
     }
 
     pub(super) fn hint(
@@ -261,12 +272,13 @@ impl McpPanel {
                 }
                 McpView::Loading | McpView::Failed(_) => (),
             },
-            KeyCode::Char('u') if control && self.view == McpView::List => {
+            // An empty filter cannot change; keep the selection.
+            KeyCode::Char('u') if control && self.view == McpView::List && !self.query.is_empty() => {
                 self.query.clear();
                 *selected = 0;
             }
-            KeyCode::Backspace if self.view == McpView::List => {
-                self.query.pop();
+            KeyCode::Backspace if self.view == McpView::List && !self.query.is_empty() => {
+                pop_grapheme(&mut self.query);
                 *selected = 0;
             }
             KeyCode::Up | KeyCode::Down if count > 0 => {
@@ -281,6 +293,10 @@ impl McpPanel {
             KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
                 let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
                 let pages = count.div_ceil(size);
+                // A single-page list has nowhere to page to; keep the selection.
+                if pages <= 1 {
+                    return Outcome::Keep;
+                }
                 let step = if key.code == KeyCode::PageUp {
                     pages - 1
                 } else {
@@ -295,8 +311,11 @@ impl McpPanel {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && !c.is_control() =>
             {
+                let inserted = self.inserts(&c.to_string());
                 self.insert(&c.to_string());
-                *selected = 0;
+                if inserted {
+                    *selected = 0;
+                }
             }
             _ => (),
         }
@@ -357,4 +376,182 @@ impl McpPanel {
         }
         true
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn panel(rows: Vec<crate::mcp::McpRow>) -> (McpPanel, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        (
+            McpPanel {
+                runtime: handle,
+                path: std::path::PathBuf::new(),
+                plan: true,
+                rows,
+                task: None,
+                started: std::time::Instant::now(),
+                view: McpView::List,
+                query: String::new(),
+                focus: None,
+                notice: None,
+            },
+            0,
+        )
+    }
+
+    fn row(name: &str, tool: &str) -> crate::mcp::McpRow {
+        crate::mcp::McpRow {
+            name: name.to_owned(),
+            status: String::new(),
+            tools: vec![tool.to_owned()],
+            enabled: None,
+        }
+    }
+
+    fn chars(n: usize, c: char) -> String {
+        std::iter::repeat_n(c, n).collect()
+    }
+
+    #[test]
+    fn tri15_character_past_the_limit_keeps_the_selection() {
+        let tool = chars(64, 'a');
+        let (mut panel, mut selected) = panel(vec![row("one", &tool), row("two", &tool)]);
+        panel.insert(&chars(64, 'a'));
+        assert_eq!(panel.matches(), [0, 1]);
+        assert!(matches!(panel.key(press(KeyCode::Down), &mut selected), Outcome::Keep));
+        assert_eq!(selected, 1);
+
+        for c in ['b', 'a'] {
+            assert!(matches!(
+                panel.key(press(KeyCode::Char(c)), &mut selected),
+                Outcome::Keep
+            ));
+            assert_eq!(panel.query, tool, "the 65th character is dropped");
+            assert_eq!(selected, 1, "an ignored character keeps the selection");
+            assert_eq!(panel.matches(), [0, 1]);
+        }
+    }
+
+    #[test]
+    fn tri15_deleting_from_an_empty_filter_keeps_the_selection() {
+        let (mut panel, mut selected) = panel(vec![row("one", "x"), row("two", "y")]);
+        assert!(matches!(panel.key(press(KeyCode::Down), &mut selected), Outcome::Keep));
+        assert_eq!(selected, 1);
+
+        assert!(matches!(panel.key(press(KeyCode::Backspace), &mut selected), Outcome::Keep));
+        assert!(panel.query.is_empty());
+        assert_eq!(selected, 1, "backspace on an empty filter keeps the selection");
+        assert_eq!(panel.matches(), [0, 1]);
+
+        assert!(matches!(
+            panel.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), &mut selected),
+            Outcome::Keep
+        ));
+        assert!(panel.query.is_empty());
+        assert_eq!(selected, 1, "ctrl+u on an empty filter keeps the selection");
+        assert_eq!(panel.matches(), [0, 1]);
+    }
+
+    #[test]
+    fn tri15_control_character_keeps_the_selection() {
+        let (mut panel, mut selected) = panel(vec![row("one", "x"), row("two", "y")]);
+        assert!(matches!(panel.key(press(KeyCode::Down), &mut selected), Outcome::Keep));
+        assert!(matches!(panel.key(press(KeyCode::Tab), &mut selected), Outcome::Keep));
+        assert!(panel.query.is_empty());
+        assert_eq!(selected, 1);
+    }
+
+    #[test]
+    fn tri15_accepted_character_still_resets_the_selection() {
+        let (mut panel, mut selected) = panel(vec![row("one", "x"), row("two", "y")]);
+        assert!(matches!(panel.key(press(KeyCode::Down), &mut selected), Outcome::Keep));
+        assert!(matches!(panel.key(press(KeyCode::Char('y')), &mut selected), Outcome::Keep));
+        assert_eq!(panel.query, "y");
+        assert_eq!(selected, 0);
+        assert_eq!(panel.matches(), [1]);
+
+        assert!(matches!(panel.key(press(KeyCode::Char('b')), &mut selected), Outcome::Keep));
+        assert_eq!(panel.matches(), Vec::<usize>::new(), "an unmatched filter hides every row");
+        assert_eq!(selected, 0);
+
+        panel.query = "y".to_owned();
+        selected = 1;
+        assert!(matches!(
+            panel.key(press(KeyCode::Backspace), &mut selected),
+            Outcome::Keep
+        ));
+        assert!(panel.query.is_empty());
+        assert_eq!(selected, 0, "backspace still resets the selection");
+
+        selected = 1;
+        assert!(matches!(
+            panel.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), &mut selected),
+            Outcome::Keep
+        ));
+        assert_eq!(selected, 1, "clearing an unchanged empty filter keeps the selection");
+        assert!(matches!(
+            panel.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL), &mut selected),
+            Outcome::Keep
+        ));
+        assert!(panel.query.is_empty() && selected == 1, "ctrl keys never filter");
+
+        let repeat = KeyEvent::new_with_kind(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(panel.key(repeat, &mut selected), Outcome::Keep));
+        assert_eq!(panel.query, "q");
+    }
+
+    #[test]
+    fn tri15_single_page_paging_keeps_the_selection() {
+        let (mut panel, mut selected) = panel(vec![row("one", "x"), row("two", "y")]);
+        assert!(matches!(panel.key(press(KeyCode::Down), &mut selected), Outcome::Keep));
+        assert_eq!(selected, 1);
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            assert!(matches!(panel.key(press(code), &mut selected), Outcome::Keep));
+            assert_eq!(selected, 1, "a single-page list has nowhere to page to");
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn round46_reload_cancels_superseded_task() {
+    let dir = std::env::temp_dir().join(format!("panel46-{}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("missing.json");
+    let mut panel = McpPanel::open(tokio::runtime::Handle::current(),path.clone(),true);
+    assert!(panel.task.take().unwrap().await.unwrap().unwrap().is_empty());
+    std::fs::write(&path, "{").unwrap();
+    panel.reload();
+    assert!(panel.task.take().unwrap().await.unwrap().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    std::fs::remove_file(&path).unwrap();
+    for _ in 0..3 {
+        let task = tokio::spawn(std::future::pending());
+        let handle = task.abort_handle();
+        panel.task = Some(task);
+        panel.reload();
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished());
+        assert!(panel.loading());
+        panel.task.take().unwrap().abort();
+    }
+    let task = tokio::spawn(std::future::pending());
+    let handle = task.abort_handle();
+    panel.task = Some(task);
+    drop(panel);
+    tokio::task::yield_now().await;
+    assert!(handle.is_finished());
+    std::fs::remove_dir(dir).unwrap();
 }

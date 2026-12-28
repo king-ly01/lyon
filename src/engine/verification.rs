@@ -80,8 +80,8 @@ impl Engine {
         for model in [Some(primary), self.vision.as_deref(), self.review.as_deref()].into_iter().flatten() {
             text = crate::progress::redact(&text, model.key.as_deref());
         }
-        clip(&text.lines().filter(|s| !crate::context::secret(s) && !s.contains("data:image/"))
-            .map(|s| safe_line(s, None)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"), 4096)
+        clip(&text.lines().filter(|s| !s.to_ascii_lowercase().contains("data:image/"))
+            .map(|s| crate::progress::prose_line(s, None)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"), 4096)
     }
 
     pub(super) async fn consult(&self, source: &Model, request: &str, evidence: &str, images: &[String], tx: &Events) -> String {
@@ -156,6 +156,18 @@ fn any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
 }
 
+fn positive_edits(s: &str) -> std::borrow::Cow<'_, str> {
+    static NEG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:do\s+not|don['’]t|no\s+need\s+to|never)\s+",
+            r"(?:edit|write|fix|implement|create|refactor|update|add)\b",
+            r"|(?:不要|无需|不需要|不必|不用|禁止|请勿)\s*",
+            r"(?:修改|修好|修复|重构|创建|实现|新增|添加|优化)"
+        )).unwrap()
+    });
+    NEG.replace_all(s, " ")
+}
+
 impl Config {
     pub(super) fn new(quality: &str, verify: &str) -> Self {
         Self {
@@ -169,8 +181,14 @@ impl Config {
 
     fn classify(prompt: &str) -> Option<Kind> {
         let p = prompt.trim().to_lowercase();
+        // A restriction on tests alone is not a global read-only instruction.
+        static TEST_SCOPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:(?:不要|请勿)修改\s*(?:任何)?(?:单元)?测试(?:文件|用例)?|\b(?:do not|don['’]t) (?:edit|modify|change) (?:(?:the|any) )?(?:unit )?tests?(?: files?)?)\s*(?:[，。；,;.!！]|$)").unwrap()
+        });
+        let scoped = TEST_SCOPE.replace_all(&p, " ");
+        let p = if any(&scoped, &["修复", "修好", "重构", "fix ", "refactor "]) { scoped.as_ref() } else { &p };
         let has = |words: &[&str]| any(&p, words);
-        if has(&["只读", "仅分析", "只解释", "不要修改", "do not edit", "read-only", "explain ", "how to ", "what is ", "写一篇", "翻译", "translate "]) {
+        if has(&["只读", "仅分析", "只做分析", "只分析", "只解释", "不要修改", "do not edit", "read-only", "explain ", "how to ", "what is ", "写一篇", "翻译", "translate "]) {
             return None;
         }
         if !has(&["实现", "开发", "制作", "创建", "做个", "做一", "写个", "写一", "构建", "搭建", "修复", "修好", "新增", "添加", "优化", "重构", "修改", "完成", "改造", "验证", "验收", "测试", "美化", "复刻", "implement ", "build ", "create ", "make ", "develop ", "fix ", "add ", "refactor ", "update ", "change ", "improve ", "redesign ", "verify ", "test ", "playtest ", "write ", "run "]) {
@@ -187,7 +205,20 @@ impl Config {
             Some(Kind::Visual)
         } else if has(&["e2e", "end-to-end", "端到端", "集成测试", "playwright", "用户流程", "integration test"]) {
             Some(Kind::E2e)
-        } else if has(&["代码", "函数", "接口", "模块", "脚本", "程序", "单元测试", "编译错误", "code ", "function", "bug", "unit test", "cargo test", "pytest", "api ", "rust ", "python ", "typescript ", ".rs", ".py", ".js", ".ts"]) {
+        } else if has(&["代码", "函数", "接口", "模块", "脚本", "程序", "单元测试", "编译错误", "code ", "function", "bug", "unit test", "cargo test", "pytest", "api ", "rust ", "python ", "typescript ", ".rs", ".py", ".js", ".ts"]) || p.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))).any(|w| w.trim_end_matches('.').ends_with(".go")) {
+            // For generation, source references don't establish a code deliverable.
+            // Accept the budget guard's direct file targets or a requested code artifact.
+            static CODE_OBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(concat!(
+                    r"^(?:(?:rust|python|typescript|javascript)\s*)?",
+                    r"(?:(?:code|functions?|api|scripts?|modules?|program|app|service|library|unit tests?|files?)\b|代码|函数|接口|模块|脚本|程序|单元测试)"
+                )).unwrap()
+            });
+            if let Some(object) = generation_object(&p)
+                && !requests_edit(prompt) && !CODE_OBJECT.is_match(object)
+            {
+                return None;
+            }
             Some(Kind::Code)
         } else { None }
     }
@@ -197,12 +228,16 @@ impl Config {
         let review_required = any(&p, &["独立审核", "独立审查", "独立复核", "独立评审", "独立审计", "独立验收",
             "independent review", "independent audit", "independently review", "independently audit"]);
         let kind = self.kind.or_else(|| Self::classify(prompt)).or(review_required.then_some(Kind::Review))?;
-        let implement = any(&p, &["实现", "开发", "创建", "制作", "修改", "做个", "做一", "写个", "写一", "新增", "修复", "添加", "优化", "改造", "重构", "美化", "implement ", "create ", "make ", "build a ", "write ", "fix ", "add ", "refactor ", "update ", "redesign "]);
+        // Strip the negated verb, not the entire request: “修复 A，不要修改 B” still needs a change.
+        let positive = positive_edits(&p);
+        let implement = any(&positive, &["实现", "开发", "创建", "制作", "修改", "做个", "做一", "写个", "写一", "新增", "修复", "修好", "添加", "优化", "改造", "重构", "美化", "implement ", "create ", "make ", "build a ", "write ", "fix ", "add ", "refactor ", "update ", "redesign "]);
         let web_hint = any(&p, &["网页", "前端", "网站", "浏览器", "website", "web page", "landing page", "web app", "html", "css", "react", "vue", "browser", "chromium", "playwright", "http://", "https://"]);
         let offline_3d = any(&p, &[".stl", ".obj", ".3mf", "blender", "cad", "3d ", "mesh", "matplotlib", "pil", "pillow", "openscad", "trimesh"]);
         let offline_visual = self.kind.is_none() && kind == Kind::Visual && offline_3d && !web_hint;
         Some(Check {
+            ten_colors: offline_visual && any(&p, &["at least 10 colors", "at least 10 colours", "≥10 种颜色", "至少10种颜色", "至少 10 种颜色"]),
             kind, implement: implement && kind != Kind::Review, offline_visual, left: self.retries, last: None,
+            file_states: HashMap::new(), shell_changed: false,
             evidence: Evidence::default(), reviewed: false, review_gap: false, unavailable: false,
             review_required, audit_unavailable: false, unbound_pngs: HashSet::new(),
         })
@@ -235,10 +270,13 @@ pub(super) struct Check {
     kind: Kind,
     implement: bool,
     offline_visual: bool,
+    ten_colors: bool,
     left: usize,
     last: Option<usize>,
+    file_states: HashMap<String, (Option<[u8; 32]>, Option<[u8; 32]>)>,
+    shell_changed: bool,
     evidence: Evidence,
-    unbound_pngs: HashSet<String>, // Turn-wide digests for reporting only, never evidence.
+    unbound_pngs: HashSet<String>, // Offline evidence since last write; informational only for web.
     review_required: bool,
     audit_unavailable: bool,
     pub(super) reviewed: bool,
@@ -247,6 +285,24 @@ pub(super) struct Check {
 }
 
 impl Check {
+    pub(super) fn record_files(&mut self, changes: &[ChangeDigest]) {
+        for change in changes {
+            // A real new post-image can justify a second, bounded verification
+            // attempt even though the edit just invalidated our check score.
+            if change.before != change.after && self.file_states.get(&change.path)
+                .is_none_or(|(_, previous)| *previous != change.after) {
+                self.last = None;
+            }
+            self.file_states.entry(change.path.clone())
+                .or_insert((change.before, change.after)).1 = change.after;
+        }
+        let empty: [u8; 32] = Sha256::digest([]).into();
+        let code = self.is_code() && self.implement;
+        self.evidence.changed = self.shell_changed || self.file_states.values().any(|(a, b)| {
+            a != b && !(code && a.is_none() && *b == Some(empty))
+        });
+    }
+
     fn record_audit(&mut self, note: &str) {
         let verdict = note.strip_prefix(AUDIT_PREFIX).or_else(|| note.strip_prefix("[audit] "))
             .map(Audit::parse).unwrap_or(Audit::Unavailable);
@@ -277,16 +333,23 @@ impl Check {
     }
 
     pub(super) fn guide(&self) -> String {
+        if self.offline_visual {
+            if self.ten_colors {
+                return "[lyon acceptance Visual] Render a shaded PNG with at least 10 visible colors. Inspect the fresh output with view_image; a wireframe alone is insufficient. Do not launch a browser.".into();
+            }
+            return "[lyon acceptance Visual] Run the actual offline renderer and inspect the fresh output with view_image after the final edit. Report missing evidence; do not launch a browser.".into();
+        }
         let gate = match self.kind {
             Kind::Game | Kind::Visual => "For a web app or browser-rendered UI, use browser.navigate to the actual shipped app, then browser.click on a real player/user control. Repeat from launch for at least two distinct entry routes, covering every requested path. For EACH route use production resources, capture browser.screenshot to PNG and inspect that exact file with view_image. Check nonblank pixels and the resulting state. These browser click routes apply only when the deliverable runs in a browser: for offline deliverables (3D CAD, Blender, desktop renders, CLI pipelines) run the real tool or render script and inspect the freshly produced image files with view_image instead; do not open a browser for them. Never substitute a test floor, mock, direct construction, injected state or eval.",
             Kind::E2e => "Run real end-to-end tests with assertions, or navigate the shipped app, exercise controls and inspect the resulting page text.",
             Kind::Code => "Run a relevant test/check/build on the final changes. A read, echo or checklist is not verification.",
             Kind::Review => "Report the independent review outcome or its unavailability. Review alone is not execution evidence.",
         };
+        let inline = if self.kind == Kind::Visual { " A self-contained local HTML page without external resources only requires one successful click and one matching nonblank screenshot inspected after that click." } else { "" };
         let browser = if self.visual() || self.kind == Kind::E2e {
             " If the browser is blocked, never disable its sandbox. Never infer why login failed from a loading screen or mix screenshots from different runs."
         } else { "" };
-        format!("[lyon acceptance {:?}] {gate}{browser} Honor user constraints and permissions. Report gaps honestly; the engine determines the verdict.", self.kind)
+        format!("[lyon acceptance {:?}] {gate}{inline}{browser} Honor user constraints and permissions. Report gaps honestly; the engine determines the verdict.", self.kind)
     }
 
     pub(super) fn reserve(&self, limit: usize) -> usize {
@@ -341,6 +404,7 @@ impl Check {
         let check = (name == "shell").then(|| check_command(cmd)).flatten();
         let write = WRITE_TOOLS.contains(&name) || (name == "shell" && check.is_none() && shell_is_write(cmd));
         let visual = self.visual();
+        let opaque_write = name == "shell" && self.is_code() && self.implement;
         let e = &mut self.evidence;
         let action = call.text("action").unwrap_or_default();
         let path = call.text("path").unwrap_or("screenshot.png").trim_start_matches("./").to_owned();
@@ -373,12 +437,26 @@ impl Check {
             if status != Some(0) { e.failures.insert(key); return; }
         }
         if write {
+            // Do not transfer either positive or negative reviews to new content.
+            // A previous rejection still requires a new independent verdict.
+            self.review_required |= self.review_gap;
+            self.reviewed = false;
+            self.review_gap = false;
+            self.audit_unavailable = false;
+            if self.offline_visual { self.unbound_pngs.clear(); }
+            // Shell exit status cannot establish a content delta. Keep original
+            // baselines, but do not carry stale post-images across an opaque write.
+            if opaque_write {
+                for (before, after) in self.file_states.values_mut() { *after = *before; }
+            } else {
+                self.shell_changed |= name == "shell";
+            }
             // Edits invalidate positive evidence, not failures or unresolved browser blocks.
             let mut failures = std::mem::take(&mut e.failures);
             failures.remove("write");
             let mut blocked = std::mem::take(&mut e.blocked);
             blocked.retain(|key, _| key.starts_with("browser:"));
-            *e = Evidence { changed: true, failures, blocked, ..Evidence::default() };
+            *e = Evidence { changed: !opaque_write, failures, blocked, ..Evidence::default() };
         } else if let Some(runner) = check {
             let result = serde_json::Deserializer::from_str(output).into_iter::<Value>().next().and_then(|r| r.ok()).unwrap_or_default();
             if result["status"] != 0 { e.failures.insert(key); return; }
@@ -415,12 +493,14 @@ impl Check {
                 "eval" => { e.page = None; e.entry = None; }
                 "screenshot" => {
                     e.captures.remove(&path);
-                    e.local_captures.remove(&path);
+                    if let Some(old) = e.local_captures.remove(&path) {
+                        e.local_inspected.remove(&old);
+                    }
                     if let Some(entry) = &e.entry && let Some((_, digest)) = output.rsplit_once(" production=true sha256=") {
                         e.captures.insert(path, (entry.clone(), digest.to_owned()));
                     } else if self.kind == Kind::Visual
-                        && e.page.is_some()
-                        && let Some((_, digest)) = output.rsplit_once(" production=false sha256=")
+                        && e.entry.is_some()
+                        && let Some((_, digest)) = output.rsplit_once(" inline=true production=false sha256=")
                     {
                         e.local_captures.insert(path, digest.to_owned());
                     }
@@ -443,7 +523,7 @@ impl Check {
             {
                 e.local_inspected.insert(digest.clone());
             } else {
-                if image.nonblank { self.unbound_pngs.insert(image.digest.clone()); }
+                if image.nonblank && (!self.ten_colors || image.ten_colors) { self.unbound_pngs.insert(image.digest.clone()); }
                 if let Some((entry, _)) = capture {
                     e.rejected = true;
                     e.inspected.remove(entry);
@@ -460,6 +540,14 @@ impl Check {
             Kind::Visual if self.offline_visual => !self.unbound_pngs.is_empty(),
             Kind::Visual => e.inspected.len() >= 2 || (!e.local_inspected.is_empty() && !e.interactions.is_empty()),
             Kind::Review => false,
+        }
+    }
+
+    /// Children that failed and were never resolved by a successful retry count as a
+    /// failed check, so the stored footer and the returned verdict agree on FAILED.
+    pub(super) fn fail_delegates(&mut self, unresolved: usize) {
+        if unresolved > 0 {
+            self.evidence.failures.insert("delegate:unresolved".into());
         }
     }
 
@@ -584,43 +672,69 @@ fn check_command(command: &str) -> Option<Runner> {
     (shell_is_test(command) || matches!((exe, sub), ("go" | "make", Some("build")))).then_some(Runner::Standard)
 }
 
-pub(super) struct Picture { digest: String, nonblank: bool }
+pub(super) struct Picture { ten_colors: bool, digest: String, nonblank: bool }
 
 impl Picture {
     pub(super) fn inspect(url: &str) -> Option<Self> {
         let bytes = crate::browser::base64_decode(url.strip_prefix("data:image/png;base64,")?).ok()?;
-        Some(Self { digest: format!("{:x}", Sha256::digest(&bytes)), nonblank: nonblank_png(&bytes).unwrap_or(false) })
+        let (nonblank, ten_colors) = png_stats(&bytes).unwrap_or_default();
+        Some(Self { digest: format!("{:x}", Sha256::digest(&bytes)), nonblank, ten_colors })
     }
 }
 
-/// Browser screenshots are non-interlaced 8-bit RGB(A). Decode scanline filters
+/// Non-interlaced grayscale, indexed and RGB(A) PNGs. Decode scanline filters
 /// before testing visible contrast. Bound both CPU and inflate size, retaining two rows.
-fn nonblank_png(bytes: &[u8]) -> Option<bool> {
+fn png_stats(bytes: &[u8]) -> Option<(bool, bool)> {
     let mut data = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     let mut idat = Vec::new();
     let mut dimensions = None;
+    let mut palette = None;
+    let mut transparency = None;
     loop {
         let len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
         let payload = data.get(8..len.checked_add(8)?)?;
         let kind = data.get(4..8)?;
-        data = data.get(len.checked_add(12)?..)?;
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(payload);
+        let end = len.checked_add(12)?;
+        if data.get(end-4..end)? != crc.sum().to_be_bytes() { return None; }
+        data = data.get(end..)?;
         match kind {
             b"IHDR" if dimensions.is_none() && len == 13 => {
                 let w = u32::from_be_bytes(payload[..4].try_into().ok()?) as usize;
                 let h = u32::from_be_bytes(payload[4..8].try_into().ok()?) as usize;
-                if w < 32 || h < 32 || w.checked_mul(h)? > 12_000_000 || payload[8] != 8 || payload[10..] != [0,0,0] { return None; }
-                dimensions = Some((w, h, match payload[9] { 2 => 3, 6 => 4, _ => return None }));
+                if w < 32 || h < 32 || w.checked_mul(h)? > 12_000_000 || payload[10..] != [0,0,0] { return None; }
+                let (depth, mode) = (payload[8] as usize, payload[9]);
+                let channels = match (mode, depth) {
+                    (0, 1|2|4|8|16) | (3, 1|2|4|8) => 1,
+                    (2, 8|16) => 3, (4, 8|16) => 2, (6, 8|16) => 4,
+                    _ => return None,
+                };
+                dimensions = Some((w, h, mode, depth, channels));
             }
-            b"IDAT" => idat.extend_from_slice(payload),
-            b"IEND" => break,
+            b"PLTE" if len > 0 && len <= 768 && len % 3 == 0 && idat.is_empty() => palette = Some(payload),
+            b"tRNS" if idat.is_empty() => transparency = Some(payload),
+            b"IDAT" if dimensions.is_some() => idat.extend_from_slice(payload),
+            b"IEND" if len == 0 && data.is_empty() => break,
+            b"tRNS" | b"PLTE" | b"IHDR" | b"IEND" | b"IDAT" => return None,
             _ => {}
         }
     }
-    let (w,h,bpp) = dimensions?;
+    let (w, h, mode, depth, channels) = dimensions?;
+    if mode == 3 && palette?.len()/3 > 1 << depth { return None; }
+    if let Some(t) = transparency {
+        match mode {
+            0 if t.len()==2 => (), 2 if t.len()==6 => (),
+            3 if t.len() <= palette?.len()/3 => (), _ => return None,
+        }
+    }
+    let bpp = (channels * depth).div_ceil(8);
     let mut decoder = flate2::read::ZlibDecoder::new(&idat[..]);
-    let mut row = vec![0u8; w*bpp + 1];
+    let mut row = vec![0u8; (w * channels * depth).div_ceil(8) + 1];
     let mut prev = row.clone();
     let mut bins = [0usize; 512];
+    let mut visible = Vec::with_capacity(10);
     for _ in 0..h {
         decoder.read_exact(&mut row).ok()?;
         for i in 1..row.len() {
@@ -637,20 +751,92 @@ fn nonblank_png(bytes: &[u8]) -> Option<bool> {
             };
             row[i] = row[i].wrapping_add(predict);
         }
-        for pixel in row[1..].chunks_exact(bpp) {
-            let alpha = pixel.get(3).copied().unwrap_or(255) as usize;
-            let bin = pixel[..3].iter().fold(0, |n, v| n*8 + (*v as usize * alpha / 255 >> 5));
+        for x in 0..w {
+            let sample = |channel: usize| -> usize {
+                let bit = (x * channels + channel) * depth;
+                let i = 1 + bit/8;
+                if depth == 16 { u16::from_be_bytes([row[i],row[i+1]]) as usize }
+                else { (row[i] as usize >> (8 - depth - bit%8)) & ((1 << depth)-1) }
+            };
+            let scale = |v: usize| v * 255 / ((1 << depth) - 1);
+            let (rgb, alpha) = if mode == 3 {
+                let index = sample(0);
+                let colors = palette?.get(index*3..index*3+3)?;
+                let alpha = transparency.and_then(|v| v.get(index)).copied().unwrap_or(255);
+                ([colors[0] as usize,colors[1] as usize,colors[2] as usize],alpha as usize)
+            } else {
+                let rgb = if mode == 0 || mode == 4 { [scale(sample(0));3] }
+                    else { [scale(sample(0)),scale(sample(1)),scale(sample(2))] };
+                let alpha = if mode == 4 || mode == 6 { scale(sample(channels-1)) }
+                    else if transparency.is_some_and(|v| v.chunks_exact(2).enumerate().all(|(i,p)|
+                        sample(i) == u16::from_be_bytes([p[0],p[1]]) as usize)) { 0 } else { 255 };
+                (rgb,alpha)
+            };
+            if alpha > 0 && visible.len() < 10 {
+                let color = rgb.map(|v| v * alpha / 255);
+                if !visible.contains(&color) { visible.push(color); }
+            }
+            let bin = rgb.into_iter().fold(0, |n,v| n*8 + ((v * alpha / 255) >> 5));
             bins[bin] += 1;
         }
         std::mem::swap(&mut prev, &mut row);
     }
     if decoder.read(&mut [0]).ok()? != 0 { return None; }
-    Some(w*h - bins.into_iter().max()? > w*h / 200)
+    Some((w*h - bins.into_iter().max()? > w*h / 200, visible.len() == 10))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_code_requires_a_code_deliverable_not_just_source_material() {
+        let table = "Create a table of all API functions";
+        for prompt in [table, "Write a comparison of src/a.rs and src/b.rs", "创建所有 API 函数的对照表"] {
+            assert!(Config::default().start(prompt).is_none(), "{prompt}");
+        }
+        for prompt in [
+            "Create src/main.rs", "Create a src/main.rs", "Write an app.py", "Write a Python script",
+            "创建一个函数", "Fix the bug in main.rs", "Create a file named main.rs", "Create a new Python script",
+            "Write a simple Rust function", "Create a new file named src/main.rs",
+        ] {
+            let check = Config::default().start(prompt).unwrap_or_else(|| panic!("{prompt}"));
+            assert!(check.is_code() && check.implement, "{prompt}");
+        }
+        for (mode, kind) in [("code", Kind::Code), ("game", Kind::Game), ("visual", Kind::Visual), ("e2e", Kind::E2e)] {
+            assert_eq!(Config::new("standard", mode).start(table).unwrap().kind, kind);
+        }
+    }
+
+    #[test]
+    fn negated_edits() {
+        for p in ["never fix", "do not fix", "无需修好", "请勿重构", "don't fix"] {
+            assert!(positive_edits(p).trim().is_empty(), "{p}");
+        }
+        assert!(positive_edits("fix code, do not edit tests").starts_with("fix code"));
+        assert!(Config::default().start("Fix sample.go").unwrap().implement);
+    }
+
+    #[test]
+    fn scoped_test_exclusion_still_requires_code_changes() {
+        for prompt in ["修复代码中的 bug，不要修改测试文件。", "Fix this bug, do not edit tests."] {
+            let check = Config::default().start(prompt).unwrap();
+            assert!(check.is_code() && check.implement);
+        }
+        for prompt in ["修复代码中的 bug，不要修改任何文件", "Fix this bug, do not edit anything", "只分析，修复代码，不要修改测试文件。"] {
+            assert!(Config::default().start(prompt).is_none(), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn verification_only_does_not_require_a_negated_edit() {
+        let check = |p| Config::new("standard", "code").start(p).unwrap().implement;
+        for prompt in ["只运行单元测试，无需修改。", "测试代码，请勿修改文件", "Run tests, do not implement changes"] {
+            assert!(!check(prompt), "{prompt}");
+        }
+        assert!(check("修复这个bug，不要修改接口"));
+        assert!(check("Fix this bug, do not update docs"));
+    }
 
     #[test]
     fn classify_routes_cli_and_tui_tools_to_code_not_visual() {
@@ -906,7 +1092,7 @@ mod tests {
         g.observe("browser", nav, false, error, None);
         assert_eq!(g.verdict(), "BLOCKED");
         let view = |g: &mut Check, path: &str, digest: &str, nonblank: bool| {
-            let image = Picture { digest: digest.into(), nonblank };
+            let image = Picture { ten_colors: false, digest: digest.into(), nonblank };
             g.observe("view_image", &json!({"path":path}).to_string(), true, "ok", Some(&image));
         };
         g.observe("write_file", r#"{"path":"capture.js"}"#, true, "ok", None);
@@ -966,7 +1152,7 @@ mod tests {
             g.observe("browser", &args, true, r#"{"found":true}"#, None);
             let capture = format!("ok production={production} sha256={id}");
             g.observe("browser", r#"{"action":"screenshot","path":"s.png"}"#, true, &capture, None);
-            let image = Picture { digest: id.into(), nonblank };
+            let image = Picture { ten_colors: false, digest: id.into(), nonblank };
             g.observe("view_image", r#"{"path":"s.png"}"#, true, "ok", Some(&image));
         };
         inspect(&mut g, "test-floor", "start", true, true);
@@ -989,10 +1175,11 @@ mod tests {
         let mut cad = Config::new("standard", "auto")
             .start("Create a 3D bracket.stl mesh, render preview_iso.png for visual verification, and write spec.json")
             .unwrap();
+        assert!(cad.guide().contains("offline renderer") && !cad.guide().contains("browser.click"));
         cad.availability(true, true, false, true);
         assert!(!cad.unavailable);
         cad.observe("write_file", r#"{"path":"make.py"}"#, true, "ok", None);
-        let img = Picture { digest: "cad1".into(), nonblank: true };
+        let img = Picture { ten_colors: false, digest: "cad1".into(), nonblank: true };
         cad.observe("view_image", r#"{"path":"preview_iso.png"}"#, true, "ok", Some(&img));
         assert_eq!(cad.verdict(), "PASS");
 
@@ -1000,12 +1187,143 @@ mod tests {
         let mut web = Config::new("standard", "auto")
             .start("Fix the CSS layout bug in web/index.html, click button, and take verified.png screenshot")
             .unwrap();
+        assert!(web.guide().contains("browser.click") && web.guide().contains("two distinct entry routes"));
         web.observe("write_file", r#"{"path":"web/index.html"}"#, true, "ok", None);
         web.observe("browser", r#"{"action":"navigate"}"#, true, "URL: http://127.0.0.1:8080/index.html", None);
         web.observe("browser", r##"{"action":"click","selector":"#go"}"##, true, r#"{"found":true}"#, None);
-        web.observe("browser", r#"{"action":"screenshot","path":"verified.png"}"#, true, "ok production=false sha256=web1", None);
-        let shot = Picture { digest: "web1".into(), nonblank: true };
+        web.observe("browser", r#"{"action":"screenshot","path":"verified.png"}"#, true, "ok inline=true production=false sha256=web1", None);
+        let shot = Picture { ten_colors: false, digest: "web1".into(), nonblank: true };
         web.observe("view_image", r#"{"path":"verified.png"}"#, true, "ok", Some(&shot));
         assert_eq!(web.verdict(), "PASS");
+    }
+}
+
+#[cfg(test)]
+mod acceptance49 {
+    use super::*;
+    #[test]
+    fn changed_code_needs_fresh_review() {
+        let mut g = Config::new("thorough", "code").start("fix code with independent review").unwrap();
+        g.reviewed=true;
+        g.record_audit("[audit] GAP: missing fix");
+        g.observe("write_file",r#"{"path":"a"}"#,false,"failed",None);
+        assert!(g.reviewed && g.review_gap);
+        g.observe("write_file",r#"{"path":"a"}"#,true,"ok",None);
+        g.observe("shell",r#"{"command":"cargo test"}"#,true,r#"{"status":0}"#,None);
+        assert!(!g.reviewed);
+        assert_ne!(g.verdict(),"PASS");
+        g.reviewed=true;
+        g.record_audit("[audit] OK: fixed");
+        assert_eq!(g.verdict(),"PASS");
+    }
+    #[test]
+    fn render_invalidated_on_rewrite() {
+        let mut g=Config::default().start("Create a 3D bracket.stl mesh, render preview_iso.png for visual verification, and write spec.json").unwrap();
+        let img=Picture{ten_colors:false,digest:"a".into(),nonblank:true};
+        g.observe("write_file",r#"{"path":"make.py"}"#,true,"ok",None);
+        g.observe("view_image",r#"{"path":"preview.png"}"#,true,"ok",Some(&img));
+        assert_eq!(g.verdict(),"PASS");
+        g.observe("write_file",r#"{"path":"make.py"}"#,true,"ok",None);
+        assert_ne!(g.verdict(),"PASS");
+        assert!(!g.guide().contains("browser.click"));
+    }
+    #[test]
+    fn second_retry_needs_new_delta() {
+        for changed in [false,true] {
+            let mut g=Config::new("thorough","code").start("fix the code").unwrap();
+            let mut edit=ChangeDigest{path:"a".into(),before:Some([1;32]),after:Some([2;32])};
+            g.record_files(std::slice::from_ref(&edit));
+            assert!(g.retry(5));
+            g.observe("write_file",r#"{"path":"a"}"#,true,"ok",None);
+            if changed {edit.before=edit.after;edit.after=Some([3;32]);}
+            g.record_files(&[edit]);
+            assert_eq!(g.retry(5),changed);
+            assert!(!g.retry(5));
+        }
+    }
+    #[test]
+    fn gray_indexed_and_transparent() {
+        use std::io::Write;
+        fn chunk(dst:&mut Vec<u8>,tag:&[u8],data:&[u8]) {
+            let mut crc=flate2::Crc::new();crc.update(tag);crc.update(data);
+            for part in [&(data.len() as u32).to_be_bytes()[..],tag,data,&crc.sum().to_be_bytes()] {dst.extend_from_slice(part);}
+        }
+        for (depth,mode) in [(1,0),(4,3),(8,0),(8,3),(16,0),(8,4),(8,2),(8,6)] {
+            for blank in [true,false] {
+                let mut bytes=b"\x89PNG\r\n\x1a\n".to_vec();
+                chunk(&mut bytes,b"IHDR",&[0,0,0,32,0,0,0,32,depth,mode,0,0,0]);
+                if mode==3 {chunk(&mut bytes,b"PLTE",&[0,0,0,255,255,255]);if blank {chunk(&mut bytes,b"tRNS",&[0,0]);}}
+                let mut stream=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::fast());
+                for y in 0..32 {
+                    let n=4*depth as usize*match mode {2=>3,4=>2,6=>4,_=>1};
+                    let val=if y<16 {0} else if mode==3 {if depth==4 {17} else {1}} else if blank {0} else {255};
+                    stream.write_all(&[0]).unwrap();stream.write_all(&vec![val;n]).unwrap();
+                }
+                chunk(&mut bytes,b"IDAT",&stream.finish().unwrap());chunk(&mut bytes,b"IEND",&[]);
+                assert_eq!(png_stats(&bytes).map(|stats| stats.0),Some(!blank),"{depth}/{mode}");
+                assert_eq!(png_stats(&bytes[..bytes.len()-1]),None);
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod arena59 {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn local_visual_requires_click_then_proven_inline_screenshot() {
+        for (click, inline, blank, valid_digest, ok) in [
+            (true, true, false, true, true), (false, true, false, true, false),
+            (true, false, false, true, false), (true, true, true, true, false),
+            (true, true, false, false, false),
+        ] {
+            let mut g = Config::new("standard", "visual").start("fix index.html").unwrap();
+            g.observe("write_file", r#"{"path":"index.html"}"#, true, "ok", None);
+            g.observe("browser", r#"{"action":"navigate"}"#, true, "URL: http://localhost/index.html", None);
+            let button = r##"{"action":"click","selector":"#ok"}"##;
+            if click { g.observe("browser", button, true, r#"{"found":true}"#, None); }
+            let shot = r#"{"action":"screenshot","path":"a.png"}"#;
+            g.observe("browser", shot, true, &format!("ok inline={inline} production=false sha256=abc"), None);
+            if !click { g.observe("browser", button, true, r#"{"found":true}"#, None); }
+            let image = Picture { ten_colors: false, digest: if valid_digest { "abc" } else { "def" }.into(), nonblank: !blank };
+            g.observe("view_image", r#"{"path":"a.png"}"#, true, "ok", Some(&image));
+            assert_eq!(g.verdict() == "PASS", ok);
+            g.observe("browser", shot, true, "ok inline=false production=false sha256=xyz", None);
+            assert_ne!(g.verdict(), "PASS");
+        }
+    }
+
+    #[test]
+    fn shaded_png_threshold_ignores_invisible_colors() {
+        fn chunk(out: &mut Vec<u8>, tag: &[u8], body: &[u8]) {
+            let mut crc = flate2::Crc::new();
+            crc.update(tag);
+            crc.update(body);
+            out.extend((body.len() as u32).to_be_bytes());
+            out.extend(tag);
+            out.extend(body);
+            out.extend(crc.sum().to_be_bytes());
+        }
+        for (n, alpha, pass) in [(1,255,false), (3,255,false), (9,255,false), (10,255,true), (11,255,true), (12,0,false)] {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            chunk(&mut png, b"IHDR", &[0,0,0,32,0,0,0,32,8,6,0,0,0]);
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            for y in 0..32 {
+                z.write_all(&[0]).unwrap();
+                z.write_all(&[20*(y%n),10,30,alpha].repeat(32)).unwrap();
+            }
+            chunk(&mut png, b"IDAT", &z.finish().unwrap());
+            chunk(&mut png, b"IEND", &[]);
+            let url = format!("data:image/png;base64,{}", crate::browser::base64_encode(&png));
+            let image = Picture::inspect(&url).unwrap();
+            let mut g = Config::default().start("Create a 3D bracket.stl mesh, render preview_iso.png for visual verification with at least 10 colors").unwrap();
+            assert!(g.guide().contains("10 visible colors"));
+            g.observe("write_file", r#"{"path":"make.py"}"#, true, "ok", None);
+            g.observe("view_image", r#"{"path":"preview_iso.png"}"#, true, "ok", Some(&image));
+            assert_eq!(g.verdict() == "PASS", pass, "{n} alpha={alpha}");
+        }
     }
 }

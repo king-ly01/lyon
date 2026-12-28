@@ -49,7 +49,12 @@ PY
 cargo build --release --locked
 bin=${CARGO_TARGET_DIR:-target}/release/lyon-rust
 printf 'release bytes: '; wc -c < "$bin"
-LC_ALL=C /usr/bin/time -v "$bin" --version 2>&1 | grep -E 'lyon|Elapsed|Maximum resident'
+# macOS ships BSD time: no GNU -v. Its -l prints the rusage block (real/user/sys line, RSS in bytes).
+case $(uname -s) in
+  Darwin) time_opt=-l; time_re='lyon|real|maximum resident' ;;
+  *) time_opt=-v; time_re='lyon|Elapsed|Maximum resident' ;;
+esac
+LC_ALL=C /usr/bin/time "$time_opt" "$bin" --version 2>&1 | grep -E "$time_re"
 python3 scripts/bench_shell.py "$bin"
 LYON_RUN_BENCH=1 cargo test --locked --bin lyon-rust _bench -- --test-threads=1 --nocapture
 cargo test --locked --bin lyon-rust autosafe

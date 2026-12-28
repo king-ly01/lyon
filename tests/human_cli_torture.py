@@ -98,6 +98,7 @@ class Grid:
 
     def resize(self, w, h):
         old_y = self.y
+        saved = getattr(self, 'saved', None)
         new, soft = [], set()
         # Resizing a hard line may still split it, even if DECAWM was off when written.
         for i, line in enumerate(self.lines):
@@ -107,6 +108,10 @@ class Grid:
                 if i == old_y:
                     dy, self.x = divmod(len(new[-1]) + self.x, w)
                     self.y = len(new) - 1 + dy
+                # A reflow moves the saved cursor with its row, as it does the cursor.
+                if saved and i == saved[1]:
+                    dy, col = divmod(len(new[-1]) + saved[0], w)
+                    self.saved = (col, len(new) - 1 + dy, saved[2])
                 new[-1].extend(line)
                 while len(new[-1]) > w:
                     cut = w - (new[-1][w] == '')
@@ -125,9 +130,11 @@ class Grid:
         self.x = min(w - 1, self.x)
 
     def lf(self, soft=False):
-        if self.region and self.y == self.region - 1:
-            self.lines.pop(0)
-            self.lines.insert(self.y, [])
+        # Margins are screen rows. Scrolling a region that starts at row 0 hands that
+        # row to the scrollback, so the buffer grows instead of losing its oldest line.
+        if self.region and self.y == self.top + self.region - 1:
+            self.lines.insert(self.y + 1, [])
+            self.y += 1
             return
         self.y += 1
         if self.y == len(self.lines):
@@ -223,13 +230,15 @@ class Grid:
 
 
 class Terminal:
-    def __init__(self, root, base, reflow, alternate=False):
+    def __init__(self, root, base, reflow, alternate=False, pinned=True):
         self.grid = Grid(reflow)
         self.grid.inline = not alternate
         env = dict(HOME=str(root), PATH='/usr/bin:/bin', LANG='C.UTF-8',
                    TERM='xterm-256color' if reflow else 'screen-256color',
                    LYON_RUST_NO_UPDATE_CHECK='1', LYON_NO_TELEMETRY='1',
                    LYON_RUST_MODEL='human', LYON_RUST_BASE_URL=base)
+        if not pinned:
+            env['LYON_PINNED_DOCK'] = '0'  # native scrollback and resize debounce
         config = root / '.config/lyon-rust'
         config.mkdir(parents=True)
         profiles = {f"p{i}": dict(base_url=base, model=m)
@@ -283,9 +292,9 @@ class Terminal:
         self.proc.wait(timeout=4)
 
 
-def exercise(t):
+def exercise(t, pinned):
     g = t.grid
-    mode = 'reflow' if g.reflow else 'clip'
+    mode = 'pinned' if pinned else 'reflow' if g.reflow else 'clip'
 
     def check(label, ok):
         assert ok, (mode, label)
@@ -293,15 +302,31 @@ def exercise(t):
 
     def single():
         lines = g.text().splitlines()
-        assert lines.count(TASK) == g.text().count(TASK) == 1
+        assert TASK not in g.text() and '任务清单 · 2/2' not in g.text()
         assert lines.count(PROMPT) == 1 and g.text().count('就绪') == 1
         assert all(not line.endswith(' ') for line in lines[lines.index(PROMPT)+1:])
         return g.text().count('DONE_checklist') == 1
 
     t.wait('就绪')
     t.send('checklist\r')
-    t.wait('DONE_checklist', TASK, '就绪')
-    check('completed tasks', single())
+    t.wait('DONE_checklist', '就绪')
+    # Unpinned inline keeps the tool event in the transcript, not the idle footer.
+    transcript = g.text().split('DONE_checklist')[0]
+    check('completed tasks hidden at idle', single() and all(transcript.count(item) == int(not pinned)
+          for item in ('☑ first', '☑ second')))
+    t.send('/tasks\r')
+    t.wait('当前空闲 · 上次记录：已完成 2/2', '☑ first', '☑ second', 'Tasks [1-3/3]')
+    panel = g.text(True).split('当前空闲 · 上次记录：已完成 2/2')[-1]
+    check('/tasks saved progress', '☑ first' in panel and '☑ second' in panel and '下一项' not in panel)
+    t.send(ESC, .18)
+    t.wait('就绪')
+    check('/tasks closes', single() and '☑ first' not in g.text().split('DONE_checklist')[-1])
+    if pinned:
+        t.resize(90, 24)
+        t.drain(.18)
+        check('repaint', g.text(True).count('DONE_checklist') == 1 and g.text(True).count(PROMPT) == 1
+              and TASK not in g.text(True) and '任务清单 · 2/2' not in g.text(True))
+        return
     rapid = [240, 200, 170, 140, 112, 95, 80, 60, 45]
     saw = [240, 60, 240, 48, 180, 95, 220]
     for label, widths, delay in [('rapid', rapid, .055), ('220ms', rapid, .22), ('saw', saw, .068)]:
@@ -320,7 +345,7 @@ def exercise(t):
             assert TASK not in g.text() and PROMPT not in g.text()
         assert not t.drain(.29 - delay)
         raw = t.drain(.18)
-        assert raw.count(TASK.encode()) == 1
+        assert TASK.encode() not in raw and raw.count(PROMPT.encode()) == 1
         check(label, single())
     t.resize(90, 24)
     t.drain(.06)
@@ -397,9 +422,11 @@ def exercise(t):
     t.send(DOWN + '\r', .2)
     t.wait('已恢复', '就绪')
     check('/resume', '恢复会话 [' not in g.text(True))
-    t.send('/clear\r')
-    t.wait('已清理当前输入', '就绪')
-    check('/clear keeps inline history', 'DONE_markdown' in g.text() and g.text(True).count(PROMPT) == 1)
+    assert 'DONE_markdown' in g.text(), 'history lost before /clear'
+    raw = t.send('/clear\r')
+    t.wait(PROMPT, '就绪')
+    check('/clear keeps inline history', b'\x1b[3J' not in raw and 'DONE_markdown' in g.text()
+          and g.text(True).count(PROMPT) == 1)
 
 
 def review(t):
@@ -419,11 +446,14 @@ def review(t):
 def main():
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        for reflow, alternate in ((True, False), (False, False), (False, True)):
+        for reflow, alternate, pinned in ((True, False, True), (True, False, False), (False, False, False), (False, True, True)):
             with tempfile.TemporaryDirectory() as root:
-                term = Terminal(Path(root), f'http://127.0.0.1:{server.server_port}/v1', reflow, alternate)
+                term = Terminal(Path(root), f'http://127.0.0.1:{server.server_port}/v1', reflow, alternate, pinned)
                 try:
-                    (review if alternate else exercise)(term)
+                    if alternate:
+                        review(term)
+                    else:
+                        exercise(term, pinned)
                 except Exception:
                     print(term.grid.text()[-2500:], file=sys.stderr)
                     raise
