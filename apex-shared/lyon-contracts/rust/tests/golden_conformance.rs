@@ -83,7 +83,7 @@ fn decode_typed(contract: &str, ty: &str, payload: &Value) -> Result<(), serde_j
         ("msghub_reme", "MsgHubEnvelope") => typed!(msghub_reme::MsgHubEnvelope, payload),
         ("msghub_reme", "InterruptRequest") => typed!(msghub_reme::InterruptRequest, payload),
         ("msghub_reme", "InterruptResume") => typed!(msghub_reme::InterruptResume, payload),
-        _ => return Err(serde::de::Error::custom(format!("unknown type {contract}::{ty}"))),
+        _ => Err(serde::de::Error::custom(format!("unknown type {contract}::{ty}"))),
     }
 }
 

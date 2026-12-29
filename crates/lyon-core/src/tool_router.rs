@@ -86,7 +86,7 @@ pub fn resolve_active_cap(requested: Option<u32>, candidates: usize) -> u32 {
     if candidates >= ACTIVE_TOOLS_TARGET_MIN && cap < ACTIVE_TOOLS_TARGET_MIN as u32 {
         cap = ACTIVE_TOOLS_TARGET_MIN as u32;
     }
-    let max_useful = candidates.max(1).min(ACTIVE_TOOLS_MAX) as u32;
+    let max_useful = candidates.clamp(1, ACTIVE_TOOLS_MAX) as u32;
     cap = cap.min(max_useful).max(1);
     if candidates >= ACTIVE_TOOLS_TARGET_MIN {
         cap = cap.max(ACTIVE_TOOLS_TARGET_MIN as u32);
@@ -127,10 +127,10 @@ impl ToolRouter {
     /// if the produced response would violate the contract.
     pub fn route(&self, req: &ToolRouteRequest, deny: &[String]) -> Result<ToolRouteResponse, String> {
         validate("tool_router", "ToolRouteRequest", &Self::json(req)).map_err(|v| RouteError::InvalidRequest(v).to_string())?;
-        if let Some(layers) = &req.profile_layers {
-            if layers.iter().any(|l| *l != lyon_contracts::tool_router::ProfileLayer::Personal) {
-                return Err("enterprise profile layers are not available in Lyon Personal".into());
-            }
+        if let Some(layers) = &req.profile_layers
+            && layers.iter().any(|l| *l != lyon_contracts::tool_router::ProfileLayer::Personal)
+        {
+            return Err("enterprise profile layers are not available in Lyon Personal".into());
         }
 
         let deny_set: BTreeSet<&str> = deny.iter().map(String::as_str).collect();

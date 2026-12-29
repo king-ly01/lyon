@@ -211,6 +211,7 @@ impl LyonAcpHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_engine_turn(
         &self,
         session_id: String,
@@ -484,11 +485,10 @@ impl LyonAcpHandler {
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = guard.active_turns.get_mut(&session_id) {
-                if active.turn_id == turn_id {
+            if let Some(active) = guard.active_turns.get_mut(&session_id)
+                && active.turn_id == turn_id {
                     active.task = Some(handle);
                 }
-            }
         }
         let _ = start_tx.send(());
         Ok(())
@@ -742,14 +742,13 @@ impl SessionHandler for LyonAcpHandler {
                 "reason": "no_active_turn",
             }));
         };
-        if let Some(ref tid) = cmd.turn_id {
-            if &active.turn_id != tid {
+        if let Some(ref tid) = cmd.turn_id
+            && &active.turn_id != tid {
                 return Err(RpcError::invalid_params(format!(
                     "turn_id mismatch: active '{}', requested '{}'",
                     active.turn_id, tid
                 )));
             }
-        }
         let turn_id = active.turn_id.clone();
         active.cancelled.store(true, Ordering::Release);
         active.steering.close();
@@ -892,11 +891,10 @@ pub(crate) fn run_stdio(
     model: Option<Model>,
     permissions: Permissions,
 ) -> crate::Result<()> {
-    if let Some(parent) = db_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-    }
     let store = Store::open(&db_path)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

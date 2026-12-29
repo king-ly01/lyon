@@ -1802,9 +1802,8 @@ mod r_ui_p0_1_qa {
     fn r_ui_p0_1_exact_width_reset_survives_chunk_boundary_without_naked_m() {
         let mut out = Screen::new(Vec::new(), true);
         out.width = 1;
-        let mut reply = Reply::default();
         // Pending tail at the exact right margin from a colored reply chunk.
-        reply.edge = "d\x1b[0m".to_owned();
+        let mut reply = Reply { edge: "d\x1b[0m".to_owned(), ..Default::default() };
         reply.write(&mut out, "").unwrap();
         let first = writer_prefix(&out);
         let first_view = parsed(&first);
@@ -2056,6 +2055,7 @@ mod r_ui_p0_1_deep {
     use unicode_width::UnicodeWidthStr;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Default)]
     struct Sgr {
         bold: bool,
         dim: bool,
@@ -2064,17 +2064,7 @@ mod r_ui_p0_1_deep {
         fg: Option<String>,
     }
 
-    impl Default for Sgr {
-        fn default() -> Self {
-            Self {
-                bold: false,
-                dim: false,
-                italic: false,
-                underline: false,
-                fg: None,
-            }
-        }
-    }
+    
 
     #[derive(Clone, Debug)]
     struct Cell {
@@ -2162,11 +2152,10 @@ mod r_ui_p0_1_deep {
 
         fn put_grapheme(&mut self, text: &str, cells: usize, style: Sgr, link: Option<String>) {
             if cells == 0 {
-                if let Some(row) = self.grid.get_mut(self.row) {
-                    if let Some(prev) = self.col.checked_sub(1).and_then(|i| row.get_mut(i)) {
+                if let Some(row) = self.grid.get_mut(self.row)
+                    && let Some(prev) = self.col.checked_sub(1).and_then(|i| row.get_mut(i)) {
                         prev.text.push_str(text);
                     }
-                }
                 return;
             }
             if self.autowrap {
@@ -2419,7 +2408,7 @@ mod r_ui_p0_1_deep {
                                         break;
                                     }
                                     if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                                        end = Some((j, j + 0));
+                                        end = Some((j, j));
                                         break;
                                     }
                                     j += 1;
@@ -2627,8 +2616,8 @@ mod r_ui_p0_1_deep {
             "dock prompt missing: {:?}",
             term.row_text(3)
         );
-        for r in 2..24 {
-            for (c, cell) in term.grid[r].iter().enumerate() {
+        for (r, line) in term.grid.iter().enumerate().skip(2).take(22) {
+            for (c, cell) in line.iter().enumerate() {
                 if cell.text.trim().is_empty() || cell.continuation {
                     continue;
                 }
@@ -2759,8 +2748,8 @@ mod r_ui_p0_1_deep {
         draw_input_at(&mut out, &mut state, 80, 24).unwrap();
         fed = feed_since(&out, fed, &mut term);
         assert!(term.row_text(2).contains('─'), "dock missing during ZWJ hold");
-        for r in 2..24 {
-            for (c, cell) in term.grid[r].iter().enumerate() {
+        for (r, line) in term.grid.iter().enumerate().skip(2).take(22) {
+            for (c, cell) in line.iter().enumerate() {
                 if cell.text.trim().is_empty() || cell.continuation {
                     continue;
                 }

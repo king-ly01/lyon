@@ -191,6 +191,7 @@ impl DaemonLog {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn daemon_log_path() -> Result<PathBuf> {
     daemon_log().map(|log| log.path)
 }
@@ -236,7 +237,7 @@ fn daemon_log() -> Result<DaemonLog> {
         // log identity is pinned to, so a file that changed owner or type between
         // the probe and this open is refused here.
         check(&file.metadata()?, &file)?;
-        return Ok(DaemonLog { path, file });
+        Ok(DaemonLog { path, file })
     }
     #[cfg(not(unix))]
     {
@@ -591,21 +592,19 @@ pub async fn ensure_daemon_running(cfg: &voice::VoiceConfig) -> Result<(u16, Str
             ReadyState::Ready => return Ok((port, model_id)),
             ReadyState::Exited => {
                 let mut guard = daemon_slot().lock().unwrap();
-                if guard.as_ref().is_some_and(|srv| srv.child.id() == pid) {
-                    if let Some(mut dead) = guard.take() {
+                if guard.as_ref().is_some_and(|srv| srv.child.id() == pid)
+                    && let Some(mut dead) = guard.take() {
                         dead.stop();
                     }
-                }
                 last_error = Some(format!("常驻语音引擎启动失败（端口 {port} 不可用）"));
             }
             ReadyState::Stopped => return Err("常驻语音引擎启动已取消".into()),
             ReadyState::TimedOut => {
                 let mut guard = daemon_slot().lock().unwrap();
-                if guard.as_ref().is_some_and(|srv| srv.child.id() == pid) {
-                    if let Some(mut timed_out) = guard.take() {
+                if guard.as_ref().is_some_and(|srv| srv.child.id() == pid)
+                    && let Some(mut timed_out) = guard.take() {
                         timed_out.stop();
                     }
-                }
                 return Err("常驻语音引擎启动超时".into());
             }
         }
@@ -754,7 +753,7 @@ async fn read_ws_message(stream: &mut tokio::net::TcpStream) -> Result<String> {
                 continue;
             }
             0x0A => continue, // Pong
-            0x01 | 0x02 | 0x00 => {
+            0x00..=0x02 => {
                 full.extend_from_slice(&payload);
                 if fin {
                     break;
@@ -904,7 +903,7 @@ pub fn extract_pcm16_wav(bytes: &[u8]) -> Option<(Vec<i16>, u32)> {
             let end = (pos + sz).min(bytes.len());
             let slice = &bytes[pos..end];
             let mut out = Vec::with_capacity(slice.len() / 2);
-            for pair in slice.chunks_exact(2) {
+            for pair in slice.as_chunks::<2>().0 {
                 out.push(i16::from_le_bytes([pair[0], pair[1]]));
             }
             return Some((out, sample_rate));
@@ -1300,14 +1299,14 @@ mod tests {
         let mut cmd = std::process::Command::new("mkfifo");
         cmd.arg(&path);
         if cmd.status().map(|s| s.success()).unwrap_or(false) {
-            let err = daemon_log_path().err().expect("a FIFO at the log path is refused");
+            let err = daemon_log_path().expect_err("a FIFO at the log path is refused");
             assert!(err.to_string().contains("普通文件"), "{err}");
             assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_fifo(), "the FIFO is left alone");
             std::fs::remove_file(&path).unwrap();
         }
         // A directory at the log path is refused as well.
         std::fs::create_dir(&path).unwrap();
-        let err = daemon_log_path().err().expect("a directory at the log path is refused");
+        let err = daemon_log_path().expect_err("a directory at the log path is refused");
         assert!(err.to_string().contains("普通文件"), "{err}");
         std::fs::remove_dir(&path).unwrap();
     }
@@ -1340,7 +1339,7 @@ mod tests {
         let swapped = root.join("swapped.log");
         std::fs::write(&swapped, b"other").unwrap();
         std::fs::rename(&swapped, &log.path).unwrap();
-        let err = log.verify_same_file().err().expect("a swapped log path is refused");
+        let err = log.verify_same_file().expect_err("a swapped log path is refused");
         assert!(err.to_string().contains("已被替换"), "{err}");
         assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "other", "the foreign file is never written");
         std::fs::remove_file(&log.path).unwrap();
@@ -1898,10 +1897,8 @@ mod tests {
             }
             let listener =
                 std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind fake daemon");
-            for stream in listener.incoming() {
-                if let Ok(stream) = stream {
-                    drop(stream);
-                }
+            for stream in listener.incoming().flatten() {
+                drop(stream);
             }
             unreachable!()
         }

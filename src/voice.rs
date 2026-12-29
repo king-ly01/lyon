@@ -1056,7 +1056,7 @@ pub fn pcm16_mono(bytes: &[u8]) -> Option<(Vec<i16>, u32)> {
     }
     let slice = bytes.get(fmt.data)?;
     let samples = slice
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     Some((samples, fmt.sample_rate))
@@ -1252,7 +1252,7 @@ impl LiveRecorder {
         let max_ms = cfg.max_duration_secs.clamp(5, 180) * 1000;
 
         let backend_name = platform_capture::probe_capture_backend()
-            .ok_or_else(|| platform_capture::missing_capture_help())?;
+            .ok_or_else(platform_capture::missing_capture_help)?;
 
         let s_stop = stop_flag.clone();
         let s_cancel = cancel_flag.clone();
@@ -1277,11 +1277,10 @@ impl LiveRecorder {
                     vad_auto,
                     vad_silence_ms,
                     max_ms,
-                ) {
-                    if let Ok(mut guard) = s_err.lock() {
+                )
+                    && let Ok(mut guard) = s_err.lock() {
                         *guard = Some(e.to_string());
                     }
-                }
             })?;
 
         Ok(Self {
@@ -1515,6 +1514,7 @@ mod winmm_capture {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn record_capture<D: WinmmDriver>(
         driver: &mut D,
         stop_flag: &AtomicBool,
@@ -1538,12 +1538,12 @@ mod winmm_capture {
             first = Some(failure("waveInOpen", code));
         } else {
             opened = true;
-            for index in 0..BUF_COUNT {
+            for (index, slot) in prepared.iter_mut().enumerate() {
                 if let Err(code) = driver.prepare(index) {
                     first = Some(failure(format!("waveInPrepareHeader[{index}]"), code));
                     break;
                 }
-                prepared[index] = true;
+                *slot = true;
                 if let Err(code) = driver.add_buffer(index) {
                     first = Some(failure(format!("waveInAddBuffer[{index}]"), code));
                     break;
@@ -1581,7 +1581,7 @@ mod winmm_capture {
                     processed_any = true;
                     let valid = recorded.min(BUF_BYTES);
                     let mut chunk = Vec::with_capacity(valid / 2);
-                    for pair in scratch[..valid].chunks_exact(2) {
+                    for pair in scratch[..valid].as_chunks::<2>().0 {
                         chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
                     }
                     let (rms, trigger) = vad.push(&chunk);
@@ -1634,10 +1634,10 @@ mod winmm_capture {
                 }
             }
             if reset_ok {
-                for index in 0..BUF_COUNT {
-                    if prepared[index] {
+                for (index, slot) in prepared.iter_mut().enumerate() {
+                    if *slot {
                         match driver.unprepare(index) {
-                            Ok(()) => prepared[index] = false,
+                            Ok(()) => *slot = false,
                             Err(code) => cleanup.push(failure(
                                 format!("waveInUnprepareHeader[{index}]"),
                                 code,
@@ -2170,7 +2170,7 @@ mod winmm_capture {
             fake.stop_on_frame = Some(6);
             let run = run_fake(&mut fake, false, 600, 60_000);
             assert!(run.result.is_ok(), "{:?}", run.result);
-            let chunks: Vec<Vec<i16>> = run.samples.chunks_exact(10).map(|chunk| chunk.to_vec()).collect();
+            let chunks: Vec<Vec<i16>> = run.samples.as_chunks::<10>().0.iter().map(|chunk| chunk.to_vec()).collect();
             assert_eq!(chunks.len(), 6, "{:?}", run.samples);
             for (chunk, expected) in chunks.iter().zip([111, 222, 333, 444, 555, 666]) {
                 assert!(chunk.iter().all(|&sample| sample == expected), "{chunks:?}");
@@ -2738,7 +2738,7 @@ exit 1
         );
         let decoded: Vec<i16> = out
             .stdout
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         assert_eq!(decoded, samples, "stdout was not raw little-endian PCM16");
@@ -2866,7 +2866,7 @@ exit 1
             match stdout.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let mut chunk = Vec::with_capacity((n + 1) / 2);
+                    let mut chunk = Vec::with_capacity(n.div_ceil(2));
                     let mut idx = 0;
                     if let Some(lo) = leftover.take() {
                         chunk.push(i16::from_le_bytes([lo, buf[0]]));
@@ -3378,6 +3378,7 @@ pub(crate) mod sherpa_launch {
     use std::path::{Component, Path, PathBuf};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) struct SherpaLaunchPlan {
         pub cwd: PathBuf,
         pub relative: Vec<String>,
@@ -3413,6 +3414,7 @@ pub(crate) mod sherpa_launch {
         Ok(resolved)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn relative_ascii(from: &Path, to: &Path) -> Option<String> {
         let from_components: Vec<Component<'_>> = from.components().collect();
         let to_components: Vec<Component<'_>> = to.components().collect();
@@ -3454,6 +3456,7 @@ pub(crate) mod sherpa_launch {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
         let first = paths.first()?;
         let mut common: Vec<Component<'_>> = first.components().collect();
@@ -3478,12 +3481,14 @@ pub(crate) mod sherpa_launch {
         Some(ancestor)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
         if !paths.contains(&path) {
             paths.push(path);
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_sherpa_launch(
         targets: &[&Path],
         extra_cwd_candidates: &[&Path],
@@ -3829,15 +3834,12 @@ fn nonempty_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> bool {
 pub fn native_model_dir(id: &str) -> Option<PathBuf> {
     let spec = find_native_spec(id)?;
     let models_root = voice_data_dir_checked().ok()?.join("models");
-    for cand in [
+    [
         models_root.join(spec.id),
         models_root.join(spec.extracted_dir),
-    ] {
-        if is_real_directory(&cand) && has_native_model_files(&cand, spec.kind) {
-            return Some(cand);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|cand| is_real_directory(cand) && has_native_model_files(cand, spec.kind))
 }
 
 /// The SenseVoice INT8 model file in `dir`, when it has bytes. The fixed
@@ -5010,11 +5012,10 @@ fn next_member<'a>(
             pending.pax_seen = true;
             continue;
         }
-        if let Some(pax_size) = pending.pax_size.take() {
-            if pax_size != entry.header().size().unwrap_or(0) {
+        if let Some(pax_size) = pending.pax_size.take()
+            && pax_size != entry.header().size().unwrap_or(0) {
                 return Err("压缩包大小元数据不一致：已拒绝解压".to_owned());
             }
-        }
         let name_override = pending.long_name.take().or_else(|| pending.pax_path.take());
         pending.long_link = false;
         pending.pax_seen = false;
@@ -5392,9 +5393,9 @@ async fn replace_directory(from: &Path, to: &Path) -> std::io::Result<()> {
         exchange_paths(from, to)?;
         // `from` now holds the old tree; its removal is not what makes the
         // publication visible, so a failure here is only reported.
-        return remove_path(from).or_else(|error| {
+        remove_path(from).or_else(|error| {
             if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
-        });
+        })
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd")))]
     {
@@ -5811,6 +5812,7 @@ fn file_sha256(path: &Path) -> Attempt<String> {
 /// `/voice` can run: the pinned runtime for this host and the one built-in model.
 /// Everything already on disk is kept; a download is verified against the pinned
 /// SHA-256 before it is unpacked. `Ok(None)` means this host has no runtime build.
+#[allow(clippy::type_complexity)]
 pub fn install_builtin_voice() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>> {
     Box::pin(async move {
         if runtime_archive_for_host().is_none() {
@@ -6139,14 +6141,13 @@ impl Drop for NativeDecoderGuard {
                 }
             }
         }
-        if let Some(mut recording) = self.recording.take() {
-            if let Err(error) = recording.delete() {
+        if let Some(mut recording) = self.recording.take()
+            && let Err(error) = recording.delete() {
                 eprintln!(
                     "warning: failed to remove temporary recording {}: {error}",
                     recording.path().display()
                 );
             }
-        }
     }
 }
 
@@ -6689,9 +6690,7 @@ pub fn normalize_cjk_latin(raw: &str) -> String {
             let c_cjk = is_cjk(c);
             let p_lat = is_latin(p);
             let c_lat = is_latin(c);
-            if p_cjk && c_lat && !out.ends_with(' ') {
-                out.push(' ');
-            } else if p_lat && c_cjk && !out.ends_with(' ') {
+            if ((p_cjk && c_lat) || (p_lat && c_cjk)) && !out.ends_with(' ') {
                 out.push(' ');
             } else if p_cjk && c_cjk && out.ends_with(' ') {
                 out.pop();
@@ -6712,7 +6711,7 @@ pub fn normalize_cjk_latin(raw: &str) -> String {
             if c == ascii {
                 let prev_cjk = i > 0 && is_cjk(chars[i - 1]);
                 let next = chars.get(i + 1).copied();
-                let next_cjk = next.is_some_and(|n| is_cjk(n));
+                let next_cjk = next.is_some_and(is_cjk);
                 // Next char is a Latin token char (file extension, decimal, identifier).
                 let next_latin = next.is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '/' | '-' | '.' | ':'));
                 let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
@@ -6842,6 +6841,7 @@ pub fn privacy_disclosure(cfg: &VoiceConfig, active_model: Option<&Model>) -> St
     format!("隐私披露：音频仅在本机识别，不上传原始音频；文本用途：{transcript}")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn polish_clause_async(
     client: &reqwest::Client,
     active_model: &Model,
@@ -6889,6 +6889,7 @@ pub async fn polish_clause_async_at(
 /// committed cursor is ever decoded. Committed clauses are frozen immediately;
 /// Layer 2 polish for each clause runs in the background and may replace its
 /// text when it passes the guard.
+#[derive(Default)]
 pub struct StreamSession {
     /// First capture sample that is not yet frozen into `committed`.
     cursor: usize,
@@ -6905,19 +6906,6 @@ pub struct StreamSession {
     failed: Option<((usize, usize), u8)>,
 }
 
-impl Default for StreamSession {
-    fn default() -> Self {
-        Self {
-            cursor: 0,
-            committer: segments::ClauseCommitter::default(),
-            committed: Vec::new(),
-            polish: Vec::new(),
-            fallback_indexes: Vec::new(),
-            fallback_pcm: std::collections::HashMap::new(),
-            failed: None,
-        }
-    }
-}
 
 fn replace_task(
     slot: &mut Option<tokio::task::JoinHandle<Option<String>>>,
@@ -7106,6 +7094,7 @@ impl StreamSession {
     /// fills the placeholder at `index` when it resolves in time. `None` leaves
     /// the clause empty. `pcm` is the clause's audio, kept so a placeholder the
     /// task never fills can be handed back for another decode instead of lost.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn attach_fallback(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
         self.attach_fallback_with_audio(index, handle, Vec::new());
     }
@@ -7143,6 +7132,7 @@ impl StreamSession {
     }
 
     /// Layer 2 task for the clause at `index`; out of range is ignored.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn attach_polish_at(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
         if let Some(slot) = self.polish.get_mut(index) {
             replace_task(slot, handle);
@@ -7258,6 +7248,7 @@ impl StreamSession {
     /// fallback tasks (each at most `budget` as well: they are essential, so they
     /// never get only what the optional polish left of the deadline). Returns the
     /// final text. A task that has not finished in time keeps its clause as is.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn resolve(&mut self, budget: Duration) -> String {
         self.resolve_with(budget, budget).await.0
     }
@@ -7378,6 +7369,7 @@ impl StreamSession {
 
     /// The audio kept for a retry of fallback clause `index`, when it is still
     /// waiting for text; `None` once the clause was decoded or restored.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fallback_audio(&self, index: usize) -> Option<&[i16]> {
         self.fallback_pcm.get(&index).map(Vec::as_slice)
     }
@@ -7956,6 +7948,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn external_auto_receives_complete_minute_from_pcm_and_file() {
         if crate::run_env_fixture_in_child() { return; }
         use axum::{Router, routing::post};
@@ -8931,7 +8924,7 @@ mod tests {
         );
         let scripted = Scripted::new([Reply::Serve(bytes)]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-        let error = install(&plan, &scripted, quick()).await.err().expect("a link must be refused");
+        let error = install(&plan, &scripted, quick()).await.expect_err("a link must be refused");
         assert!(error.to_string().contains("符号链接"), "{error}");
         assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
     }
@@ -8952,7 +8945,7 @@ mod tests {
         );
         let scripted = Scripted::new([Reply::Serve(bytes)]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-        let error = install(&plan, &scripted, quick()).await.err().expect("a link must be refused");
+        let error = install(&plan, &scripted, quick()).await.expect_err("a link must be refused");
         assert!(error.to_string().contains("硬链接"), "{error}");
         assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
     }
@@ -8967,7 +8960,7 @@ mod tests {
         ]);
         let scripted = Scripted::new([Reply::Serve(bytes)]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-        let error = install(&plan, &scripted, quick()).await.err().expect("a FIFO must be refused");
+        let error = install(&plan, &scripted, quick()).await.expect_err("a FIFO must be refused");
         assert!(error.to_string().contains("条目类型不受支持"), "{error}");
         assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
     }
@@ -8990,7 +8983,7 @@ mod tests {
             let bytes = packed_raw(&[(name, b"x" as &[u8])]);
             let scripted = Scripted::new([Reply::Serve(bytes)]);
             let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-            let error = install(&plan, &scripted, quick()).await.err().expect("an escaping name must be refused");
+            let error = install(&plan, &scripted, quick()).await.expect_err("an escaping name must be refused");
             assert!(error.to_string().contains("不受信任"), "{name}: {error}");
             assert_eq!(entries(&root.0), Vec::<String>::new(), "{name}: nothing stays behind");
         }
@@ -9095,10 +9088,10 @@ mod tests {
                 .unwrap();
                 std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let mut paths: Vec<std::ffi::OsString> = Vec::new();
             #[cfg(unix)]
-            paths.push(poison.0.clone().into());
-            paths.push(std::ffi::OsString::new());
+            let paths: Vec<std::ffi::OsString> = vec![poison.0.clone().into(), std::ffi::OsString::new()];
+            #[cfg(not(unix))]
+            let paths: Vec<std::ffi::OsString> = vec![std::ffi::OsString::new()];
             for path in paths {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--nocapture", "--test-threads=1", "r_tl_p0_6_extraction_needs_no_external_tar_on_path"])
@@ -9127,7 +9120,7 @@ mod tests {
         let nonempty = root.0.join("nonempty");
         std::fs::create_dir(&nonempty).unwrap();
         std::fs::write(nonempty.join("keep"), b"old").unwrap();
-        let error = unpack_voice_archive(&archive, &nonempty).err().expect("non-empty target refused");
+        let error = unpack_voice_archive(&archive, &nonempty).expect_err("non-empty target refused");
         assert!(error.to_string().contains("空目录"), "{error}");
         assert_eq!(std::fs::read(nonempty.join("keep")).unwrap(), b"old");
     }
@@ -9144,7 +9137,7 @@ mod tests {
         std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
         let scripted = Scripted::new([Reply::Serve(b"BZh9 truncated garbage".to_vec())]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-        let error = install(&plan, &scripted, quick()).await.err().expect("corrupt bzip2 refused");
+        let error = install(&plan, &scripted, quick()).await.expect_err("corrupt bzip2 refused");
         assert!(error.to_string().contains("解压原生语音包失败"), "{error}");
         assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "no staging left");
         assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx");
@@ -9154,7 +9147,7 @@ mod tests {
         let scripted = Scripted::new([Reply::Serve(sense_voice_archive())]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
         let limits = Limits { unpack: Duration::ZERO, ..quick() };
-        let error = install(&plan, &scripted, limits).await.err().expect("expired deadline refused");
+        let error = install(&plan, &scripted, limits).await.expect_err("expired deadline refused");
         assert!(error.to_string().contains("解压超时"), "{error}");
         assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left after timeout");
     }
@@ -9252,7 +9245,7 @@ mod tests {
         file.set_entry_type(tar::EntryType::Regular);
         file.set_cksum();
         raw.extend_from_slice(file.as_bytes());
-        raw.extend_from_slice(&[b'x']);
+        raw.extend_from_slice(b"x");
         raw.extend_from_slice(&vec![0u8; 511]);
         raw.extend_from_slice(&[0u8; 1024]);
         let root = scratch("path-bound");
@@ -10650,6 +10643,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn voice_config_valid_external_profile_uses_only_that_profile() {
         if crate::run_env_fixture_in_child() { return; }
         use axum::{Router, routing::post};
@@ -10735,6 +10729,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn voice_config_stale_external_route_fails_closed() {
         if crate::run_env_fixture_in_child() { return; }
         use axum::{Router, routing::post};
@@ -10999,7 +10994,7 @@ mod tests {
         // The caller re-decodes it with the full engine and appends it.
         session.push_final_clause("late words", 20 * FRAME);
         assert_eq!(session.committed_count(), 5);
-        assert_eq!(session.committed_text().ends_with("late words"), true);
+        assert!(session.committed_text().ends_with("late words"));
         assert_eq!(session.cursor(), cursor + 20 * FRAME);
     }
 
@@ -11150,7 +11145,7 @@ mod tests {
         let online = sh.split("install_lyon()").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(online.contains("install_voice"), "install_lyon must call install_voice:\n{online}");
         assert!(ps1.contains(SENSEVOICE_SHA256), "install.ps1 pins the model digest");
-        assert!(ps1.contains(&SHERPA_RUNTIME_SHA256_WINDOWS_X64), "install.ps1 pins the real Windows digest");
+        assert!(ps1.contains(SHERPA_RUNTIME_SHA256_WINDOWS_X64), "install.ps1 pins the real Windows digest");
         assert!(ps1.contains("-SkipVoice") && ps1.contains("LYON_SKIP_VOICE"), "install.ps1 opt-out");
         assert!(ps1.contains("sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts.tar.bz2"), "Windows x64 runtime");
         assert!(ps1.contains("'localhost', '127.0.0.1'"), "install.ps1 keeps plain HTTP to loopback only");
@@ -11383,7 +11378,7 @@ mod tests {
         std::fs::write(model.join("tokens.txt"), b"evil").unwrap();
 
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o707)).unwrap();
-        let err = voice_data_dir_checked().err().expect("a world-writable fallback root is refused");
+        let err = voice_data_dir_checked().expect_err("a world-writable fallback root is refused");
         assert!(err.to_string().contains("拒绝使用"), "{err}");
         assert!(sherpa_bin_path().is_none(), "no executable is discovered below an untrusted root");
         assert!(native_model_dir("sensevoice-small").is_none(), "no model is discovered below an untrusted root");
@@ -12317,9 +12312,9 @@ mod tests {
         assert_eq!(&medium[..2], &[0x81, 0x80 | 127]);
         assert_eq!(u64::from_be_bytes(medium[2..10].try_into().unwrap()), 70_000);
         assert_eq!(medium.len(), 14 + 70_000);
-        let edge = crate::voice_daemon::encode_ws_client_frame(0x01, &vec![0; 125], mask);
+        let edge = crate::voice_daemon::encode_ws_client_frame(0x01, &[0; 125], mask);
         assert_eq!(edge[1], 0x80 | 125, "125 still fits the short form");
-        let edge = crate::voice_daemon::encode_ws_client_frame(0x01, &vec![0; 126], mask);
+        let edge = crate::voice_daemon::encode_ws_client_frame(0x01, &[0; 126], mask);
         assert_eq!(edge[1], 0x80 | 126, "126 switches to the 16-bit form");
         // The server binary is only ever taken from the private runtime directory,
         // never from the working directory or PATH.
@@ -12548,7 +12543,7 @@ mod tests {
         // the whole-buffer pipeline must fail instead of returning an empty text.
         let text = local_polish("um um 嗯，呃，", None);
         assert!(text.is_empty(), "the filler-only input is polished away entirely: {text:?}");
-        let err = nonempty_transcript(&text).err().expect("an empty transcript is a failure");
+        let err = nonempty_transcript(&text).expect_err("an empty transcript is a failure");
         assert!(err.to_string().contains("没有识别到任何语音"), "{err}");
         assert!(nonempty_transcript("open the file").is_ok(), "real text passes");
     }
@@ -12689,7 +12684,7 @@ mod tests {
         let error = create_recording_with_plan_in(
             b"secret",
             &[unicode_target],
-            &[unicode_candidate.clone()],
+            std::slice::from_ref(&unicode_candidate),
         )
         .err()
         .expect("unreachable ASCII-relative plan must fail");
@@ -12738,7 +12733,7 @@ mod tests {
         let (guard, plan) = create_recording_with_plan_in(
             audio,
             &[model, tokens],
-            &[voice.clone()],
+            std::slice::from_ref(&voice),
         )
         .expect("unicode root recording is planned");
         assert!(plan.cwd.ends_with("sensevoice-small"));
@@ -12817,7 +12812,7 @@ mod tests {
         let (recording, plan) = create_recording_with_plan_in(
             b"secret",
             &model_files,
-            &[voice.clone()],
+            std::slice::from_ref(&voice),
         )
         .expect("planned before cancellation");
         let cancelled_path = recording.path().to_path_buf();
@@ -13313,11 +13308,10 @@ mod tests {
                     bytes[i + 24..i + 28].copy_from_slice(&declared.to_le_bytes());
                 }
                 patched += 1;
-            } else if let Some(declared) = forged_uncompressed {
-                if &bytes[i..i + 4] == b"PK\x03\x04" {
+            } else if let Some(declared) = forged_uncompressed
+                && &bytes[i..i + 4] == b"PK\x03\x04" {
                     bytes[i + 22..i + 26].copy_from_slice(&declared.to_le_bytes());
                 }
-            }
         }
         assert_eq!(patched, 1, "one central directory record");
         bytes

@@ -885,11 +885,9 @@ impl Tty148Model {
                     };
                     if let Ok(text) = std::str::from_utf8(&rest[..len.min(rest.len())])
                         && let Some(ch) = text.chars().next()
-                    {
-                        if unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) > 0 {
+                        && unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) > 0 {
                             self.put_char(ch);
                         }
-                    }
                     i += len;
                 }
                 _ => i += 1,
@@ -1703,6 +1701,7 @@ mod vt_fallback_tests {
         assert_eq!(plan(true, false, false), (false, false));
         assert_eq!(plan(true, true, false), (false, true));
         assert_eq!(plan(true, false, true), (true, true));
+        let decstbm = regex::Regex::new(r"\x1b\[(?:1;\d+)?r").unwrap();
         for (mode, color) in [(Mode::Alternate, false), (Mode::Alternate, true), (Mode::Inline, true)] {
             let mut out: Vec<u8> = Vec::new();
             let paste_active = std::cell::Cell::new(false);
@@ -1710,7 +1709,6 @@ mod vt_fallback_tests {
             let text = String::from_utf8_lossy(&out);
             let inline = matches!(mode, Mode::Inline);
             assert!(!text.contains("\x1b[?7h"), "inline={inline} color={color}: {text:?}");
-            let decstbm = regex::Regex::new(r"\x1b\[(?:1;\d+)?r").unwrap();
             assert!(!decstbm.is_match(&text), "scroll region: {text:?}");
             if !color {
                 assert!(out.is_empty(), "inline={inline}: {text:?}");

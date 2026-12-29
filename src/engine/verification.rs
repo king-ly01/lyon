@@ -213,7 +213,7 @@ impl Config {
         });
         let scoped = TEST_SCOPE.replace_all(&p, " ");
         let p = if any(&scoped, &["修复", "修好", "重构", "fix ", "refactor "]) { scoped.as_ref() } else { &p };
-        let has = |words: &[&str]| any(&p, words);
+        let has = |words: &[&str]| any(p, words);
         if has(&["只读", "仅分析", "只做分析", "只分析", "只解释", "不要修改", "do not edit", "read-only", "explain ", "how to ", "what is ", "写一篇", "翻译", "translate "]) {
             return None;
         }
@@ -240,7 +240,7 @@ impl Config {
                     r"(?:(?:code|functions?|api|scripts?|modules?|program|app|service|library|unit tests?|files?)\b|代码|函数|接口|模块|脚本|程序|单元测试)"
                 )).unwrap()
             });
-            if let Some(object) = generation_object(&p)
+            if let Some(object) = generation_object(p)
                 && !requests_edit(prompt) && !CODE_OBJECT.is_match(object)
             {
                 return None;
@@ -299,6 +299,7 @@ pub(super) struct Check {
     ten_colors: bool,
     left: usize,
     last: Option<usize>,
+    #[allow(clippy::type_complexity)]
     file_states: HashMap<String, (Option<[u8; 32]>, Option<[u8; 32]>)>,
     shell_changed: bool,
     evidence: Evidence,
@@ -674,9 +675,7 @@ pub(super) fn test_outcome(command: &str, output: &str) -> Option<bool> {
     let result = serde_json::Deserializer::from_str(output).into_iter::<Value>().next().and_then(|r| r.ok())?;
     // Only a completed run carries an integer exit status. A background launch
     // returns `{"status":"running"}` and is not a verdict yet.
-    let Some(status) = result["status"].as_i64() else {
-        return None;
-    };
+    let status = result["status"].as_i64()?;
     if status != 0 {
         return Some(false);
     }
@@ -826,7 +825,7 @@ fn png_stats(bytes: &[u8]) -> Option<(bool, bool)> {
                 let rgb = if mode == 0 || mode == 4 { [scale(sample(0));3] }
                     else { [scale(sample(0)),scale(sample(1)),scale(sample(2))] };
                 let alpha = if mode == 4 || mode == 6 { scale(sample(channels-1)) }
-                    else if transparency.is_some_and(|v| v.chunks_exact(2).enumerate().all(|(i,p)|
+                    else if transparency.is_some_and(|v| v.as_chunks::<2>().0.iter().enumerate().all(|(i,p)|
                         sample(i) == u16::from_be_bytes([p[0],p[1]]) as usize)) { 0 } else { 255 };
                 (rgb,alpha)
             };

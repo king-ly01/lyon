@@ -876,6 +876,7 @@ pub(crate) fn discover_binary() -> Option<PathBuf> {
     discover_binary_from(&inputs)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn discover_binary_with_platform(
     windows: bool,
     env_bin: Option<PathBuf>,

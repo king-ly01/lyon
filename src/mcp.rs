@@ -1605,8 +1605,8 @@ fn sanitize_tool_schema(schema: &Value) -> Value {
     if !obj.get("properties").is_some_and(Value::is_object) {
         obj.insert("properties".into(), json!({}));
     }
-    if let Some(props) = obj.get("properties").and_then(Value::as_object).cloned() {
-        if let Some(req) = obj.get("required").and_then(Value::as_array) {
+    if let Some(props) = obj.get("properties").and_then(Value::as_object).cloned()
+        && let Some(req) = obj.get("required").and_then(Value::as_array) {
             let filtered: Vec<Value> = req
                 .iter()
                 .filter(|v| v.as_str().is_some_and(|k| props.contains_key(k)))
@@ -1618,7 +1618,6 @@ fn sanitize_tool_schema(schema: &Value) -> Value {
                 obj.insert("required".into(), Value::Array(filtered));
             }
         }
-    }
     Value::Object(obj)
 }
 

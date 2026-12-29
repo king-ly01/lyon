@@ -643,11 +643,10 @@ mod tests {
         let error = engine
             .delegate("not-json", &tx, None, MAX_TOOL_CALLS, false, &mut HashMap::new(), &mut Vec::new())
             .await
-            .err()
-            .expect("nested delegate refused");
+            .expect_err("nested delegate refused");
         assert_eq!(error.to_string(), "invalid orchestration size or nested delegation");
         let args = json!({"mode":"parallel","tasks":[{"role":"explore","prompt":"x"}]}).to_string();
-        let error = engine.orchestrate(&args, &tx, None, MAX_TOOL_CALLS, false).await.err().expect("nested orchestrate refused");
+        let error = engine.orchestrate(&args, &tx, None, MAX_TOOL_CALLS, false).await.expect_err("nested orchestrate refused");
         assert_eq!(error.to_string(), "invalid orchestration size or nested delegation");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

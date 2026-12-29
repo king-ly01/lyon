@@ -33,8 +33,7 @@ impl SelfHealHandler for NoopSelfHeal {
         failed_step: &SkillStep,
         reason: &str,
     ) -> io::Result<(SkillStep, Option<Value>, Value)> {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
+        Err(io::Error::other(
             format!("no self-healer configured for step {}: {reason}", failed_step.step_id),
         ))
     }
@@ -123,13 +122,12 @@ pub fn evaluate_micro_verify(rule: &Value, output: &Value) -> Result<(), String>
             let actual = output
                 .get(field)
                 .ok_or_else(|| format!("micro_verify(json_field) missing field `{field}`"))?;
-            if let Some(exp) = rule.get("value") {
-                if actual != exp {
+            if let Some(exp) = rule.get("value")
+                && actual != exp {
                     return Err(format!(
                         "micro_verify(json_field) `{field}`={actual}, expected {exp}"
                     ));
                 }
-            }
             Ok(())
         }
         "field_true" => {
@@ -202,14 +200,13 @@ pub fn run_compiled_skill<E: StepExecutor, H: SelfHealHandler>(
                         failure_reason = Some(reason);
                         break;
                     }
-                    if let Some(budget_ms) = mv.budget_ms {
-                        if mv_start.elapsed().as_millis() > u128::from(budget_ms) {
+                    if let Some(budget_ms) = mv.budget_ms
+                        && mv_start.elapsed().as_millis() > u128::from(budget_ms) {
                             failure_reason = Some(format!(
                                 "micro_verify exceeded budget_ms={budget_ms}"
                             ));
                             break;
                         }
-                    }
                 }
             }
             Err(e) => {
@@ -264,8 +261,7 @@ pub fn run_compiled_skill<E: StepExecutor, H: SelfHealHandler>(
                 hot_updated = true;
                 final_out = healed_out;
             } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!(
                         "compiled skill step `{}` failed ({policy}): {reason}",
                         step.step_id

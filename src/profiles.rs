@@ -1757,7 +1757,7 @@ impl Config {
                 Some(Value::String(text)) => Some(Api::parse(text).ok_or(API_LABELS)?),
                 Some(_) => return Err(API_LABELS.into()),
             };
-            let options = parse_options(&fields, api)?;
+            let options = parse_options(fields, api)?;
             let base_url = fields.get("base_url").and_then(Value::as_str).ok_or("profile base_url must be a string")?;
             let model = fields.get("model").and_then(Value::as_str).ok_or("profile model must be a string")?;
             let key_env = match fields.get("key_env") {

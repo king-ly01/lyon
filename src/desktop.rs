@@ -747,22 +747,21 @@ fn desktopd_ipc_config() -> Option<lyon_desktop_client::DesktopClientConfig> {
         let trimmed = sock.trim();
         if !trimmed.is_empty() {
             let mut cfg = lyon_desktop_client::DesktopClientConfig::connect_only(trimmed);
-            if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
-                if !bin.trim().is_empty() {
+            if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN")
+                && !bin.trim().is_empty() {
                     cfg.binary_path = Some(PathBuf::from(bin.trim()));
                     cfg.auto_spawn = true;
                 }
-            }
             return Some(cfg);
         }
     }
-    if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
-        if !bin.trim().is_empty() {
-            let mut cfg = lyon_desktop_client::DesktopClientConfig::default();
-            cfg.binary_path = Some(PathBuf::from(bin.trim()));
-            return Some(cfg);
+    if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN")
+        && !bin.trim().is_empty() {
+            return Some(lyon_desktop_client::DesktopClientConfig {
+                binary_path: Some(PathBuf::from(bin.trim())),
+                ..Default::default()
+            });
         }
-    }
     // Never auto-attach unit tests to an ambient developer lyon-desktopd daemon or ~/.local/bin binary.
     #[cfg(not(test))]
     {
@@ -807,11 +806,10 @@ fn get_or_init_desktopd_client(
     let mut guard = desktopd_client_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(cached) = guard.as_ref() {
-        if cached.socket_path == cfg.socket_path {
+    if let Some(cached) = guard.as_ref()
+        && cached.socket_path == cfg.socket_path {
             return std::sync::Arc::clone(&cached.client);
         }
-    }
     let socket_path = cfg.socket_path.clone();
     let client = std::sync::Arc::new(lyon_desktop_client::ManagedDesktopClient::new(cfg));
     *guard = Some(CachedDesktopdClient {
@@ -1136,6 +1134,7 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
 /// windows of the same process cannot be confused and the active window is
 /// found even when it is not the first one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct RawWindow {
     handle: usize,
     process: String,
@@ -1148,6 +1147,7 @@ struct RawWindow {
 /// windows it takes the last slot instead of disappearing from the list. With
 /// no matching foreground handle every entry stays inactive so callers fall
 /// back to a neutral active-window label rather than guessing.
+#[cfg_attr(not(test), allow(dead_code))]
 fn assemble_windows(raw: &[RawWindow], foreground: usize, limit: usize) -> Vec<WindowInfo> {
     if limit == 0 {
         return Vec::new();
@@ -1185,30 +1185,37 @@ fn assemble_windows(raw: &[RawWindow], foreground: usize, limit: usize) -> Vec<W
 /// regular enumeration cap stops collecting after 512 eligible windows, but
 /// the foreground window is always admitted so it can still be marked active
 /// even when it appears past that cap.
+#[cfg_attr(not(test), allow(dead_code))]
 const WINDOW_ENUM_LIMIT: usize = 512;
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct WindowCollector {
     raw: Vec<RawWindow>,
     foreground: usize,
 }
 
 impl WindowCollector {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(foreground: usize) -> Self {
         Self { raw: Vec::new(), foreground }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn is_foreground(&self, handle: usize) -> bool {
         self.foreground != 0 && handle == self.foreground
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn accepts(&self, handle: usize) -> bool {
         self.raw.len() < WINDOW_ENUM_LIMIT || self.is_foreground(handle)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn push(&mut self, window: RawWindow) {
         self.raw.push(window);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn finish(self, limit: usize) -> Vec<WindowInfo> {
         assemble_windows(&self.raw, self.foreground, limit)
     }
@@ -3583,6 +3590,8 @@ esac
                 "WAYLAND_DISPLAY",
                 "XDG_SESSION_TYPE",
                 "LYONFALL_DESKTOP_SOCKET",
+                "LYON_DESKTOPD_SOCKET",
+                "LYON_DESKTOPD_BIN",
             ],
         );
         let tmp = env.root.join("tmp");
@@ -3619,6 +3628,10 @@ esac
         env.set("WAYLAND_DISPLAY", "wayland-test");
         env.set("XDG_SESSION_TYPE", "wayland");
         env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+        // Keep the native lyon-desktopd IPC path out of this bridge test: an ambient
+        // LYON_DESKTOPD_SOCKET/BIN would route the second observe through a real daemon.
+        env.set("LYON_DESKTOPD_SOCKET", "");
+        env.set("LYON_DESKTOPD_BIN", "");
 
         let capture = observe_screen(true);
         let metadata = observe_screen(false);
@@ -3856,7 +3869,7 @@ esac
         command.arg(&script);
         let cancel = DesktopCancel::new();
         let started = Instant::now();
-        let error = command_output_guarded(&mut command, &cancel).err().expect("a descendant kept the pipe open");
+        let error = command_output_guarded(&mut command, &cancel).expect_err("a descendant kept the pipe open");
         let elapsed = started.elapsed();
         let desc_pid: u32 = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().parse().expect("descendant pid recorded");
         let _ = std::fs::remove_file(&script);
@@ -3910,7 +3923,7 @@ esac
         command.args(["-c", &script]);
         let cancel = DesktopCancel::new();
         let started = Instant::now();
-        let error = cancel.run_status(&mut command).err().expect("the helper outlived the deadline");
+        let error = cancel.run_status(&mut command).expect_err("the helper outlived the deadline");
         assert!(
             error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut),
             "{error}"

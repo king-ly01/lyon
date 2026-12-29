@@ -239,11 +239,10 @@ fn collect_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
         let ft = entry.file_type()?;
         if ft.is_dir() {
             collect_files(root, &path, out)?;
-        } else if ft.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_path_buf());
             }
-        }
     }
     Ok(())
 }
@@ -530,11 +529,10 @@ pub fn verified_plugin_dirs(root: &Path) -> Vec<PathBuf> {
         if !dir.is_dir() {
             continue;
         }
-        if let Ok(actual) = hash_dir(&dir) {
-            if actual == entry.sha256 {
+        if let Ok(actual) = hash_dir(&dir)
+            && actual == entry.sha256 {
                 dirs.push(dir);
             }
-        }
     }
     dirs
 }

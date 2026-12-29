@@ -178,7 +178,7 @@ pub(super) fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice:
     }
 }
 
-pub(super) fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<(&'static str, &'a str)> {
+pub(super) fn approval_choices(mcp: bool, rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<(&'static str, &str)> {
     use crate::engine::Decision::*;
     approval_decisions(once_only, rule, sandbox_choice).into_iter().map(|decision| match decision {
         Once => (crate::t!("1. 允许一次"), crate::t!("本次放行该工具调用")),

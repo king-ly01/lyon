@@ -104,11 +104,10 @@ impl RepoMapEngine {
         let mut focus_rel: HashSet<String> = HashSet::new();
         if let Some(uris) = &req.focus_uris {
             for u in uris {
-                if let Ok(p) = resolve_confined_path(&canon_root, u) {
-                    if let Ok(rel) = p.strip_prefix(&canon_root) {
+                if let Ok(p) = resolve_confined_path(&canon_root, u)
+                    && let Ok(rel) = p.strip_prefix(&canon_root) {
                         focus_rel.insert(normalize_rel_path(rel));
                     }
-                }
             }
         }
 
@@ -165,13 +164,12 @@ impl RepoMapEngine {
                     .unwrap_or(0);
                 let len = meta.len();
 
-                if let Some(hit) = cache.get(abs) {
-                    if hit.mtime_nanos == mtime_nanos && hit.len == len {
+                if let Some(hit) = cache.get(abs)
+                    && hit.mtime_nanos == mtime_nanos && hit.len == len {
                         file_defs.push(hit.defs.clone());
                         file_refs.push(hit.refs.clone());
                         continue;
                     }
-                }
                 let src = match std::fs::read_to_string(abs) {
                     Ok(s) => s,
                     Err(_) => {
@@ -559,12 +557,11 @@ fn take_ident(s: &str) -> Option<String> {
 fn strip_rust_vis_and_mods(mut s: &str) -> &str {
     loop {
         let t = s.trim_start();
-        if let Some(rest) = t.strip_prefix("pub(") {
-            if let Some(close) = rest.find(')') {
+        if let Some(rest) = t.strip_prefix("pub(")
+            && let Some(close) = rest.find(')') {
                 s = &rest[close + 1..];
                 continue;
             }
-        }
         let mut advanced = false;
         for kw in ["pub ", "async ", "unsafe ", "const ", "extern \"C\" ", "extern "] {
             if let Some(rest) = t.strip_prefix(kw) {
@@ -593,19 +590,17 @@ fn extract_rust_def(line: &str) -> Option<(&'static str, String)> {
             return take_ident(rest).map(|n| (kind, n));
         }
     }
-    if let Some(rest) = s.strip_prefix("impl") {
-        if rest.starts_with([' ', '<']) {
+    if let Some(rest) = s.strip_prefix("impl")
+        && rest.starts_with([' ', '<']) {
             let after_generics = skip_angle_block(rest.trim_start());
-            if let Some(for_idx) = after_generics.find(" for ") {
-                if let Some(n) = take_ident(&after_generics[for_idx + 5..]) {
+            if let Some(for_idx) = after_generics.find(" for ")
+                && let Some(n) = take_ident(&after_generics[for_idx + 5..]) {
                     return Some(("impl", n));
                 }
-            }
             if let Some(n) = take_ident(after_generics) {
                 return Some(("impl", n));
             }
         }
-    }
     None
 }
 
@@ -632,11 +627,10 @@ fn skip_angle_block(s: &str) -> &str {
 fn extract_go_def(line: &str) -> Option<(&'static str, String)> {
     if let Some(rest) = line.strip_prefix("func ") {
         let rest = rest.trim_start();
-        if let Some(after_recv) = rest.strip_prefix('(') {
-            if let Some(close) = after_recv.find(')') {
+        if let Some(after_recv) = rest.strip_prefix('(')
+            && let Some(close) = after_recv.find(')') {
                 return take_ident(&after_recv[close + 1..]).map(|n| ("method", n));
             }
-        }
         return take_ident(rest).map(|n| ("func", n));
     }
     if let Some(rest) = line.strip_prefix("type ") {
@@ -664,11 +658,10 @@ fn extract_ts_def(line: &str) -> Option<(&'static str, String)> {
         }
     }
     for kw in ["const ", "let ", "var "] {
-        if let Some(rest) = s.strip_prefix(kw) {
-            if rest.contains("=>") || rest.contains("function") {
+        if let Some(rest) = s.strip_prefix(kw)
+            && (rest.contains("=>") || rest.contains("function")) {
                 return take_ident(rest).map(|n| ("fn", n));
             }
-        }
     }
     None
 }

@@ -105,7 +105,7 @@ impl Run {
             return None;
         }
         let prefix = self.text.strip_suffix('\r')?;
-        if prefix.contains(|c| c == '\r' || c == '\n') {
+        if prefix.contains(['\r', '\n']) {
             return None;
         }
         if prefix.is_empty() && !self.continuing && !self.multiline {
@@ -1281,7 +1281,7 @@ mod tests {
         // A deliberate Enter held for a quarter of a second in quiet still confirms.
         assert_eq!(
             replay_with(true, true, [(0, enter.clone()), (250, release(KeyCode::Enter))]),
-            [enter.clone()]
+            std::slice::from_ref(&enter)
         );
         // A fast typed word whose Enter is held 250 ms before its release confirms too.
         let mut events = typed("confirm", 45, 80);
@@ -1295,7 +1295,7 @@ mod tests {
             held.push((at, enter.clone()));
         }
         held.push((610, release(KeyCode::Enter)));
-        assert_eq!(replay_with(true, true, held), [enter.clone()]);
+        assert_eq!(replay_with(true, true, held), std::slice::from_ref(&enter));
         // Repeats that end without a release still fold as one pasted Enter.
         let mut stuck = vec![(0, enter.clone())];
         for at in (300..=500).step_by(32) {
@@ -1358,7 +1358,7 @@ mod tests {
         let enter = key(KeyCode::Enter);
         assert_eq!(
             replay_with(true, true, [(0, enter.clone()), (80, release(KeyCode::Enter))]),
-            [enter.clone()]
+            std::slice::from_ref(&enter)
         );
         assert_eq!(replay_with(true, true, [(0, enter)]), [Event::Paste("\r".into())]);
         // Other guarded prompts keep their lone key at once.
@@ -1410,9 +1410,9 @@ mod tests {
         let shift_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
 
         // Standalone modified Enter keys must pass through untouched for follow-up / newline.
-        assert_eq!(replay(false, [(0, alt_enter.clone())]), [alt_enter.clone()]);
-        assert_eq!(replay(false, [(0, ctrl_enter.clone())]), [ctrl_enter.clone()]);
-        assert_eq!(replay(false, [(0, shift_enter.clone())]), [shift_enter.clone()]);
+        assert_eq!(replay(false, [(0, alt_enter.clone())]), std::slice::from_ref(&alt_enter));
+        assert_eq!(replay(false, [(0, ctrl_enter.clone())]), std::slice::from_ref(&ctrl_enter));
+        assert_eq!(replay(false, [(0, shift_enter.clone())]), std::slice::from_ref(&shift_enter));
 
         // Typed text followed immediately by Ctrl+Enter or Alt+Enter preserves the modified Enter.
         let out_ctrl = replay(

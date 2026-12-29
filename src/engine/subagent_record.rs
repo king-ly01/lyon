@@ -92,6 +92,7 @@ struct Record {
     entries: Vec<SubagentEntry>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_workspace() -> String {
     std::env::current_dir()
         .ok()
@@ -100,6 +101,7 @@ fn default_workspace() -> String {
         .unwrap_or_else(|| ".".to_owned())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn begin_run(
     dir: &Path,
     session: &str,
@@ -111,6 +113,7 @@ pub(super) fn begin_run(
     begin_run_in(dir, session, &default_workspace(), task_hash, agent, cap, timeout_secs, worktree)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn begin_run_in(
     dir: &Path,
     session: &str,
@@ -214,11 +217,12 @@ pub(super) fn finish_run(
         save(&path, &record)?;
     }
     if let Ok(root) = platform::open_absolute_dir(&run.dir) {
-        let _ = root.remove(&run_lock(&run.session, &run.id));
+        let _ = root.remove(run_lock(&run.session, &run.id));
     }
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn list(dir: &Path, session: &str) -> Result<Vec<SubagentEntry>> {
     list_in(dir, session, &default_workspace())
 }
@@ -227,6 +231,7 @@ pub(super) fn list_in(dir: &Path, session: &str, workspace: &str) -> Result<Vec<
     Ok(load(&path(dir, session)?, session, workspace)?.entries)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recover(
     dir: &Path,
     session: &str,
@@ -251,7 +256,7 @@ pub(super) fn recover_in(
                 && let Some(held) = try_lock(dir, &run_lock(session, &entry.id))?
             {
                 if let Ok(root) = platform::open_absolute_dir(dir) {
-                    let _ = root.remove(&run_lock(session, &entry.id));
+                    let _ = root.remove(run_lock(session, &entry.id));
                 }
                 drop(held);
                 entry.status = Status::Interrupted;
@@ -412,7 +417,7 @@ fn load(path: &Path, session: &str, workspace: &str) -> Result<Record> {
     }
     let value: Value = serde_json::from_slice(&bytes)?;
     let record = parse(&value)
-        .ok_or_else(|| "unsupported subagent record; refusing to reset run IDs")?;
+        .ok_or("unsupported subagent record; refusing to reset run IDs")?;
     if record.session != session || record.workspace != workspace {
         return Err("subagent record belongs to another session or workspace".into());
     }

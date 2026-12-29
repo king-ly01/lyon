@@ -252,6 +252,7 @@ impl TurnProgress {
     }
 
     /// Every call in `batch` is charged (none free); the common case.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn observe(&mut self, batch: Vec<Observation>, used: usize, investigation: bool, refusals: &[Option<String>]) -> bool {
         let free = vec![false; batch.len()];
         self.observe_free(batch, used, investigation, refusals, &free)
@@ -2225,6 +2226,7 @@ impl Engine {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn test_publish_turn_diag(
         &self,
         session: &str,
@@ -2710,6 +2712,7 @@ impl Engine {
     /// `class_override` lets `delegate`/`orchestrate` ask for the class of the child
     /// capability they are about to hand out (write or shell) at the level the
     /// delegation cap settled on, so session grants and global approvals match by class.
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_with(
         &self,
         session: &str,
@@ -2803,6 +2806,7 @@ impl Engine {
 
     /// One capability, one consent: the shared authorization body. A call needing a second
     /// capability runs through here once per capability, each with its own grant and prompt.
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_one(
         &self,
         session: &str,
@@ -3521,11 +3525,10 @@ impl Engine {
             let spend = budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (spend.requests, spend.tokens, spend.ledger_error())
         };
-        if let Some(error) = ledger_error {
-            if result.is_ok() {
+        if let Some(error) = ledger_error
+            && result.is_ok() {
                 result = Err(format!("turn budget ledger failed: {error}").into());
             }
-        }
         let terminal = if result.is_ok() { "settled" } else { "refunded" };
         store.save_turn_budget(&session, 1, terminal, requests, tokens, 0, request_limit, token_limit)
             .map_err(|error| format!("turn budget ledger terminal save failed: {error}"))?;
@@ -3836,6 +3839,14 @@ impl Engine {
         track: Option<&str>,
         snapshot: RequestSnapshot,
     ) -> Result<()> {
+        type BatchResult = Option<(
+            bool,
+            Vec<Value>,
+            Observation,
+            Option<u64>,
+            Vec<ChangeDigest>,
+            Option<Vec<delegation::TaskOutcome>>,
+        )>;
         let session = turn.as_ref().map(|(id, _)| *id);
         let detached = session.is_none();
         let progress = parent.unwrap_or(tx);
@@ -4086,18 +4097,15 @@ impl Engine {
                     .ok()
                     .and_then(|map| map.get(k).cloned())
             });
-            if cached_proj.is_none() && persist_eligible {
-                if let Some(sid) = session {
-                    if let Some(saved) = self.inner.store.get_system_prompt(sid).await {
-                        if let Some(k) = &cache_key {
-                            if let Ok(mut map) = self.inner.system_prompts.lock() {
+            if cached_proj.is_none() && persist_eligible
+                && let Some(sid) = session
+                    && let Some(saved) = self.inner.store.get_system_prompt(sid).await {
+                        if let Some(k) = &cache_key
+                            && let Ok(mut map) = self.inner.system_prompts.lock() {
                                 map.insert(k.clone(), saved.clone());
                             }
-                        }
                         cached_proj = Some(saved);
                     }
-                }
-            }
             if let Some(proj) = cached_proj {
                 model.project = proj;
                 if let Some(agent) = &self.agent {
@@ -4116,19 +4124,17 @@ impl Engine {
                     ));
                     model.effort = agent.effort.unwrap_or(turn_effort);
                 }
-                if let Some(k) = cache_key {
-                    if let Ok(mut map) = self.inner.system_prompts.lock() {
+                if let Some(k) = cache_key
+                    && let Ok(mut map) = self.inner.system_prompts.lock() {
                         if map.len() >= 32 {
                             map.clear();
                         }
                         map.insert(k, model.project.clone());
                     }
-                }
-                if persist_eligible {
-                    if let Some(sid) = session {
+                if persist_eligible
+                    && let Some(sid) = session {
                         self.inner.store.set_system_prompt(sid, &model.project).await;
                     }
-                }
             }
         }
         turn_effort = model.effort;
@@ -4139,7 +4145,7 @@ impl Engine {
             &model.project,
             &definitions,
             &model.name,
-            &messages,
+            messages,
         );
         let key = self.routed.as_deref().unwrap_or(&self.inner.model).key.as_deref();
         let mut attachments = Vec::<Value>::new();
@@ -4840,7 +4846,7 @@ impl Engine {
                         filter_verification_body(&mut assistant, false);
                     }
                     messages.push(assistant);
-                    let reminder = synthetic_prompt(&prompt_nudge);
+                    let reminder = synthetic_prompt(prompt_nudge);
                     messages.push(reminder.clone());
                     if let Some(window) = &mut window {
                         window.push(messages[messages.len() - 2].clone());
@@ -4958,7 +4964,7 @@ impl Engine {
                     let escalation = match name {
                         "shell" | "background_run" if Call::parse(args).args.get("sandbox_permissions").is_some() => {
                             let call = Call::parse(args);
-                            match shell_request(&name, &call) {
+                            match shell_request(name, &call) {
                                 Ok(Some(_)) => Escalation::Requested,
                                 Err(reason) => Escalation::Malformed(reason),
                                 Ok(None) => Escalation::None,
@@ -5101,16 +5107,15 @@ impl Engine {
                 let ledger_report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
                 // The engine cleans up itself; the wrap-up call spends no tool budget.
                 let cleanup = scratch.finish(tools.as_ref().and_then(Tools::session_tmp));
-                if let Some(gate) = &mut check {
-                    if let Some(review) = self.review_check(gate, &request, tx).await {
+                if let Some(gate) = &mut check
+                    && let Some(review) = self.review_check(gate, &request, tx).await {
                         messages.push(synthetic_prompt(&review));
                     }
-                }
                 let wrap_prompt = format!(
                     "本批超过工具调用上限或拦截上限（{reason}，已执行预算 {used_before}/{tool_limit}），整批未执行。请停止调用工具，按原任务总结已有证据、结果及未完成项。{ledger_report}如需继续，可运行 `lyon -c -p \"继续\"` 续跑。"
                 );
-                let wrap_history = prune_stale_tool_outputs_if_large(&messages);
-                let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
+                let wrap_history = prune_stale_tool_outputs_if_large(messages);
+                let wrap_eff = wrap_history.as_deref().unwrap_or(messages);
                 let wrap = if defer_body {
                     verified_wrap_up(&model, wrap_eff, tx, wrap_prompt).await
                 } else {
@@ -5245,7 +5250,7 @@ impl Engine {
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
                                  slot: &mut Value|
-                   -> Result<Option<(bool, Vec<Value>, Observation, Option<u64>, Vec<ChangeDigest>, Option<Vec<delegation::TaskOutcome>>)>> {
+                   -> Result<BatchResult> {
                 let mut call = Call::parse(&args);
                 if name == "read_file" && !self.isolated_workspace && let Some(budget) = &self.budget {
                     let mut spend = budget.1.lock().unwrap();
@@ -5288,7 +5293,7 @@ impl Engine {
                 let session_unsandboxed = eligible && session.is_some_and(|id| self.inner.unsandboxed_sessions.lock().unwrap().contains(id));
                 let global_unsandboxed = eligible && unavailable && levels.mode != Mode::Plan && levels.shell != Level::Deny && crate::permissions::global_auto();
                 let interactive_unavailable = eligible && unavailable && self.approvals.is_some() && levels.mode != Mode::Plan && levels.shell != Level::Deny;
-                let preflight = shell_call.then(|| {
+                let preflight = shell_call.then_some({
                     if eligible && (escalated || once || session_unsandboxed || global_unsandboxed || interactive_unavailable) { crate::sandbox::SandboxPolicy::Off } else { isolation }
                 }).and_then(|p| p.preflight());
                 let audit_id = (shell_call || name == "manage_task").then(next_attempt);
@@ -5843,7 +5848,7 @@ impl Engine {
             let retain_inspected = self.vision.is_none();
             let mut observations = Vec::new();
             let mut batch_deltas = Vec::new();
-            let mut record = |result: Option<(bool, Vec<Value>, Observation, Option<u64>, Vec<ChangeDigest>, Option<Vec<delegation::TaskOutcome>>)>| {
+            let mut record = |result: BatchResult| {
                 let (name, args) = &batch_signatures[batch_images.len()];
                 batch_refused.push(result.is_none());
                 ran_tool |= result.is_some();
@@ -6638,10 +6643,6 @@ impl Engine {
         self.inner.store.save(id, expected, &[summary]).await
     }
 
-    async fn summary(&self, messages: Vec<Value>, tx: &Events) -> Result<Value> {
-        self.summary_with_session(messages, tx, None, None).await
-    }
-
     async fn summary_with_session(
         &self,
         mut messages: Vec<Value>,
@@ -6738,6 +6739,7 @@ impl Engine {
         Ok("Task checklist updated.".into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn delegate(
         &self,
         args: &str,
@@ -7117,9 +7119,8 @@ impl Engine {
                     completion = Err("cancelled".to_owned());
                 }
                 outcome.mark_unevaluated(options);
-                let completion = completion.map_err(|error| {
+                let completion = completion.inspect_err(|error| {
                     outcome.error.get_or_insert(error.clone());
-                    error
                 });
                 let completion = completion.and_then(|text| match &tree {
                     Some(tree) => {
@@ -7645,6 +7646,7 @@ impl FailedDelegates {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn observe(&mut self, args: &str, ok: bool) {
         use sha2::{Digest, Sha256};
         let key: [u8; 32] = Sha256::digest(args).into();
@@ -8341,8 +8343,8 @@ impl SessionScratch {
             return lines;
         };
         if let Some(dir) = managed && dir.parent() == Some(root.join(".lyon-tmp").as_path())
-            && crate::platform::open_absolute_dir(&dir).is_ok() {
-            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            && crate::platform::open_absolute_dir(&dir).is_ok()
+            && std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
                 let shown = display_rel(root, &dir);
                 if std::fs::remove_dir_all(&dir).is_ok() {
                     lines.push(format!("[lyon cleanup] 已删除本会话临时目录 {shown}。"));
@@ -8352,7 +8354,6 @@ impl SessionScratch {
                     ));
                 }
             }
-        }
         let mut added: Vec<String> = scan_tmp_dirs(root)
             .difference(&self.before)
             .cloned()
@@ -8370,6 +8371,7 @@ impl SessionScratch {
 }
 
 /// The `.tmp-*` snapshot of every session that has run in this process.
+#[allow(clippy::type_complexity)]
 fn scratch_snapshots() -> &'static std::sync::Mutex<HashMap<String, (std::path::PathBuf, HashSet<String>)>> {
     static SNAPSHOTS: std::sync::OnceLock<
         std::sync::Mutex<HashMap<String, (std::path::PathBuf, HashSet<String>)>>,

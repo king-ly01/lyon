@@ -22,8 +22,7 @@ fn frame_plain(out: &Screen<Vec<u8>>) -> String {
 fn dock_shows_subagent_header_and_rows_with_active_tasks_on_small_terminals() {
     for (cols, rows) in [(80, 24), (80, 10)] {
         let mut out = Screen::new(Vec::new(), true);
-        let mut state = State::default();
-        state.turn_active = true;
+        let mut state = State { turn_active: true, ..Default::default() };
         state.task_steps = (1..=4)
             .map(|i| TaskStep { text: format!("step {i}"), status: "pending".into() })
             .collect();
@@ -66,8 +65,7 @@ fn status_bar_always_carries_the_subagent_badge() {
 
 #[test]
 fn divider_lists_queued_and_done_without_running_titles_and_fits_80_cols() {
-    let mut state = State::default();
-    state.agent_counts = (2, 3);
+    let mut state = State { agent_counts: (2, 3), ..Default::default() };
     state.activity.sync_agents(&[snap(1, "done", 1)], 2);
     assert!(state.running_agent_titles.is_empty());
     let line = state.input_divider(79, false);
@@ -101,8 +99,7 @@ fn single_row_panel_with_tasks_renders_subagent_header() {
     // rows = 8 -> FOOTER(3) + 4 = 7 -> max_panel = 1 with active task_steps.
     let mut out = Screen::new(Vec::new(), true);
     out.pinned_dock = true;
-    let mut state = State::default();
-    state.turn_active = true;
+    let mut state = State { turn_active: true, ..Default::default() };
     state.task_steps = vec![TaskStep {
         text: "step one".into(),
         status: "in_progress".into(),
@@ -122,8 +119,7 @@ fn task_only_dock_keeps_agent_input_divider() {
     // or when tasks render without activity, input_divider keeps subagent summary.
     let mut out = Screen::new(Vec::new(), true);
     out.pinned_dock = true;
-    let mut state = State::default();
-    state.turn_active = true;
+    let mut state = State { turn_active: true, ..Default::default() };
     state.task_steps = vec![
         TaskStep { text: "t1".into(), status: "in_progress".into() },
         TaskStep { text: "t2".into(), status: "pending".into() },

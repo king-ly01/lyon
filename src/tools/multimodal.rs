@@ -261,13 +261,6 @@ impl Parts<'_> {
         }
         Ok(s)
     }
-    fn optional(&mut self, name: &str) -> Result<Node> {
-        if self.zip.file_names().any(|n| n == name) {
-            self.xml(name)
-        } else {
-            Ok(Node::default())
-        }
-    }
 }
 fn repeat_count(node: &Node, key: &str, max: usize) -> Result<usize> {
     let raw = node.attr(key);
@@ -448,11 +441,10 @@ fn clip_bounds(v: &Value) -> Result<(Option<u64>, Option<u64>)> {
     if start.is_some_and(|s| s > max) || end.is_some_and(|e| e > max) {
         return Err(format!("clip bounds must be at most {max} seconds").into());
     }
-    if let (Some(start), Some(end)) = (start, end) {
-        if end < start {
+    if let (Some(start), Some(end)) = (start, end)
+        && end < start {
             return Err("end_seconds must not precede start_seconds".into());
         }
-    }
     Ok((start, end))
 }
 fn target(dir: &str, r: &Node) -> Result<String> {
@@ -679,12 +671,12 @@ fn xlsx(p: &mut Parts, v: &Value, out: &mut String) -> Result<()> {
                 })
             {
                 let header = first.attr("r");
-                let header = if header.is_empty() { "1" } else { &header };
+                let header = if header.is_empty() { "1" } else { header };
                 *out += &format!("Header row: {header}\n");
             }
         }
     }
-    *out += &PROVENANCE;
+    *out += PROVENANCE;
     Ok(())
 }
 /// Readback provenance. XML parts come from this parser (`native_xml`); rendered
@@ -975,9 +967,7 @@ fn pdf_literals(data: &[u8], start: u64, end: u64) -> String {
                         while end < content.len() {
                             if content[end] == b'\\' {
                                 end += 2;
-                            } else if content[end] == b')' {
-                                break;
-                            } else if content[end] == b'(' {
+                            } else if content[end] == b')' || content[end] == b'(' {
                                 break;
                             } else {
                                 end += 1;
@@ -1183,7 +1173,7 @@ pub(crate) fn validate_png(data: &[u8]) -> Result<()> {
                 break;
             }
             _ => {
-                if ihdr.is_none() || [b'p', b'l', b't', b'e'].as_slice() == kind {
+                if ihdr.is_none() || *b"plte".as_slice() == *kind {
                     return Err("invalid PNG chunk order".into());
                 }
             }
@@ -1239,8 +1229,8 @@ fn png_passes(w: u32, h: u32, depth: u8, channels: u64, interlace: u8) -> Result
     );
     let mut passes = Vec::new();
     for i in 0..7 {
-        let width = if u64::from(w) > xs[i] { (u64::from(w) - xs[i] + dx[i] - 1) / dx[i] } else { 0 };
-        let rows = if u64::from(h) > ys[i] { (u64::from(h) - ys[i] + dy[i] - 1) / dy[i] } else { 0 };
+        let width = if u64::from(w) > xs[i] { (u64::from(w) - xs[i]).div_ceil(dx[i]) } else { 0 };
+        let rows = if u64::from(h) > ys[i] { (u64::from(h) - ys[i]).div_ceil(dy[i]) } else { 0 };
         let row = (width * channels * u64::from(depth)).div_ceil(8);
         if rows > 0 && width > 0 {
             passes.push((width, rows, row));
@@ -1608,8 +1598,7 @@ mod eco05_timeout {
             4 << 20,
             std::time::Duration::from_millis(400),
         )
-        .err()
-        .expect("a descendant held stderr past the deadline");
+        .expect_err("a descendant held stderr past the deadline");
         assert!(error.to_string().contains("timed out"), "{error}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "returned after {:?}", started.elapsed());
     }
@@ -2434,19 +2423,19 @@ fn office_relationships_reject_duplicate_ids_and_wrong_types() {
         "<Relationships><Relationship Id='a' Type='{SLIDE}' Target='slides/slide1.xml'/><Relationship Id='a' Type='{SLIDE}' Target='slides/slide2.xml'/></Relationships>"
     ))
     .unwrap();
-    let err = related(&duplicate, &slide, "ppt", "slide").unwrap_err().to_string();
+    let err = related(&duplicate, slide, "ppt", "slide").unwrap_err().to_string();
     assert!(err.contains("ambiguous"), "{err}");
     let wrong = parse(&format!(
         "<Relationships><Relationship Id='a' Type='{NOTES}' Target='notesSlides/notesSlide1.xml'/></Relationships>"
     ))
     .unwrap();
-    let err = related(&wrong, &slide, "ppt", "slide").unwrap_err().to_string();
+    let err = related(&wrong, slide, "ppt", "slide").unwrap_err().to_string();
     assert!(err.contains("relationship type"), "{err}");
     let ok = parse(&format!(
         "<Relationships><Relationship Id='a' Type='{SLIDE}' Target='slides/slide1.xml'/></Relationships>"
     ))
     .unwrap();
-    assert_eq!(related(&ok, &slide, "ppt", "slide").unwrap(), "ppt/slides/slide1.xml");
+    assert_eq!(related(&ok, slide, "ppt", "slide").unwrap(), "ppt/slides/slide1.xml");
 }
 
 #[cfg(test)]
@@ -2467,12 +2456,12 @@ fn office_relationships_require_a_supported_namespace() {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide/extra",
         "/slide",
     ] {
-        let err = related(&rel(rogue), &slide, "ppt", "slide").unwrap_err().to_string();
+        let err = related(&rel(rogue), slide, "ppt", "slide").unwrap_err().to_string();
         assert!(err.contains("relationship type"), "{rogue}: {err}");
     }
     // The strict OOXML namespace is supported alongside the transitional one.
     let strict = rel("http://purl.oclc.org/ooxml/officeDocument/relationships/slide");
-    assert_eq!(related(&strict, &slide, "ppt", "slide").unwrap(), "ppt/slides/slide1.xml");
+    assert_eq!(related(&strict, slide, "ppt", "slide").unwrap(), "ppt/slides/slide1.xml");
     // A package whose root `officeDocument` relation lives in a foreign namespace is refused.
     let bad: [(&str, &str); 2] = [
         ("[Content_Types].xml", "<Types><Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>"),
@@ -2491,7 +2480,6 @@ fn office_relationships_require_a_supported_namespace() {
         let name = file.name().to_owned();
         let mut body = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut body).unwrap();
-        let mut body = body;
         if name == "_rels/.rels" {
             let text = String::from_utf8(body).unwrap().replace(
                 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",

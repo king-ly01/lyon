@@ -116,19 +116,17 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         header_end = Some(pos + 4);
                         let headers = String::from_utf8_lossy(&buf[..pos]);
                         for line in headers.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length") {
                                     content_len = v.trim().parse::<usize>().ok();
                                 }
-                            }
                         }
                     }
-                }
                 if let Some(end) = header_end {
                     let want = end + content_len.unwrap_or(0);
                     if buf.len() >= want {

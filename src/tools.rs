@@ -841,13 +841,12 @@ impl Tools {
             })
             .await??
         };
-        if is_edit {
-            if let Some(diag_note) =
+        if is_edit
+            && let Some(diag_note) =
                 crate::codeintel::post_edit_diagnostics_note(self.root_path(), &changes).await
             {
                 out.push_str(&diag_note);
             }
-        }
         Ok((out, changes))
     }
 
@@ -907,6 +906,7 @@ impl Tools {
     /// anything else. Absolute paths under the main root stay refused.
     /// Names of the configured `@alias` roots, for scoring a read of `@alias/rest`
     /// as a read of the location the alias names rather than of a different file.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn aliases(&self) -> Vec<String> {
         self.extra.iter().map(|extra| extra.alias.clone()).collect()
     }
@@ -1407,11 +1407,10 @@ impl Tools {
             if query.len() > 256 || !query.chars().all(|c| c == '_' || c.is_alphanumeric()) {
                 return Err("grep_search: symbol requires one identifier (up to 256 bytes)".into());
             }
-            if path.is_none() {
-                if let Some(output) = symbol_index::search(self, query, case_insensitive)? {
+            if path.is_none()
+                && let Some(output) = symbol_index::search(self, query, case_insensitive)? {
                     return Ok(output);
                 }
-            }
             let name = regex::escape(query);
             let pattern = format!(r"\b{name}\b");
             let decl = format!(
@@ -2958,10 +2957,12 @@ fn active_windows_code_page() -> u32 {
     unsafe { GetACP() }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 const MB_ERR_INVALID_CHARS: u32 = 0x8;
 
 /// `MultiByteToWideChar` validates CP_UTF8 and CP936 only when asked to; a strict
 /// conversion must be refused by the API itself, not by inspecting its result.
+#[cfg_attr(not(test), allow(dead_code))]
 fn conversion_flags(code_page: u32, strict: bool) -> u32 {
     if strict && matches!(code_page, CP_UTF8 | CP_GBK) {
         MB_ERR_INVALID_CHARS
@@ -8724,8 +8725,7 @@ mod tests {
                 &json!({"path":"big.txt","content":"replacement"}).to_string(),
             )
             .await
-            .err()
-            .expect("the overwrite must be refused");
+            .expect_err("the overwrite must be refused");
         assert!(
             error.to_string().contains("refusing to overwrite existing file larger than 1 MiB"),
             "{error}"
@@ -8756,8 +8756,7 @@ mod tests {
                 &json!({"path":"sheet.xlsx","format":"xlsx","sheets":[{"name":"S","rows":[["a"]]}]}).to_string(),
             )
             .await
-            .err()
-            .expect("the overwrite must be refused");
+            .expect_err("the overwrite must be refused");
         assert!(error.to_string().contains("refusing to overwrite"), "{error}");
         assert_eq!(std::fs::read(root.0.join("sheet.xlsx")).unwrap(), big);
         Ok(())

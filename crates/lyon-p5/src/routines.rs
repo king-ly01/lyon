@@ -298,8 +298,7 @@ impl LocalRoutineStore {
             *existing = spec.clone();
         } else {
             if list.len() >= MAX_ROUTINES_PER_WORKSPACE {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!("routine cap ({MAX_ROUTINES_PER_WORKSPACE}) reached"),
                 ));
             }
@@ -455,14 +454,20 @@ impl LocalRoutineEngine {
         let cap = max_concurrency.max(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (desktop_tx, _) = tokio::sync::broadcast::channel(64);
-        let mut rp = RiskPolicy::default();
-        rp.readable_roots = vec![workspace_root.clone()];
-        if allow_write {
-            rp.max_tier = RiskTier::ReversibleWrite;
-            rp.writable_roots = vec![workspace_root.clone()];
-        } else {
-            rp.max_tier = RiskTier::ReadOnly;
-        }
+        let rp = RiskPolicy {
+            readable_roots: vec![workspace_root.clone()],
+            writable_roots: if allow_write {
+                vec![workspace_root.clone()]
+            } else {
+                Vec::new()
+            },
+            max_tier: if allow_write {
+                RiskTier::ReversibleWrite
+            } else {
+                RiskTier::ReadOnly
+            },
+            ..RiskPolicy::default()
+        };
         let policy = RiskPolicyEngine::new(rp);
         Self {
             workspace_root,
@@ -679,12 +684,11 @@ impl LocalRoutineEngine {
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         ticker.tick().await;
-                        if let Ok(changed) = poll_file_watch_trigger(&ws, &rel_paths, &mut prev_hashes) {
-                            if !changed.is_empty() {
+                        if let Ok(changed) = poll_file_watch_trigger(&ws, &rel_paths, &mut prev_hashes)
+                            && !changed.is_empty() {
                                 let cb = Arc::clone(&on_fire);
                                 let _ = eng.run_once(&spec, &ws, aw, move |s| cb(s)).await;
                             }
-                        }
                     }
                 }
                 RoutineTrigger::DesktopEvent { .. } => {

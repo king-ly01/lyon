@@ -77,11 +77,10 @@ pub fn get_or_init_routine_engine(
     let canon_ws = std::fs::canonicalize(cwd)?;
     let ws_id = workspace_id_for_root(&canon_ws)?;
     let mut guard = engines_map().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(eng) = guard.get(&ws_id) {
-        if eng.allow_write() == allow_write {
+    if let Some(eng) = guard.get(&ws_id)
+        && eng.allow_write() == allow_write {
             return Ok(Arc::clone(eng));
         }
-    }
     let eng = Arc::new(LocalRoutineEngine::new(canon_ws, 2, allow_write));
     guard.insert(ws_id, Arc::clone(&eng));
     Ok(eng)
@@ -106,6 +105,7 @@ pub async fn shutdown_workspace_routine_engine_async(cwd: &Path) -> io::Result<b
 
 /// Cleanly shuts down ALL workspace M6 Meeting sessions and Local Routine engines asynchronously
 /// on the owning Tokio runtime (cancellation-safe, zero deadlock!).
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn shutdown_p5_runtime_async() {
     if let Some(mslot) = MEETING_SESSIONS.get() {
         let drained: Vec<Arc<PersonalMeetingSession>> = mslot
@@ -398,15 +398,14 @@ pub async fn handle_slash_command_async(
 
             if sub.is_empty() || sub == "list" {
                 let list = LocalRoutineStore::list_read_only(&state_path.join("routines"), cwd)?;
-                let active_bg = if let Some(eng) = engines_map()
+                let engine = engines_map()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&ws_id)
-                    .cloned()
-                {
-                    eng.active_task_count().await
-                } else {
-                    0
+                    .cloned();
+                let active_bg = match engine {
+                    Some(eng) => eng.active_task_count().await,
+                    None => 0,
                 };
                 if list.is_empty() {
                     return Ok(format!(
@@ -588,12 +587,12 @@ pub async fn handle_slash_command_async(
                         return Err("用法：/routine remove <rt_id>".into());
                     }
                     let removed = store.remove(rest)?;
-                    if let Some(eng) = engines_map()
+                    let engine = engines_map()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&ws_id)
-                        .cloned()
-                    {
+                        .cloned();
+                    if let Some(eng) = engine {
                         let _ = eng.cancel_routine(rest).await;
                     }
                     Ok(if removed {
@@ -622,11 +621,10 @@ pub async fn handle_slash_command_async(
                 let mut names = Vec::new();
                 for entry in std::fs::read_dir(&dir)? {
                     let p = entry?.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("wasm") {
-                        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if p.extension().and_then(|e| e.to_str()) == Some("wasm")
+                        && let Some(n) = p.file_name().and_then(|s| s.to_str()) {
                             names.push(n.to_owned());
                         }
-                    }
                 }
                 names.sort();
                 return Ok(format!("Phase-2 WASM 插件 ({}): {:?}", names.len(), names));
@@ -781,10 +779,12 @@ mod tests {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
                 }
-                let mut cfg = lyon_desktop_client::DesktopClientConfig::default();
-                cfg.binary_path = Some(desktopd_bin.to_path_buf());
-                cfg.socket_path = sock_dir.join("rt_m6.sock");
-                cfg.simulated = true;
+                let cfg = lyon_desktop_client::DesktopClientConfig {
+                    binary_path: Some(desktopd_bin.to_path_buf()),
+                    socket_path: sock_dir.join("rt_m6.sock"),
+                    simulated: true,
+                    ..Default::default()
+                };
                 Some(Arc::new(ManagedDesktopClient::new(cfg)))
             } else {
                 None

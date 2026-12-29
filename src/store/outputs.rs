@@ -863,8 +863,8 @@ mod tests {
             json!({"output_id":"out-1","offset_line":null}),
             json!({"output_id":"out-1","offset_byte":null}),
         ] {
-            let error = read_raw(&text, &args.to_string()).err().expect(&args.to_string());
-            assert!(format!("{error}").starts_with("read_tool_output: "), "{error}");
+            let error = read_raw(&text, &args.to_string()).err().unwrap_or_else(|| panic!("{}", args.to_string()));
+            assert!(error.to_string().starts_with("read_tool_output: "), "{error}");
         }
         // A clamp is reported even past the end, where nothing is shown.
         let past = read_raw(&text, &json!({"output_id":"out-1","offset_line":1000,"limit_lines":500}).to_string()).unwrap();
@@ -899,7 +899,7 @@ mod tests {
             (json!({"output_id":"out-1","offset_byte":"9"}), "offset_byte"),
             (json!({"output_id":"out-1","offset_byte":null}), "offset_byte"),
         ] {
-            let error = read_raw(&text, &args.to_string()).err().expect(&args.to_string());
+            let error = read_raw(&text, &args.to_string()).err().unwrap_or_else(|| panic!("{}", args.to_string()));
             assert!(
                 error.starts_with("read_tool_output: ") && error.contains(&format!("{key} must be")),
                 "{args}: {error}"
@@ -913,7 +913,7 @@ mod tests {
             (json!({"output_id":"out-1/../../x"}), "output_id must match"),
             (json!({"output_id":"out-1","extra":1}), "unknown argument extra"),
         ] {
-            let error = read_raw(&text, &args.to_string()).err().expect(&args.to_string());
+            let error = read_raw(&text, &args.to_string()).err().unwrap_or_else(|| panic!("{}", args.to_string()));
             assert!(error.starts_with("read_tool_output: ") && error.contains(what), "{args}: {error}");
         }
         // Well-formed but absent: still an explicit error, and a different one.
@@ -993,7 +993,7 @@ mod tests {
         assert!(rest.is_empty());
         // Reading from the exact end of the cut line is an explicit error, not a silent page.
         let error = read_raw(&text, &json!({"output_id":"out-1","offset_byte":text.len()}).to_string()).unwrap_err();
-        assert!(format!("{error}").contains("past the end of line 1"), "{error}");
+        assert!(error.to_string().contains("past the end of line 1"), "{error}");
     }
 
     #[test]

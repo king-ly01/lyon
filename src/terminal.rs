@@ -673,7 +673,7 @@ fn damerau_levenshtein(a: &str, b: &str) -> usize {
     if n == 0 { return m; }
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
     for (i, row) in dp.iter_mut().enumerate() { row[0] = i; }
-    for j in 0..=n { dp[0][j] = j; }
+    for (j, cell) in dp[0].iter_mut().enumerate() { *cell = j; }
     for i in 1..=m {
         for j in 1..=n {
             let cost = usize::from(ac[i - 1] != bc[j - 1]);
@@ -1067,7 +1067,7 @@ impl State {
                     }
                     Entry::Skill(index) => {
                         let skill = &self.catalog.skills[index];
-                        let word = self.skill_word(index).unwrap_or_else(|| skill.dir.as_str());
+                        let word = self.skill_word(index).unwrap_or(skill.dir.as_str());
                         (format!("/{word}"), skill.description.clone())
                     }
                     Entry::Subcommand(t, s) => {
@@ -4050,7 +4050,7 @@ fn profile_argument(
     if let Some((prefix, rest)) = argument.trim().split_once(char::is_whitespace) {
         if !matches!(prefix, "default" | "remove") {
             words = vec![argument.trim()];
-        } else if prefix == "default" && rest.trim().split_whitespace().next().is_some_and(|s| s.contains('/')) {
+        } else if prefix == "default" && rest.split_whitespace().next().is_some_and(|s| s.contains('/')) {
             words = vec![prefix, rest.trim()];
         }
     }
@@ -4244,7 +4244,7 @@ fn connect_and_remember(
     } else {
         line(out, &crate::t!("已选择 {}，下次发送时使用。", selected))?;
     }
-    if running { line(out, &crate::t!("已切换模型。新模型将在当前请求结束后的下一个请求边界生效，当前请求不会中途截断。按 Ctrl+C 可取消当前任务。"))?; }
+    if running { line(out, crate::t!("已切换模型。新模型将在当前请求结束后的下一个请求边界生效，当前请求不会中途截断。按 Ctrl+C 可取消当前任务。"))?; }
     Ok(())
 }
 
@@ -4555,7 +4555,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         to_bottom(&mut out, &mut state)?;
                         if sandbox_choice.is_required() {
                             state.clear_approval();
-                            line(&mut out, &rule_book::local("请在主终端确认无沙箱运行", "Review this unsandboxed command in the host terminal"))?;
+                            line(&mut out, rule_book::local("请在主终端确认无沙箱运行", "Review this unsandboxed command in the host terminal"))?;
                             continue;
                         }
                         let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
@@ -5683,16 +5683,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 {
                     active.job.cancel_agent(id);
                 }
-                if !color && state.approval.is_some() && state.approval_selected != highlighted {
+                if let Some(approval) = state.approval.as_ref()
+                    && !color
+                    && state.approval_selected != highlighted
+                {
                     // The plain transcript cannot redraw the list, so the row the
                     // highlight moved to is printed instead.
-                    transcript(
-                        &mut out,
-                        &format!(
-                            "> {}",
-                            { let a = state.approval.as_ref().unwrap(); approval_choices(a.name.starts_with("mcp__"), a.rule.as_deref(), a.once_only, a.sandbox_choice)[state.approval_selected].0 }
-                        ),
-                    )?;
+                    let choices = approval_choices(
+                        approval.name.starts_with("mcp__"),
+                        approval.rule.as_deref(),
+                        approval.once_only,
+                        approval.sandbox_choice,
+                    );
+                    transcript(&mut out, &format!("> {}", choices[state.approval_selected].0))?;
                 }
                 if let Some((selected, rows, input)) = asked {
                     question_plain_note(&mut out, &state, selected, &rows, input.as_deref(), key.code)?;
@@ -5937,7 +5940,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             let (name, _) = split(&text);
                             state.fill_draft(format!("{name} "));
                         } else {
-                            let body = expand_skill_turn(chat, &skill, argument);
+                            let body = expand_skill_turn(chat, skill, argument);
                             enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, body)?;
                         }
                         return Ok(());
@@ -8659,6 +8662,7 @@ fn load_older_history_page(
     Ok(true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Result<()> {
     draw_scroll_with_selection(out, top, rows, None)
 }
@@ -9293,8 +9297,8 @@ async fn voice_stream_finish(
     ws: Option<std::path::PathBuf>,
 ) -> Result<crate::voice::TranscriptionResult> {
     let started = std::time::Instant::now();
-    if let Some((task, _guard)) = pending {
-        if let Ok((returned, step)) = task.await {
+    if let Some((task, _guard)) = pending
+        && let Ok((returned, step)) = task.await {
             session = returned;
             if let Some(step) = step {
                 if let Some(failed) = step.fallback {
@@ -9306,7 +9310,6 @@ async fn voice_stream_finish(
                 }
             }
         }
-    }
     let pcfg = cfg.clone();
     let uncommitted = samples.get(session.cursor()..).unwrap_or_default().to_vec();
     // Set when the full-engine re-decode of a failed warm tail itself failed
@@ -9388,7 +9391,7 @@ async fn voice_stream_finish(
                 // is the last chance for its audio. A finished one is harvested
                 // at once; a running one gets the remaining retry time, so speech
                 // it recognized is not discarded together with the failed retry.
-                let exhausted = matches!(outcome, Err(_));
+                let exhausted = outcome.is_err();
                 let late = match session.take_fallback_task(*index) {
                     Some(task) if task.is_finished() => task.await.ok().flatten(),
                     Some(task) => {
@@ -9750,8 +9753,7 @@ mod voice_session_reset {
         assert_eq!(voice_stop_action(0, false), VoiceStopAction::FinalizePlain);
         assert_eq!(voice_stop_action(1, false), VoiceStopAction::FinalizeStream);
         assert_eq!(voice_stop_action(0, true), VoiceStopAction::FinalizeStream);
-        let mut cfg = crate::voice::VoiceConfig::default();
-        cfg.autosend = true;
+        let mut cfg = crate::voice::VoiceConfig { autosend: true, ..Default::default() };
         assert!(voice_idle_should_autosend(&cfg, false, false, false, false, "识别完成", false, false, None));
         assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "", false, false, None));
         assert!(!voice_idle_should_autosend(&cfg, false, false, false, true, "识别完成", false, false, None));
@@ -9931,7 +9933,7 @@ mod voice_finish_keeps_committed_text {
         session.park_fallback_task(0, Some(taken));
         assert!(session.take_fallback_task(0).is_some(), "parking puts it back for a later harvest");
         assert_eq!(session.fallback_audio(0), Some(&[1, 2, 3, 4][..]), "and the audio is still there for a retry");
-        session.take_fallback_task(0).map(|t| t.abort());
+        if let Some(t) = session.take_fallback_task(0) { t.abort() }
     }
 
     /// A voiced tail shorter than 250 ms fails conditioning in the full-engine
@@ -9965,7 +9967,7 @@ mod voice_finish_keeps_committed_text {
 
         // Nothing committed at all: the conditioning error is reported, not swallowed.
         let res = voice_stream_finish(StreamSession::default(), None, tone(5), cfg, None, None).await;
-        let err = res.err().expect("a capture with no committed clause reports the failure");
+        let err = res.expect_err("a capture with no committed clause reports the failure");
         assert!(err.to_string().contains("录音过短"), "{err}");
     }
 
@@ -9991,7 +9993,7 @@ mod voice_finish_keeps_committed_text {
         let cfg = VoiceConfig { polish: false, ..Default::default() };
         // No engine: the fallback retry of the undecoded clause fails too.
         let res = voice_stream_finish(session, None, pcm, cfg, None, None).await;
-        let err = res.err().expect("nothing recognized is an error, not a diagnostic-only transcript");
+        let err = res.expect_err("nothing recognized is an error, not a diagnostic-only transcript");
         assert!(err.to_string().contains("未能识别"), "{err}");
     }
 
@@ -10081,7 +10083,7 @@ mod voice_finish_keeps_committed_text {
         // conditioning (no engine involved), and that failure is what the caller
         // must see — never an `Ok` whose text is empty.
         let res = voice_stream_finish(session, None, tone(5), cfg, None, None).await;
-        let err = res.err().expect("a filler-only capture is an error, not an empty transcript");
+        let err = res.expect_err("a filler-only capture is an error, not an empty transcript");
         assert!(err.to_string().contains("录音过短"), "the whole-buffer decode ran and failed: {err}");
     }
 
@@ -10292,7 +10294,6 @@ fn voice_config_picker(_cfg: &crate::voice::VoiceConfig, pending: Option<&str>) 
         label: format!("内置 {} [{}]", spec.id, status),
         note: format!("~{} MiB · {}", spec.size_mb, spec.label),
         search: format!("local 本地 setup {} {}", spec.id, spec.label),
-        ..Default::default()
     }];
     Picker {
         kind: Pick::Setting("/voice", "语音模型配置"),
@@ -10557,10 +10558,7 @@ fn voice_idle_should_autosend(
     } else {
         ms_since_tts_stop
     };
-    if is_voice_echo_artifact(text, echo_ms) {
-        return false;
-    }
-    true
+    !is_voice_echo_artifact(text, echo_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11180,7 +11178,7 @@ fn handle_voice_local<W: Write>(
             line(out, voice_usage())?;
         }
         "help" | "?" => {
-            line(out, &voice_usage())?;
+            line(out, voice_usage())?;
         }
         _ => {
             let p = Path::new(arg);

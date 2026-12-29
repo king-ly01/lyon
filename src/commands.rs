@@ -577,7 +577,7 @@ pub(crate) fn plugin_operation(sub: &str, rest: &str, policy: crate::permissions
         "install" if !rest.is_empty() => {
             let root = crate::plugins::plugins_root()?;
             let e = crate::plugins::install_from_source(&root, rest)?;
-            return Ok(format!(
+            Ok(format!(
                 "已安装插件 {} v{} [sha256:{}] · skills:{} mcp:{} hooks:{} agents:{}",
                 e.name,
                 e.version,
@@ -586,18 +586,18 @@ pub(crate) fn plugin_operation(sub: &str, rest: &str, policy: crate::permissions
                 if e.mcp { "yes" } else { "no" },
                 if e.hooks { "yes" } else { "no" },
                 e.agents
-            ));
+            ))
         }
         "update" if !rest.is_empty() => {
             let root = crate::plugins::plugins_root()?;
             let e = crate::plugins::update_plugin(&root, rest)?;
-            return Ok(format!("已更新插件 {} v{} [sha256:{}]", e.name, e.version, &e.sha256[..12.min(e.sha256.len())]));
+            Ok(format!("已更新插件 {} v{} [sha256:{}]", e.name, e.version, &e.sha256[..12.min(e.sha256.len())]))
         }
         "remove" | "uninstall" if !rest.is_empty() => {
             let root = crate::plugins::plugins_root()?;
             let removed = crate::plugins::remove_plugin(&root, rest)?;
             if removed { return Ok(format!("已移除插件 {rest} 并更新 plugins.lock.json")); }
-            return Err(format!("未找到已安装插件：{rest}").into());
+            Err(format!("未找到已安装插件：{rest}").into())
         }
         "verify" if rest.is_empty() => {
             let root = crate::plugins::plugins_root()?;
@@ -607,13 +607,13 @@ pub(crate) fn plugin_operation(sub: &str, rest: &str, policy: crate::permissions
             for (name, ok, msg) in checks {
                 out.push_str(&format!("  {} {name}: {msg}\n", if ok { "✓" } else { "✗" }));
             }
-            return Ok(out.trim_end().to_string());
+            Ok(out.trim_end().to_string())
         }
         _ => {
-            return Err(crate::t!(
+            Err(crate::t!(
                 "用法：/plugins [search <关键词> | info <名称> | list | reload | install <路径|git> | update <名称> | remove <名称> | verify]"
             )
-            .into());
+            .into())
         }
     }
 }
@@ -686,13 +686,13 @@ pub(crate) fn extension_query(
             let total = hits.len();
             let shown = hits.into_iter().take(25).collect::<Vec<_>>().join("\n");
             let more = if total > 25 { format!("\n  … 另有 {} 项匹配，请细化关键词。", total - 25) } else { String::new() };
-            return Ok(format!(
+            Ok(format!(
                 "插件与扩展查询{}（共 {} 项）：\n{}{}",
                 if q.is_empty() { String::new() } else { format!("「{}」", rest.trim()) },
                 total,
                 shown,
                 more
-            ));
+            ))
         }
         "info" | "show" if !rest.is_empty() => {
             let needle = rest.trim();
@@ -735,7 +735,7 @@ pub(crate) fn extension_query(
             if let Some(hook) = hooks.labels().find(|h| h.eq_ignore_ascii_case(needle)) {
                 return Ok(format!("Hook: {hook}"));
             }
-            return Err(format!("未找到名为「{needle}」的插件/技能/MCP/代理/命令/钩子；可用 `/plugins search {needle}` 模糊查询。").into());
+            Err(format!("未找到名为「{needle}」的插件/技能/MCP/代理/命令/钩子；可用 `/plugins search {needle}` 模糊查询。").into())
         }
         _ => Err("用法：/plugins info <名称>".into()),
     }
@@ -1750,7 +1750,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                     // Match authorize_call: AutoSafe and global auto refuse dangerous shell
                     // commands before any ask/allow decision, with the same reason.
                     let danger = (!blocked && (policy.autosafe || crate::permissions::global_auto()))
-                        .then(|| crate::permissions::autosafe::evaluate_danger(&command))
+                        .then(|| crate::permissions::autosafe::evaluate_danger(command))
                         .flatten();
                     let decision = if blocked || danger.is_some() {
                         Level::Deny
@@ -3054,6 +3054,7 @@ mod tests {
             );
             return Ok(());
         }
+        #[allow(clippy::type_complexity)]
         fn seen_server() -> (
             String,
             std::sync::Arc<std::sync::Mutex<Vec<Value>>>,

@@ -303,10 +303,10 @@ impl WasmPluginInstance {
 
         let mut allowed_tools = BTreeSet::new();
         for cap in &manifest.capabilities {
-            if cap.kind == "register_tool" {
-                if let Some(ref tn) = cap.tool_name {
-                    allowed_tools.insert(tn.clone());
-                }
+            if cap.kind == "register_tool"
+                && let Some(tn) = &cap.tool_name
+            {
+                allowed_tools.insert(tn.clone());
             }
         }
 
@@ -617,7 +617,7 @@ impl WasmPluginInstance {
             match op {
                 0x00 => return Err(WasmTrap::Unreachable),
                 0x01 => {} // nop
-                0x02 | 0x03 | 0x04 => {
+                0x02..=0x04 => {
                     if pc >= code.len() {
                         return Err(WasmTrap::InvalidModule("truncated blocktype".into()));
                     }
@@ -825,6 +825,9 @@ impl WasmPluginInstance {
                     if let Some(next_pages) = cur_pages.checked_add(delta) {
                         if next_pages <= hard_cap {
                             let new_len = (next_pages as usize) * WASM_PAGE_BYTES;
+                            // `vec![0; new_len]` is not usable here: it aborts on OOM, while this
+                            // path must fail closed with `-1` via `try_reserve_exact`.
+                            #[allow(clippy::slow_vector_initialization)]
                             let mut next_buf = Vec::new();
                             if next_buf.try_reserve_exact(new_len).is_ok() {
                                 next_buf.resize(new_len, 0u8);
@@ -1019,7 +1022,7 @@ fn precompute_block_jumps(code: &[u8]) -> Result<BTreeMap<usize, (Option<usize>,
         let op = code[pc];
         pc += 1;
         match op {
-            0x02 | 0x03 | 0x04 => {
+            0x02..=0x04 => {
                 if pc >= code.len() {
                     return Err(WasmTrap::InvalidModule("truncated blocktype".into()));
                 }
@@ -1060,7 +1063,7 @@ fn precompute_block_jumps(code: &[u8]) -> Result<BTreeMap<usize, (Option<usize>,
 }
 
 fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule, WasmTrap> {
-    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" || &bytes[4..8] != &[1, 0, 0, 0] {
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" || bytes[4..8] != [1, 0, 0, 0] {
         return Err(WasmTrap::InvalidModule(
             "invalid WebAssembly 1.0 magic/version header".into(),
         ));

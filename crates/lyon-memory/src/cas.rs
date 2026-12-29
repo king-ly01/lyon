@@ -790,8 +790,7 @@ impl CasStore {
                     }
                     Err(rb_err) => {
                         // Retain journal on disk and report BOTH errors fail-closed!
-                        Err(io::Error::new(
-                            io::ErrorKind::Other,
+                        Err(io::Error::other(
                             format!(
                                 "rewind failed ({apply_err}) AND rollback failed ({rb_err}); journal retained at {}",
                                 jpath.display()
@@ -827,6 +826,7 @@ impl CasStore {
     /// Queries `is_tx_committed(tx_id)`:
     /// - If `true`: SQLite already committed `tx_id`, so rolls FORWARD to `target_snapshot_ref`.
     /// - If `false`: SQLite did NOT commit `tx_id`, so rolls BACK to `rollback_snapshot_ref`.
+    ///
     /// Verifies `journal.workspace_root` and `journal.workspace_id` before touching ANY file.
     /// Retains the journal if recovery fails.
     pub fn recover_interrupted_rewind<F>(
@@ -930,14 +930,12 @@ impl CasStore {
         let mut ops_done = 0usize;
 
         for rel in all_paths {
-            if let Some(limit) = fail_after_n {
-                if ops_done >= limit {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
+            if let Some(limit) = fail_after_n
+                && ops_done >= limit {
+                    return Err(io::Error::other(
                         format!("injected rewind failure after {ops_done} operations"),
                     ));
                 }
-            }
             let parts = validate_rel_path(rel)?;
             match target_map.get(rel.as_str()) {
                 Some(cf) if cf.deleted != Some(true) => {
@@ -1052,11 +1050,10 @@ fn collect_workspace_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> io
         let path = entry.path();
         if ft.is_dir() {
             collect_workspace_files(root, &path, out)?;
-        } else if ft.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
-        }
     }
     Ok(())
 }

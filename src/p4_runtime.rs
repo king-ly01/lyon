@@ -10,6 +10,7 @@ use lyon_memory::{
 };
 use serde_json::Value;
 
+#[allow(clippy::type_complexity)]
 static ACTOR_POOL: OnceLock<Mutex<Option<(String, Arc<LocalActorPool>)>>> = OnceLock::new();
 
 /// Computes the canonical per-workspace external state path strictly OUTSIDE `cwd`

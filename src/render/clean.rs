@@ -242,10 +242,10 @@ fn find_closing<'a>(s: &'a str, mark: &str, defer: bool) -> Closing<'a> {
     let mut i = 0;
     while i < s.len() {
         let rest = &s[i..];
-        if rest.starts_with(mark) {
+        if let Some(tail) = rest.strip_prefix(mark) {
             let body = &s[..i];
             return if !body.is_empty() && body.trim() == body {
-                Closing::Found(body, &rest[mark.len()..])
+                Closing::Found(body, tail)
             } else {
                 Closing::Missing
             };

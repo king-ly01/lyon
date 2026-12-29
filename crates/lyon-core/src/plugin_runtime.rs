@@ -402,6 +402,7 @@ fn remove_staging_dir(dir: &Path) -> Result<(), PluginError> {
 /// Strictly validates and constructs the launch argv:
 /// - Direct executable: `[entrypoint]` -> `[staged_path]`
 /// - Trusted interpreter: `[trusted_interpreter, entrypoint]` -> `[trusted_interpreter, staged_path]`
+///
 /// Any extra interpreter flags (e.g. `python3 -c evil <entrypoint>`) are REJECTED fail-closed.
 fn build_trusted_launch_argv(
     cmd_args: &[String],
@@ -488,7 +489,7 @@ fn is_valid_windows_pe_file(path: &Path) -> bool {
         return false;
     }
     let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
-    if pe_offset < 64 || pe_offset > 16 * 1024 * 1024 {
+    if !(64..=16 * 1024 * 1024).contains(&pe_offset) {
         return false;
     }
     if f.seek(SeekFrom::Start(pe_offset)).is_err() {
@@ -599,10 +600,10 @@ pub(crate) fn resolve_trusted_interpreter(program: &str) -> Result<PathBuf, Plug
         ];
         for dir in search_dirs {
             let candidate = Path::new(dir).join(trimmed);
-            if let Ok(canon) = std::fs::canonicalize(&candidate) {
-                if let Ok(valid) = validate_canonical_interpreter(&canon) {
-                    return Ok(valid);
-                }
+            if let Ok(canon) = std::fs::canonicalize(&candidate)
+                && let Ok(valid) = validate_canonical_interpreter(&canon)
+            {
+                return Ok(valid);
             }
         }
         return Err(PluginError::Protocol(format!(
@@ -1356,10 +1357,10 @@ impl Drop for OutOfProcPluginHost {
                 let _ = signal_pgid_kill(pg);
             }
         }
-        if let Ok(mut guard) = self.child.try_lock() {
-            if let Some(child) = guard.as_mut() {
-                let _ = child.start_kill();
-            }
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(child) = guard.as_mut()
+        {
+            let _ = child.start_kill();
         }
         let _ = self.cleanup_stage_dir();
     }
@@ -1400,10 +1401,10 @@ async fn kill_and_reap_with_timeout(
 ) -> Result<(), PluginError> {
     let mut errs = Vec::new();
     #[cfg(unix)]
-    if let Some(pg) = pgid.or_else(|| child.id()) {
-        if let Err(e) = signal_pgid_kill(pg) {
-            errs.push(e.to_string());
-        }
+    if let Some(pg) = pgid.or_else(|| child.id())
+        && let Err(e) = signal_pgid_kill(pg)
+    {
+        errs.push(e.to_string());
     }
     #[cfg(not(unix))]
     let _ = pgid;

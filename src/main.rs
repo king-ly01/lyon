@@ -1,3 +1,11 @@
+// The codeintel / Phase 4 / Phase 5 modules are the only callers of a set of helpers.
+// With those optional features compiled out the helpers remain reachable for feature-on
+// builds but nothing calls them; dead-code checking stays on for every normal build.
+#![cfg_attr(
+    not(all(feature = "codeintel", feature = "memory", feature = "compiler", feature = "p5")),
+    allow(dead_code)
+)]
+
 mod acp;
 mod agents;
 mod agent_routing;
@@ -8,8 +16,20 @@ mod cluster;
 mod commands;
 mod commands_catalog;
 mod context;
+#[cfg(feature = "codeintel")]
 mod codeintel;
+#[cfg(not(feature = "codeintel"))]
+#[path = "codeintel_off.rs"]
+mod codeintel;
+#[cfg(all(feature = "compiler", feature = "memory"))]
 mod p4_runtime;
+#[cfg(not(all(feature = "compiler", feature = "memory")))]
+#[path = "p4_runtime_off.rs"]
+mod p4_runtime;
+#[cfg(all(feature = "p5", feature = "memory"))]
+mod p5_runtime;
+#[cfg(not(all(feature = "p5", feature = "memory")))]
+#[path = "p5_runtime_off.rs"]
 mod p5_runtime;
 mod desktop;
 #[cfg(target_os = "linux")]
@@ -676,13 +696,12 @@ impl clap::Parser for Args {
             return Err(command.error(ArgumentConflict, "--store cannot be used with --db"));
         }
         // args_conflicts_with_subcommands would also reject options like -m MODEL worker.
-        if let Some(name) = matches.subcommand_name() {
-            if run_control || ["single_prompt", "standalone", "session", "latest", "mode"]
-                .iter().any(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+        if let Some(name) = matches.subcommand_name()
+            && (run_control || ["single_prompt", "standalone", "session", "latest", "mode"]
+                .iter().any(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)))
             {
                 return Err(command.error(ArgumentConflict, format!("the subcommand '{name}' cannot be combined with another action")));
             }
-        }
         <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
             .map_err(|error| fixed_selector_error(error, &mut command))
             .map_err(|error| error.format(&mut command))
@@ -1002,6 +1021,7 @@ fn layers(root: &std::path::Path) -> Option<(permissions::Change, permissions::C
 /// whose value differs from what the files and the command line resolve to, else the
 /// file whose value this is, else the fallback (accept-edits), else the builtin default.
 /// Nothing is guessed: files that cannot be read leave the rest unknown.
+#[allow(clippy::too_many_arguments)]
 fn source<T: PartialEq + Copy>(
     value: T,
     forced: Option<&'static str>,
@@ -2301,11 +2321,9 @@ async fn ask_turn(
                     profiles::classify_error(&msg).0,
                     profiles::ProbeStatus::Quota | profiles::ProbeStatus::Auth
                 );
-            let alternatives = startup
-                .then(|| {
+            let alternatives = if startup { {
                     profiles::fresh_probe_ok(chat.settings.model.profile.as_deref().unwrap_or(""))
-                })
-                .unwrap_or_default();
+                } } else { Default::default() };
             let hint = startup.then(|| startup_hint(&alternatives));
             log::error(
                 "turn_failed",
@@ -3320,7 +3338,7 @@ mod tests {
             let part = json!({"type":"output_text","text":text,"annotations":[]});
             let message = json!({"id":"m","type":"message","role":"assistant",
                 "status":"completed","content":[part]});
-            let output = confirm.then(|| json!([message])).unwrap_or_else(|| json!([]));
+            let output = if confirm { json!([message]) } else { json!([]) };
             let events = [
                 json!({"type":"response.output_item.added","output_index":0,
                     "item":{"id":"m","type":"message","role":"assistant",
@@ -3414,7 +3432,7 @@ mod tests {
         // Unconfirmed: the delta streams, but the completion carries no output, so
         // the turn fails and the pipe must not carry the delta the model withdrew.
         let (answer, stdout) = turn(stream(UNCONFIRMED, false), "unconfirmed-text");
-        let error = answer.err().expect("the unconfirmed turn fails").to_string();
+        let error = answer.expect_err("the unconfirmed turn fails").to_string();
         assert!(error.contains("unconfirmed response text"), "{error}");
         assert!(
             !leaked(&stdout, UNCONFIRMED),
@@ -4070,8 +4088,7 @@ mod tests {
     fn r48_native_direct_roots_come_from_the_region_or_the_preset() {
         let region = overrides(None, None);
         let error = native_direct(model::Api::Bedrock, &region, false)
-            .err()
-            .expect("no region");
+            .expect_err("no region");
         assert_eq!(
             error.to_string(),
             "--aws-region (or AWS_REGION) is required for the bedrock protocol without --base-url"

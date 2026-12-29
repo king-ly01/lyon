@@ -353,6 +353,7 @@ impl Gate {
         state.successes = 0;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn throttled(&self) {
         self.throttled_for(Duration::from_secs(2));
     }
@@ -398,6 +399,7 @@ pub struct Spend {
     pub in_flight: u64,
     pub cost: u64,
     pub denied: Option<&'static str>,
+    #[allow(clippy::type_complexity)]
     pub(crate) persist: Option<Arc<dyn Fn(usize, u64, u64, &'static str) -> crate::Result<()> + Send + Sync>>,
     pub(crate) error: Option<String>,
 }
@@ -416,17 +418,17 @@ impl Spend {
 
     fn save(&mut self, state: &'static str) -> Result<()> {
         self.check()?;
-        if let Some(persist) = &self.persist {
-            if let Err(error) = persist(self.requests, self.tokens, self.in_flight, state) {
+        if let Some(persist) = &self.persist
+            && let Err(error) = persist(self.requests, self.tokens, self.in_flight, state) {
                 let text = format!("turn budget ledger error: {error}");
                 self.error = Some(error.to_string());
                 return Err(text.into());
             }
-        }
         Ok(())
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MAX_PRICE_PER_KTOK: u64 = 1_000_000;
 
 #[derive(Clone)]
@@ -438,12 +440,14 @@ pub struct Budget(
 );
 
 impl Budget {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(mut policy: Policy) -> Self {
         policy.price_in = policy.price_in.min(MAX_PRICE_PER_KTOK);
         policy.price_out = policy.price_out.min(MAX_PRICE_PER_KTOK);
         Self(policy, Arc::default(), Arc::default(), None)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
         self.3 = deadline;
         self
@@ -455,6 +459,7 @@ impl Budget {
     /// same time cannot each pass a check none of the others has reached yet, and a
     /// request that is never answered does not spend the cap. What the provider
     /// reports later replaces the estimate through [`Reservation::settle`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request(&self, estimate: u64) -> Result<Reservation> {
         self.reserve(estimate, None)
     }
@@ -534,10 +539,12 @@ impl Budget {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn stop_reason(&self) -> Option<&'static str> {
         self.1.lock().unwrap().denied
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cost_spent(&self) -> u64 {
         self.1.lock().unwrap().cost
     }
@@ -1123,7 +1130,7 @@ mod tests {
                 match budget.admit(10).await {
                     Ok(reservation) => {
                         admitted += 1;
-                        reservation.settle_usage(500, 500, 1000);
+                        reservation.settle_usage(500, 500, 1000).unwrap();
                     }
                     Err(error) => {
                         assert!(error.to_string().contains("cost_limit"), "{error}");
@@ -1152,7 +1159,7 @@ mod tests {
                 match tokio::time::timeout(Duration::from_millis(80), budget.admit(1)).await {
                     Ok(Ok(reservation)) => {
                         tokio::time::sleep(Duration::from_millis(2)).await;
-                        reservation.settle_usage(1000, 0, 1000);
+                        reservation.settle_usage(1000, 0, 1000).unwrap();
                         true
                     }
                     Ok(Err(error)) => {
@@ -1168,7 +1175,7 @@ mod tests {
             admitted += usize::from(result.unwrap());
         }
         assert!(admitted <= 10, "admitted {admitted} reservations past a cap of 10");
-        assert_eq!(budget.cost_spent(), (admitted as u64) * 1);
+        assert_eq!(budget.cost_spent(), (admitted as u64));
         assert_eq!(budget.stop_reason(), Some("cost_limit"));
     }
 
@@ -1179,7 +1186,7 @@ mod tests {
             .with_deadline(Some(deadline));
         let reservation = budget.admit(1).await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
-        reservation.settle_usage(500, 500, 1000);
+        reservation.settle_usage(500, 500, 1000).unwrap();
         assert_eq!(budget.cost_spent(), 1, "work dispatched before the deadline is charged");
         let error = budget.admit(1).await.err().unwrap().to_string();
         assert!(error.contains("deadline"), "{error}");
@@ -1198,7 +1205,7 @@ mod tests {
         assert_eq!(budget.0.price_in, MAX_PRICE_PER_KTOK);
         assert_eq!(budget.0.price_out, MAX_PRICE_PER_KTOK);
         let rounded = Budget::new(Policy { cost: 100, price_in: 1, price_out: 0, ..Policy::default() });
-        rounded.admit(1).await.unwrap().settle_usage(1, 0, 1);
+        rounded.admit(1).await.unwrap().settle_usage(1, 0, 1).unwrap();
         assert_eq!(rounded.cost_spent(), 1);
     }
 
@@ -1212,13 +1219,13 @@ mod tests {
         assert_eq!(budget.cost_spent(), 0, "a refused request is never charged");
 
         let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
-        budget.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
+        budget.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000).unwrap();
         assert_eq!(budget.cost_spent(), 6);
         let error = budget.admit(5_000).await.err().unwrap().to_string();
         assert!(error.contains("cost_limit"), "{error}");
         let exact = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
-        exact.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
-        exact.admit(4_000).await.unwrap().settle_usage(4_000, 0, 4_000);
+        exact.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000).unwrap();
+        exact.admit(4_000).await.unwrap().settle_usage(4_000, 0, 4_000).unwrap();
         assert_eq!(exact.cost_spent(), 10);
     }
 }

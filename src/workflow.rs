@@ -490,13 +490,12 @@ pub fn list_runs(dir: &Path) -> Vec<WorkflowRunState> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            if let Ok(run) = load_run(dir, stem) {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Ok(run) = load_run(dir, stem) {
                 runs.push(run);
             }
-        }
     }
-    runs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+    runs.sort_by_key(|run| std::cmp::Reverse(run.updated_ms));
     runs
 }
 

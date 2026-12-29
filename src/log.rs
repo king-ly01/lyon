@@ -83,11 +83,10 @@ const APPROVED_LOG_KEYS: &[&str] = &[
 
 fn sanitize_string(text: &str) -> String {
     let mut clean = crate::store::redact_output(text);
-    if let Ok(home) = std::env::var("HOME") {
-        if home.len() > 1 {
+    if let Ok(home) = std::env::var("HOME")
+        && home.len() > 1 {
             clean = clean.replace(&home, "<home>");
         }
-    }
     clean.chars().filter(|c| !c.is_control()).take(240).collect()
 }
 

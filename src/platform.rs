@@ -135,7 +135,9 @@ where
 // The Win32 values, which `std` keeps to itself; the `windows` crate is not a dependency.
 #[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg_attr(not(test), allow(dead_code))]
 const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+#[cfg_attr(not(test), allow(dead_code))]
 const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
 /// Opens the entry itself, never what it points to.
 #[cfg(windows)]
@@ -2011,6 +2013,7 @@ fn ip_in_cidr(host: std::net::IpAddr, network: std::net::IpAddr, prefix: u8) -> 
     rem == 0 || ((host[full] ^ network[full]) & (0xff << (8 - rem))) == 0
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn normalize_proxy_addr(addr: &str, default_scheme: &str) -> Option<String> {
     let addr = addr.trim();
     if addr.is_empty() || addr.chars().any(char::is_control) {
@@ -2148,6 +2151,7 @@ fn set_injected_os_proxy_policy(policy: Option<ProxyPolicy>) {
 /// - Windows: WinINET registry (`HKCU\...\Internet Settings`)
 /// - Linux: GNOME / desktop `gsettings` (`org.gnome.system.proxy`)
 /// - macOS: `scutil --proxy`
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn system_proxy_url() -> Option<String> {
     system_proxy_policy().and_then(|policy| policy.https.or(policy.http).or(policy.socks))
 }
@@ -4089,9 +4093,8 @@ mod tests {
         let bin = home.join(".vscode-server-insiders/bin/0f48a73");
         std::fs::create_dir_all(&bin).unwrap();
         executable(&bin.join("node"));
-        assert_eq!(
-            newest_vscode_node_dir(&home).is_none_or(|dir| dir == server || dir == bin),
-            true
+        assert!(
+            newest_vscode_node_dir(&home).is_none_or(|dir| dir == server || dir == bin)
         );
         let entries = |existing: Option<&str>, home: Option<&Path>| {
             std::env::split_paths(&extended_path(existing.map(OsStr::new), home))
@@ -4781,7 +4784,7 @@ mod display_tests {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(base.join("data"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-        symlink(&base.join("data/home"), &linked).unwrap();
+        symlink(base.join("data/home"), &linked).unwrap();
         let target = linked.join(".config/lyon-rust/settings.json");
         let (anchor, parts) = trusted_anchor_with_candidates(&target, vec![linked.clone()]).unwrap();
         assert_eq!(parts, vec![".config", "lyon-rust", "settings.json"]);

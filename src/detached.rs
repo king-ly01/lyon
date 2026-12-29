@@ -264,7 +264,7 @@ pub fn adopt_lock((value, id): (Option<OsString>, Option<OsString>)) -> Result<(
         set_cloexec(fd)?;
         let id = id.as_deref().and_then(OsStr::to_str).ok_or("missing detached run id")?;
         let dir = runs(&platform::data_root()?, false)?;
-        let named = private(&dir, &id, "lock")?.ok_or("missing run lock")?;
+        let named = private(&dir, id, "lock")?.ok_or("missing run lock")?;
         let meta = named.metadata()?;
         // SAFETY: set_cloexec validated this inherited descriptor; duplicate it without taking ownership.
         let mut lock = File::from(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);

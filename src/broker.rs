@@ -1186,6 +1186,7 @@ impl SessionClient {
     /// Authenticated per-task replay for an attached terminal: the journal of
     /// `task_id` after global seq `after`, with `truncated` reporting evicted rows.
     /// Returns `None` when the host is unreachable or refuses the token.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replay_task(&self, task_id: &str, after: u64) -> Option<Value> {
         let client = self.client.clone();
         let url = format!("{}/replay?task_id={}&after={after}", self.base_url, urlencode(task_id));
@@ -1884,6 +1885,7 @@ fn read_descriptor_meta(path: &Path, expected_session: &str) -> (Option<u32>, Op
     (pid, version)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn urlencode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -2540,11 +2542,10 @@ mod tests {
         let mut saw_subagents = false;
         for _ in 0..60 {
             while let Some(ev) = client.try_recv() {
-                if let WireEvent::Subagents { snapshots, queued } = ev {
-                    if queued == 1 && snapshots.len() == 1 && snapshots[0].id == 7 {
+                if let WireEvent::Subagents { snapshots, queued } = ev
+                    && queued == 1 && snapshots.len() == 1 && snapshots[0].id == 7 {
                         saw_subagents = true;
                     }
-                }
             }
             if saw_subagents {
                 break;
@@ -2846,7 +2847,7 @@ mod tests {
         // A terminal attaching mid-turn first replays the bounded live ring (the last
         // RING_LIMIT events) and then reads live frames from that point on.
         let mut mid_terminal = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
-        let mut mid_events = collect_until(&mut mid_terminal, |events| events.len() >= RING_LIMIT + 1);
+        let mut mid_events = collect_until(&mut mid_terminal, |events| events.len() > RING_LIMIT);
         assert_eq!(mid_events.len(), RING_LIMIT + 1, "a late terminal replays a state snapshot plus exactly the live ring");
         assert!(matches!(mid_events[0], WireEvent::State { .. }), "{:?}", mid_events[0]);
         // 600 ring events were published; the ring holds the newest RING_LIMIT, so the
@@ -2898,7 +2899,7 @@ mod tests {
         let cats: Vec<&str> = rows1.iter().map(|r| r["category"].as_str().unwrap()).collect();
         assert_eq!(cats.first(), Some(&"prompt"));
         assert_eq!(cats.last(), Some(&"terminal"));
-        assert!(cats.iter().any(|c| *c == "answer"));
+        assert!(cats.contains(&"answer"));
         // The host terminal kept up from the start, so its whole live trace and the
         // journal must agree row by row (the mid-turn terminal saw only the tail).
         let live = fingerprint_trace(&host_events);
@@ -2971,7 +2972,7 @@ mod tests {
         assert_eq!(r3["truncated"], true);
         let rows3 = r3["events"].as_array().unwrap();
         assert_eq!(rows3.len(), JOURNAL_LIMIT - 2, "the journal holds the flood's tail plus the two pinned markers");
-        assert_eq!(r3.to_string().contains("\"prompt\""), false, "{r3}");
+        assert!(!r3.to_string().contains("\"prompt\""), "{r3}");
         // A task journaled after the flood is intact, and unrelated global gaps never
         // read as truncation: its rows follow a gap of thousands of rows of t3, and a
         // cursor inside t1 (a gap of the whole flood) changes nothing.

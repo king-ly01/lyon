@@ -396,7 +396,7 @@ pub(crate) fn validate_executable(bytes: &[u8], asset: &str) -> Result<()> {
             let end = offset.saturating_add(6);
             bytes.len() >= end
                 && &bytes[offset..offset + 4] == b"PE\0\0"
-                && &bytes[offset + 4..end] == &0x8664u16.to_le_bytes()
+                && bytes[offset + 4..end] == 0x8664u16.to_le_bytes()
         }
     } else {
         false
@@ -1168,6 +1168,7 @@ fn voice_installer() -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
 /// ("cannot start a runtime from within a runtime"); so in that case the
 /// installer runs on a private OS thread with its own runtime, which is valid
 /// from every flavour. No runtime at all: a private runtime right here.
+#[allow(clippy::type_complexity)]
 fn run_voice_installer(
     install: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>>,
 ) -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
@@ -1198,6 +1199,7 @@ fn install_with<F>(dir: &Path, skip_voice: bool, skip_voice_env: Option<&OsStr>,
 where
     F: FnOnce() -> Result<Option<(PathBuf, PathBuf, PathBuf)>>,
 {
+    #[allow(clippy::question_mark)]
     let report = match copy_executable(dir) {
         Ok(report) => report,
         Err(error) => return Err(error),
@@ -1248,10 +1250,8 @@ fn copy_executable(dir: &Path) -> Result<String> {
             crate::t!("无法替换程序文件：{error}", error = error)
         })?;
     }
-    let path_hint = if cfg!(windows) {
-        windows_path_contains(&dst)
-            .then_some(String::new())
-            .unwrap_or_else(|| format!("{}\n", crate::t!("请将以下目录加入 PATH：{dir}", dir = dst.display())))
+    let path_hint = if cfg!(windows) && !windows_path_contains(&dst) {
+        format!("{}\n", crate::t!("请将以下目录加入 PATH：{dir}", dir = dst.display()))
     } else {
         String::new()
     };
@@ -1528,9 +1528,11 @@ mod tests {
         let fixture = scratch();
         let dir = fixture.0.as_path();
         let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+        #[allow(clippy::type_complexity)]
         fn refused() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>> {
             Box::pin(async { Err::<_, Box<dyn std::error::Error + Send + Sync>>("download refused".into()) })
         }
+        #[allow(clippy::type_complexity)]
         fn accepted() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>> {
             Box::pin(async { Ok(Some((PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")))) })
         }
@@ -2558,7 +2560,7 @@ mod tests {
         assert!(verify_manifest(&manifest, &signature, &wrong_release, asset).is_err());
         let digest = format!("{:x}", Sha256::digest(&archive));
         let duplicate = format!("{digest}  {asset}\n{digest}  {asset}\n");
-        assert!(verify(&duplicate.as_bytes(), asset, &archive).is_err());
+        assert!(verify(duplicate.as_bytes(), asset, &archive).is_err());
 
         let dir = scratch();
         let exe = dir.0.join("lyon");

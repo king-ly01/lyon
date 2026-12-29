@@ -478,11 +478,10 @@ impl Secrets {
 /// TLS, SigV4 never travels with a bound API key, Bearer Bedrock has a key or the
 /// ambient token, and ambient AWS credentials travel only to the official runtime.
 pub(crate) fn check_access(api: Api, root: &Url, options: &Options, key: Option<&str>) -> Result<()> {
-    if api == Api::Ollama && key.is_none_or(|k| k.is_empty()) {
-        if !is_loopback(root) {
+    if api == Api::Ollama && key.is_none_or(|k| k.is_empty())
+        && !is_loopback(root) {
             return Err("a remote Ollama endpoint requires an API key; configure a profile credential".into());
         }
-    }
     match (api, resolve_auth_with(api, options, key)) {
         // SigV4 signs with the ambient AWS credentials: a key would be refused.
         (Api::Bedrock, AuthMode::Sigv4) => {

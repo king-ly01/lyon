@@ -445,8 +445,7 @@ mod display50 {
     fn escape_boundaries_and_replay() {
         for input in ["中\x1b[32mAB\x1b[0m文", "中\x1b]8;;file:///fixture\x1b\\AB\x1b]8;;\x07文", "中\u{202e}AB\u{2069}文"] {
             for (at, _) in input.char_indices() {
-                let mut md = Markdown::default();
-                md.density = Density::Plain;
+                let mut md = Markdown { density: Density::Plain, ..Default::default() };
                 let text = md.push(&input[..at], false, 40) + &md.push(&input[at..], false, 40) + &md.finish(40);
                 assert_eq!(text.trim(), "中AB文", "{at}");
             }

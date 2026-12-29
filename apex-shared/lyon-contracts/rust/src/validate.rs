@@ -271,7 +271,7 @@ pub fn validate_stream_sequence(events: &[acp_jsonrpc::StreamEvent]) -> R {
             if ev.seq <= seq {
                 return Err(V::new(
                     "acp_stream_seq",
-                    &format!("seq {} after {}", ev.seq, seq),
+                    format!("seq {} after {}", ev.seq, seq),
                 ));
             }
         }
@@ -294,7 +294,7 @@ pub fn validate_manifest_against_lock(
     if entry.version != manifest.version {
         return Err(V::new(
             "plugins_version_mismatch",
-            &format!("manifest {} vs lock {}", manifest.version, entry.version),
+            format!("manifest {} vs lock {}", manifest.version, entry.version),
         ));
     }
     for perm in manifest.permissions.iter().flatten() {

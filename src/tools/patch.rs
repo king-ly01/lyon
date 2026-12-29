@@ -51,7 +51,7 @@ fn split_ops<'a>(ops: &[(char, &'a str)]) -> (Vec<&'a str>, Vec<&'a str>) {
 
 /// Remove a copied file BOM from the first old line of a hunk when it starts there.
 /// Leading additions come before that old line, so skip them.
-fn strip_first_old_bom<'a>(ops: &mut [(char, &'a str)]) -> bool {
+fn strip_first_old_bom(ops: &mut [(char, &str)]) -> bool {
     for (prefix, text) in ops {
         if !matches!(*prefix, ' ' | '-') {
             continue;
@@ -69,7 +69,7 @@ fn strip_first_old_bom<'a>(ops: &mut [(char, &'a str)]) -> bool {
 
 /// Remove a copied file BOM from the first added line when the hunk writes line 1.
 /// A context line is existing file content, so its literal U+FEFF is never stripped.
-fn strip_first_new_bom<'a>(ops: &mut [(char, &'a str)]) {
+fn strip_first_new_bom(ops: &mut [(char, &str)]) {
     for (prefix, text) in ops {
         match *prefix {
             '-' => continue,

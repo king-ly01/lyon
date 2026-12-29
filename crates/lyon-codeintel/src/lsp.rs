@@ -736,8 +736,8 @@ async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> i
             continue;
         }
         saw_any_header = true;
-        if let Some((name, val)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length") {
                 let parsed = val.trim().parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
                 })?;
@@ -749,7 +749,6 @@ async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> i
                 }
                 content_length = Some(parsed);
             }
-        }
     }
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
@@ -798,61 +797,53 @@ impl LspClient {
         let handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut diag_gen: u64 = 0;
-            loop {
-                match read_lsp_frame(&mut reader).await {
-                    Ok(Some(msg)) => {
-                        let has_method = msg.get("method").and_then(Value::as_str);
-                        let id_val = msg.get("id");
-                        match (has_method, id_val) {
-                            // Response to our request
-                            (None, Some(id)) => {
-                                if let Some(num) = id.as_u64() {
-                                    if let Some(tx) = pending_bg.lock().await.remove(&num) {
-                                        let _ = tx.send(Ok(msg));
-                                    }
-                                }
-                            }
-                            // Server-to-client notification
-                            (Some(method), None) => {
-                                if method == "textDocument/publishDiagnostics" {
-                                    if let Some(params) = msg.get("params") {
-                                        if let Some(uri) = params.get("uri").and_then(Value::as_str) {
-                                            let parsed = parse_diagnostics_array(
-                                                params.get("diagnostics"),
-                                                Some(uri),
-                                            );
-                                            let version = params
-                                                .get("version")
-                                                .and_then(Value::as_i64)
-                                                .map(|v| v as i32);
-                                            diag_gen = diag_gen.saturating_add(1);
-                                            diag_bg.lock().await.insert(
-                                                uri.to_owned(),
-                                                PublishedDiagnostics {
-                                                    generation: diag_gen,
-                                                    version,
-                                                    diagnostics: parsed,
-                                                },
-                                            );
-                                            notify_bg.notify_waiters();
-                                        }
-                                    }
-                                }
-                            }
-                            // Server-to-client request: reply cleanly so server never deadlocks.
-                            (Some(_method), Some(req_id)) => {
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "result": Value::Null
-                                });
-                                let mut s = stdin_reply.lock().await;
-                                let _ = write_lsp_frame(&mut s, &reply).await;
-                            }
-                            _ => {}
+            while let Ok(Some(msg)) = read_lsp_frame(&mut reader).await {
+                let has_method = msg.get("method").and_then(Value::as_str);
+                let id_val = msg.get("id");
+                match (has_method, id_val) {
+                    // Response to our request
+                    (None, Some(id)) => {
+                        if let Some(num) = id.as_u64()
+                            && let Some(tx) = pending_bg.lock().await.remove(&num)
+                        {
+                            let _ = tx.send(Ok(msg));
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    // Server-to-client notification
+                    (Some(method), None) => {
+                        if method == "textDocument/publishDiagnostics"
+                            && let Some(params) = msg.get("params")
+                            && let Some(uri) = params.get("uri").and_then(Value::as_str)
+                        {
+                            let parsed =
+                                parse_diagnostics_array(params.get("diagnostics"), Some(uri));
+                            let version = params
+                                .get("version")
+                                .and_then(Value::as_i64)
+                                .map(|v| v as i32);
+                            diag_gen = diag_gen.saturating_add(1);
+                            diag_bg.lock().await.insert(
+                                uri.to_owned(),
+                                PublishedDiagnostics {
+                                    generation: diag_gen,
+                                    version,
+                                    diagnostics: parsed,
+                                },
+                            );
+                            notify_bg.notify_waiters();
+                        }
+                    }
+                    // Server-to-client request: reply cleanly so server never deadlocks.
+                    (Some(_method), Some(req_id)) => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": Value::Null
+                        });
+                        let mut s = stdin_reply.lock().await;
+                        let _ = write_lsp_frame(&mut s, &reply).await;
+                    }
+                    _ => {}
                 }
             }
             closed_bg.store(true, Ordering::Release);
@@ -958,7 +949,7 @@ impl LspClient {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("LSP error");
-                    return Err(io::Error::new(io::ErrorKind::Other, message.to_owned()));
+                    return Err(io::Error::other(message.to_owned()));
                 }
                 Ok(resp.get("result").cloned().unwrap_or(Value::Null))
             }
@@ -1060,11 +1051,10 @@ impl LspClient {
         loop {
             match timeout_at(dl, self.diagnostics.lock()).await {
                 Ok(map) => {
-                    if let Some(entry) = map.get(uri) {
-                        if entry.generation > prev_gen && entry.version == Some(expected_version) {
+                    if let Some(entry) = map.get(uri)
+                        && entry.generation > prev_gen && entry.version == Some(expected_version) {
                             return entry.diagnostics.clone();
                         }
-                    }
                 }
                 Err(_) => break,
             }
@@ -1089,11 +1079,10 @@ impl LspClient {
         let _ = self.notify_until("exit", Value::Null, cap(100)).await;
         self.closed.store(true, Ordering::Release);
         let lock_dl = tokio::time::Instant::from_std(cap(50));
-        if let Ok(mut guard) = timeout_at(lock_dl, self.reader_task.lock()).await {
-            if let Some(h) = guard.take() {
+        if let Ok(mut guard) = timeout_at(lock_dl, self.reader_task.lock()).await
+            && let Some(h) = guard.take() {
                 h.abort();
             }
-        }
     }
 }
 
@@ -1223,7 +1212,7 @@ impl ServerSlot {
             Ok(())
         } else {
             self.cleanup_pending = true;
-            Err(io::Error::new(io::ErrorKind::Other, errors.join("; ")))
+            Err(io::Error::other(errors.join("; ")))
         }
     }
 }
@@ -1305,11 +1294,9 @@ impl LspPool {
             let mut guard = slot.lock().await;
             if guard.client.is_some()
                 && now.saturating_duration_since(guard.last_used) >= self.config.idle_timeout
-            {
-                if guard.cleanup(None).await.is_ok() {
+                && guard.cleanup(None).await.is_ok() {
                     reaped += 1;
                 }
-            }
         }
         reaped
     }
@@ -1327,7 +1314,7 @@ impl LspPool {
         if errs.is_empty() {
             Ok(())
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, errs.join("; ")))
+            Err(io::Error::other(errs.join("; ")))
         }
     }
 
@@ -1393,14 +1380,12 @@ impl LspPool {
             slot_arc.lock().await
         };
 
-        if slot.initialized {
-            if let Some(client) = slot.client.as_ref().cloned() {
-                if !client.is_closed() {
+        if slot.initialized
+            && let Some(client) = slot.client.as_ref().cloned()
+                && !client.is_closed() {
                     slot.last_used = Instant::now();
                     return Ok(client);
                 }
-            }
-        }
         // Automatically complete cleanup for any crashed, cancelled-init, or pending-cleanup slot
         // before permitting a fresh spawn — strictly bounded by `timeout_at(dl, ...)` when set!
         if slot.client.is_some() || slot.has_unreaped_process() {
@@ -2158,11 +2143,10 @@ fn parse_hover_markdown(v: &Value) -> Option<String> {
                 if !s.trim().is_empty() {
                     parts.push(s.to_owned());
                 }
-            } else if let Some(s) = item.get("value").and_then(Value::as_str) {
-                if !s.trim().is_empty() {
+            } else if let Some(s) = item.get("value").and_then(Value::as_str)
+                && !s.trim().is_empty() {
                     parts.push(s.to_owned());
                 }
-            }
         }
         if !parts.is_empty() {
             return Some(parts.join("\n\n"));

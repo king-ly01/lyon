@@ -66,11 +66,10 @@ pub struct DagSessionStore {
 
 impl DagSessionStore {
     pub fn open(db_path: &Path) -> io::Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         let conn = Connection::open(db_path).map_err(sql_err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql_err)?;
         conn.pragma_update(None, "synchronous", "FULL").map_err(sql_err)?;
@@ -380,11 +379,10 @@ impl DagSessionStore {
             let parsed: Value = serde_json::from_str(raw_json).unwrap_or_else(|_| json!({}));
             let role = normalize_dag_role(parsed.get("role").and_then(|v| v.as_str()).unwrap_or("user"));
             let content = summarize_message_content(&parsed, raw_json);
-            if let Some(tasks_val) = extract_tasks_from_message(&parsed) {
-                if let Ok(s) = serde_json::to_string(&tasks_val) {
+            if let Some(tasks_val) = extract_tasks_from_message(&parsed)
+                && let Ok(s) = serde_json::to_string(&tasks_val) {
                     latest_tasks = s;
                 }
-            }
             depth += 1;
             let nid = make_node_id(session_id, &format!("legacy_{seq}"), depth);
             let node = DagNode {
@@ -506,11 +504,10 @@ impl DagSessionStore {
                         msg.get("role").and_then(|v| v.as_str()).unwrap_or("user"),
                     );
                     let content = summarize_message_content(msg, &raw_str);
-                    if let Some(t) = extract_tasks_from_message(msg) {
-                        if let Ok(ts) = serde_json::to_string(&t) {
+                    if let Some(t) = extract_tasks_from_message(msg)
+                        && let Ok(ts) = serde_json::to_string(&t) {
                             running_tasks = ts;
                         }
-                    }
                     let node = self.append_node_with_raw(
                         session_id,
                         parent.as_deref(),
@@ -536,11 +533,10 @@ impl DagSessionStore {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let role = normalize_dag_role(msg.get("role").and_then(|v| v.as_str()).unwrap_or("user"));
             let content = summarize_message_content(msg, &raw_str);
-            if let Some(t) = extract_tasks_from_message(msg) {
-                if let Ok(s) = serde_json::to_string(&t) {
+            if let Some(t) = extract_tasks_from_message(msg)
+                && let Ok(s) = serde_json::to_string(&t) {
                     running_tasks = s;
                 }
-            }
             let _ = self.append_node_with_raw(
                 session_id,
                 None,
@@ -558,6 +554,7 @@ impl DagSessionStore {
 
     /// Appends a new turn node under the active branch (or explicit `parent_id`),
     /// returning the contract-validated `DagNode`.
+    #[allow(clippy::too_many_arguments)]
     pub fn append_node(
         &self,
         session_id: &str,
@@ -581,6 +578,7 @@ impl DagSessionStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn append_node_with_raw(
         &self,
         session_id: &str,
@@ -974,8 +972,8 @@ impl DagSessionStore {
             ));
         }
 
-        if let Some(expected_ref) = req.expected_snapshot_ref.as_deref() {
-            if target.snapshot_ref != expected_ref {
+        if let Some(expected_ref) = req.expected_snapshot_ref.as_deref()
+            && target.snapshot_ref != expected_ref {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -984,7 +982,6 @@ impl DagSessionStore {
                     ),
                 ));
             }
-        }
 
         let lca_id = find_lca_tx(&tx, session_id, &target.node_id, &source.node_id)?;
         let lca = load_node_tx(&tx, session_id, &lca_id)?.ok_or_else(|| {
@@ -1132,8 +1129,8 @@ impl DagSessionStore {
         let target = load_node_tx(&tx, session_id, &req.target_node)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "target_node not found")
         })?;
-        if let Some(expected_ref) = req.expected_snapshot_ref.as_deref() {
-            if target.snapshot_ref != expected_ref {
+        if let Some(expected_ref) = req.expected_snapshot_ref.as_deref()
+            && target.snapshot_ref != expected_ref {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -1142,7 +1139,6 @@ impl DagSessionStore {
                     ),
                 ));
             }
-        }
 
         let merged_snap = match req.strategy.as_str() {
             "ours" => target.snapshot_ref.clone(),
@@ -1386,8 +1382,8 @@ impl DagSessionStore {
                     format!("target node {} not found", req.target_node),
                 );
             };
-            if let Some(expected) = req.expected_current_node.as_deref() {
-                if cur_id != expected {
+            if let Some(expected) = req.expected_current_node.as_deref()
+                && cur_id != expected {
                     return validated_failed_rewind(
                         &req.target_node,
                         started,
@@ -1396,7 +1392,6 @@ impl DagSessionStore {
                         ),
                     );
                 }
-            }
             let cur_depth: u32 = conn
                 .query_row(
                     "SELECT depth FROM dag_nodes WHERE session_id = ?1 AND node_id = ?2",
@@ -1578,8 +1573,7 @@ impl DagSessionStore {
             )
             .map_err(sql_err)?;
             if inject_db_fault {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     "injected SQLite commit failure before tx.commit()",
                 ));
             }
@@ -1588,8 +1582,8 @@ impl DagSessionStore {
         })();
 
         if let Err(db_err) = db_res {
-            if let Some(prepared) = prepared_opt {
-                if let Err(rb_err) = prepared.abort_and_rollback() {
+            if let Some(prepared) = prepared_opt
+                && let Err(rb_err) = prepared.abort_and_rollback() {
                     return validated_failed_rewind(
                         &req.target_node,
                         started,
@@ -1598,7 +1592,6 @@ impl DagSessionStore {
                         ),
                     );
                 }
-            }
             drop(metadata_only_lock);
             return validated_failed_rewind(
                 &req.target_node,
@@ -1703,8 +1696,8 @@ fn three_way_merge_manifests(
             ));
         };
 
-        if let Some(st) = chosen {
-            if !st.deleted {
+        if let Some(st) = chosen
+            && !st.deleted {
                 merged_modes.insert(path.clone(), st.mode);
                 merged_files.push(CasFile {
                     path,
@@ -1713,7 +1706,6 @@ fn three_way_merge_manifests(
                     deleted: Some(false),
                 });
             }
-        }
     }
 
     Ok((merged_files, merged_modes))
@@ -1817,11 +1809,10 @@ fn normalize_dag_role(role: &str) -> &'static str {
 }
 
 fn summarize_message_content(parsed: &Value, fallback_raw: &str) -> String {
-    if let Some(s) = parsed.get("content").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
+    if let Some(s) = parsed.get("content").and_then(|v| v.as_str())
+        && !s.is_empty() {
             return s.to_owned();
         }
-    }
     if let Some(arr) = parsed.get("content").and_then(|v| v.as_array()) {
         let joined: String = arr
             .iter()
@@ -1832,8 +1823,8 @@ fn summarize_message_content(parsed: &Value, fallback_raw: &str) -> String {
             return joined;
         }
     }
-    if let Some(calls) = parsed.get("tool_calls").and_then(|v| v.as_array()) {
-        if !calls.is_empty() {
+    if let Some(calls) = parsed.get("tool_calls").and_then(|v| v.as_array())
+        && !calls.is_empty() {
             let names: Vec<&str> = calls
                 .iter()
                 .filter_map(|c| c.pointer("/function/name").and_then(|v| v.as_str()))
@@ -1842,22 +1833,18 @@ fn summarize_message_content(parsed: &Value, fallback_raw: &str) -> String {
                 return format!("[tool_calls: {}]", names.join(", "));
             }
         }
-    }
     fallback_raw.to_owned()
 }
 
 fn extract_tasks_from_message(parsed: &Value) -> Option<Value> {
     let calls = parsed.get("tool_calls")?.as_array()?;
     for c in calls {
-        if c.pointer("/function/name").and_then(|v| v.as_str()) == Some("update_tasks") {
-            if let Some(args_s) = c.pointer("/function/arguments").and_then(|v| v.as_str()) {
-                if let Ok(args_v) = serde_json::from_str::<Value>(args_s) {
-                    if let Some(tasks) = args_v.get("tasks") {
+        if c.pointer("/function/name").and_then(|v| v.as_str()) == Some("update_tasks")
+            && let Some(args_s) = c.pointer("/function/arguments").and_then(|v| v.as_str())
+                && let Ok(args_v) = serde_json::from_str::<Value>(args_s)
+                    && let Some(tasks) = args_v.get("tasks") {
                         return Some(tasks.clone());
                     }
-                }
-            }
-        }
     }
     None
 }
@@ -2043,5 +2030,5 @@ fn load_node_conn(
 }
 
 fn sql_err(e: rusqlite::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("sqlite error: {e}"))
+    io::Error::other(format!("sqlite error: {e}"))
 }

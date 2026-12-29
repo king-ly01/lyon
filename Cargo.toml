@@ -34,10 +34,17 @@ lyon-core = { path = "crates/lyon-core" }
 lyon-tui = { path = "crates/lyon-tui" }
 lyon-server = { path = "crates/lyon-server" }
 lyon-desktop-client = { path = "crates/lyon-desktop-client" }
-lyon-codeintel = { path = "crates/lyon-codeintel" }
-lyon-memory = { path = "crates/lyon-memory" }
-lyon-compiler = { path = "crates/lyon-compiler" }
-lyon-p5 = { path = "crates/lyon-p5" }
+lyon-codeintel = { path = "crates/lyon-codeintel", optional = true }
+lyon-memory = { path = "crates/lyon-memory", optional = true }
+lyon-compiler = { path = "crates/lyon-compiler", optional = true }
+lyon-p5 = { path = "crates/lyon-p5", optional = true }
+
+[features]
+default = ["codeintel", "memory", "compiler", "p5"]
+codeintel = ["dep:lyon-codeintel"]
+memory = ["dep:lyon-memory"]
+compiler = ["dep:lyon-compiler"]
+p5 = ["dep:lyon-p5"]
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.
@@ -61,6 +68,10 @@ members = [
     "crates/lyon-tui",
     "crates/lyon-server",
     "crates/lyon-desktop-client",
+    "crates/lyon-codeintel",
+    "crates/lyon-memory",
+    "crates/lyon-compiler",
+    "crates/lyon-p5",
 ]
 resolver = "2"
 

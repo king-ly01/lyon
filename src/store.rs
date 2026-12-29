@@ -117,6 +117,7 @@ pub struct Store {
     /// project memory are reached: by name below this directory, never through a link.
     dirfd: Arc<Dir>,
     directory: Arc<PathBuf>,
+    #[cfg_attr(not(all(feature = "compiler", feature = "memory")), allow(dead_code))]
     db_path: Arc<PathBuf>,
     memory_name: Arc<std::ffi::OsString>,
 }
@@ -294,6 +295,7 @@ impl Store {
 
     /// Writes one reserved/dispatched/settled/refunded snapshot. Only version 1 row
     /// layouts are accepted; an unknown version is refused rather than misread.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_turn_budget(
         &self,
         session: &str,
@@ -401,6 +403,7 @@ impl Store {
     }
 
     /// The canonical SQLite file path for single-DB co-located DAG + session storage.
+    #[cfg_attr(not(all(feature = "compiler", feature = "memory")), allow(dead_code))]
     pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -939,6 +942,7 @@ impl Store {
     }
 
     /// Synchronously snapshots all raw JSON message rows for `id` (preserving all fields).
+    #[cfg_attr(not(all(feature = "compiler", feature = "memory")), allow(dead_code))]
     pub(crate) fn snapshot_session_messages(&self, id: &str) -> Result<Vec<Value>> {
         let db = self.db.lock().map_err(|_| "store mutex poisoned")?;
         require_session(&db, id, &self.cwd)?;
@@ -958,6 +962,7 @@ impl Store {
     /// `ATTACH DATABASE` transaction (e.g. Phase 4 unified atomic `/rewind`) commits
     /// DAG + `sessions.db` messages/tasks atomically with zero concurrent Store writer races.
     /// Clears stale temp `redo` rows for `session_id` only if `f` succeeds.
+    #[cfg_attr(not(all(feature = "compiler", feature = "memory")), allow(dead_code))]
     pub(crate) fn with_locked_db_path<T>(
         &self,
         session_id: &str,
@@ -1436,17 +1441,16 @@ fn rename_unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
     if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
         return unsupported(errno.raw_os_error());
     }
-    if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        if let Some(code) = io.raw_os_error() {
+    if let Some(io) = error.downcast_ref::<std::io::Error>()
+        && let Some(code) = io.raw_os_error() {
             return unsupported(code);
         }
-    }
     // A boxed errno travels as `io::Error`'s custom payload (`From<Errno>`), which is
     // reached through `get_ref`, not `source()`.
     if let Some(io) = error.downcast_ref::<std::io::Error>()
         && let Some(inner) = io.get_ref()
     {
-        return errno_code(&*inner).is_some_and(unsupported);
+        return errno_code(inner).is_some_and(unsupported);
     }
     let mut source = error.source();
     while let Some(inner) = source {
@@ -1495,7 +1499,7 @@ mod tests {
             assert!(rename_unsupported(&*boxed), "{errno:?}");
             // A wrapper around the raw errno is read through its source chain.
             let wrapped: Box<dyn std::error::Error + Send + Sync> =
-                Box::new(std::io::Error::new(std::io::ErrorKind::Other, boxed));
+                Box::new(std::io::Error::other(boxed));
             assert!(rename_unsupported(&*wrapped), "{errno:?}");
             // An `io::Error` carrying the raw code (what the libc backend produces) too.
             let raw: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::from_raw_os_error(errno.raw_os_error()));

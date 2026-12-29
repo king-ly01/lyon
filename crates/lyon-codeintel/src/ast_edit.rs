@@ -126,8 +126,8 @@ pub fn apply_ast_edit(workspace_root: &Path, spec: &AstEditSpec) -> io::Result<(
     let (start, end) = lsp_range_to_byte_span(&original, &spec.range)?;
     let selected = &original[start..end];
 
-    if let Some(expected) = &spec.expected_text {
-        if selected != expected {
+    if let Some(expected) = &spec.expected_text
+        && selected != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -140,7 +140,6 @@ pub fn apply_ast_edit(workspace_root: &Path, spec: &AstEditSpec) -> io::Result<(
                 ),
             ));
         }
-    }
 
     let lang = SourceLang::from_path(&target_path).unwrap_or(SourceLang::Rust);
     let (updated, replacements) = match spec.op.as_str() {

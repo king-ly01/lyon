@@ -151,7 +151,7 @@ fn sm_12_attached_cancel_cycle_clear_goal() {
         assert!(subscribed, "the attached client's event stream is live before the cancel");
     }
     let mut running = f.running.take();
-    cancel_turn(&mut out, &mut f.chat, &mut running, &mut reply, &mut state, &mut peer, true).unwrap();
+    cancel_turn(&mut out, &f.chat, &mut running, &mut reply, &mut state, &mut peer, true).unwrap();
     assert!(running.is_none(), "the turn is cancelled");
     assert!(!state.turn_active && state.task_steps.is_empty() && state.checklist.is_empty());
     assert!(state.approval.is_none() && state.question.is_none(), "dialogs end with the turn");
@@ -243,7 +243,7 @@ fn bzr_new_g1_1_cross_turn_thinking_header() {
         out.expanded = false;
         out.width = 100;
         let mut reply = Reply::default();
-        let text = run_turn(&mut reply, &mut out, &first[..]);
+        let text = run_turn(&mut reply, &mut out, first);
         assert_eq!(text.matches("tokens").count(), 1, "turn 1 {first:?}: {text:?}");
         let text = run_turn(&mut reply, &mut out, &["think", "thought", "delta"][..]);
         assert_eq!(text.matches("tokens").count(), 1, "turn 2 after {first:?}: {text:?}");
@@ -5786,8 +5786,7 @@ fn moving_the_highlight_ends_the_grace_of_an_ordinary_card_only() {
 fn a_panel_under_the_card_withholds_the_escalating_keys_only() {
     use crate::engine::Decision;
     for allow_session in [false, true] {
-        let mut s = State::default();
-        s.picker = Some(Picker::languages(crate::i18n::Lang::ZhCn));
+        let mut s = State { picker: Some(Picker::languages(crate::i18n::Lang::ZhCn)), ..Default::default() };
         s.open_approval(pending(SandboxChoice::Required { allow_session }));
         s.approval_opened_at = None;
         assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
@@ -5798,8 +5797,7 @@ fn a_panel_under_the_card_withholds_the_escalating_keys_only() {
         s.approval_selected = usize::from(allow_session) + 1;
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
     }
-    let mut s = State::default();
-    s.picker = Some(Picker::languages(crate::i18n::Lang::ZhCn));
+    let mut s = State { picker: Some(Picker::languages(crate::i18n::Lang::ZhCn)), ..Default::default() };
     s.open_approval(crate::engine::Approval {
         rule: Some("shell(git push)".into()),
         ..pending(SandboxChoice::Optional)
@@ -6573,7 +6571,7 @@ fn fs_p2_g1_c01_sub_input_grapheme_edits() {
     key(&mut state, KeyCode::Delete);
     assert_eq!(&*state.connect.as_ref().unwrap().field.text, &format!("{ZWJ}{VS16}"));
     key(&mut state, KeyCode::End);
-    for expected in [format!("{ZWJ}"), String::new()] {
+    for expected in [ZWJ.to_string(), String::new()] {
         key(&mut state, KeyCode::Backspace);
         assert_eq!(state.connect.as_ref().unwrap().field.text, expected);
     }
@@ -6615,7 +6613,7 @@ fn fs_p2_g1_c01_sub_input_grapheme_edits() {
             }
             assert_eq!(query(state), "", "{text:?} cleared");
             // Left/Right/Delete leave these inputs and their cursor alone.
-            state.insert(&format!("{ZWJ}"));
+            state.insert(ZWJ);
             key(state, KeyCode::Left);
             key(state, KeyCode::Right);
             key(state, KeyCode::Delete);

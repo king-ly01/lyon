@@ -106,10 +106,10 @@ fn p5_duplex_golden_conformance_three_providers_and_system1_reflex_under_15ms() 
         logical_w: None,
         logical_h: None,
     };
-    let f1 = vis.try_emit("ses_1", 1, &[rect.clone()], 1000).unwrap();
+    let f1 = vis.try_emit("ses_1", 1, std::slice::from_ref(&rect), 1000).unwrap();
     assert!(f1.is_some());
     // Within 250ms interval at 4 FPS -> rate limited & dropped
-    assert!(vis.try_emit("ses_1", 2, &[rect.clone()], 1100).unwrap().is_none());
+    assert!(vis.try_emit("ses_1", 2, std::slice::from_ref(&rect), 1100).unwrap().is_none());
     assert_eq!(vis.dropped_frames(), 1);
     // After 250ms -> emitted
     assert!(vis.try_emit("ses_1", 3, &[rect], 1260).unwrap().is_some());

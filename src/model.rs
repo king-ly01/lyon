@@ -447,9 +447,8 @@ impl fmt::Display for FinalFailure {
 impl std::error::Error for FinalFailure {}
 
 pub(crate) fn switchable_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<Switch> {
-    if let Some(failure) = error.downcast_ref::<FinalFailure>() {
-        if !failure.retryable { return None; }
-    }
+    if let Some(failure) = error.downcast_ref::<FinalFailure>()
+        && !failure.retryable { return None; }
     switchable(&error.to_string())
 }
 
@@ -785,7 +784,7 @@ impl Model {
         require_tls(&root, endpoint_authenticated(api, key.is_some()))?;
         if api.requires_key() && key.is_none() { return Err(MISSING_CREDENTIAL.into()); }
         let mut url = wire::models_route(api, &root).ok_or_else(|| wire::UNSUPPORTED_LIST.to_owned())?;
-        let route = wire::route(api, &root, "models", &options, key.as_deref())?;
+        let route = wire::route(api, &root, "models", &options, key)?;
         let client = build_client(&url, endpoint_authenticated(api, key.is_some()), no_proxy, LIST_TIMEOUT)?;
         let mut ids: Vec<String> = Vec::new();
         let mut total = 0usize;
@@ -1387,6 +1386,7 @@ impl Model {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_response_inner(
         &self,
         response: Response,

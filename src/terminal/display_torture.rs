@@ -1612,7 +1612,7 @@ fn terminal53_voice_external_route_validation() -> Result<()> {
     std::fs::create_dir_all(config.parent().unwrap())?;
     let write_profiles = |profiles: serde_json::Value, default: &str| -> Result<()> {
         let body = serde_json::json!({"default": default, "profiles": profiles});
-        std::fs::write(&config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&body)?)?;
+        std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&body)?)?;
         Ok(())
     };
     let work = serde_json::json!({"base_url": "http://127.0.0.1:9/v1", "model": "gpt-4o-transcribe"});
@@ -3042,9 +3042,9 @@ fn terminal_voice_capture_keys_precedence_and_cancelled_stt_no_dispatch() -> Res
     // Active capture/STT consumes repeated recording shortcuts (Press, Repeat and
     // Release) before any dialog or editor dispatch.
     for key in [
-        f8.clone(),
+        f8,
         KeyEvent::new_with_kind(KeyCode::F(8), KeyModifiers::NONE, KeyEventKind::Repeat),
-        alt_v.clone(),
+        alt_v,
         KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::ALT, KeyEventKind::Repeat),
         KeyEvent::new_with_kind(KeyCode::F(8), KeyModifiers::NONE, KeyEventKind::Release),
     ] {
@@ -3075,7 +3075,7 @@ fn terminal_voice_capture_keys_precedence_and_cancelled_stt_no_dispatch() -> Res
     state.picker = Some(picker);
     state.selected = 1;
     assert!(!voice_esc_cancels(&state, true, &esc));
-    assert!(matches!(state.key(esc.clone()), Action::None));
+    assert!(matches!(state.key(esc), Action::None));
     assert!(state.picker.is_none());
     assert!(stt.is_some() && !stt.as_ref().unwrap().is_finished());
     // Without a dialog, Esc aborts STT; the taken handle cannot dispatch a transcript.

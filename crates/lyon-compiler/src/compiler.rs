@@ -330,11 +330,10 @@ impl LocalSkillStore {
                 continue;
             }
             let raw = std::fs::read(&path)?;
-            if let Ok(skill) = serde_json::from_slice::<CompiledSkill>(&raw) {
-                if validate_mh::skill(&skill).is_ok() {
+            if let Ok(skill) = serde_json::from_slice::<CompiledSkill>(&raw)
+                && validate_mh::skill(&skill).is_ok() {
                     out.push(skill);
                 }
-            }
         }
         out.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
         Ok(out)

@@ -712,7 +712,8 @@ fn localized_pickers_preserve_raw_titles_and_keys() {
         let langs = Picker::voice_languages("auto");
         assert_eq!(langs.items[0].key, "auto");
         if !matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw) {
-            for menu in [langs] {
+            {
+                let menu = langs;
                 let Pick::Setting(_, title) = menu.kind else { panic!() };
                 assert_ne!(crate::i18n::text(title), title);
                 assert!(!menu.subtitle.contains("自动"));

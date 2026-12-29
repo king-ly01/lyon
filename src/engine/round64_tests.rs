@@ -43,10 +43,9 @@ fn r64_interactive_engine(fixture: &Fixture, root: &std::path::Path, tx: mpsc::S
         }))
 }
 
-/// `global_auto` reads `~/.config/lyon-rust/auto-approve` at every authorization; a developer
-/// machine with it `on` would turn each `Ask` into a silent grant. Rerun the test in a
-/// child process whose config root is the fixture, as the `global_auto` tests do.
-
+// `global_auto` reads `~/.config/lyon-rust/auto-approve` at every authorization; a developer
+// machine with it `on` would turn each `Ask` into a silent grant. Rerun the test in a
+// child process whose config root is the fixture, as the `global_auto` tests do.
 fn r64_spawn_crash_worker(
     fixture: &Fixture,
     root: &std::path::Path,

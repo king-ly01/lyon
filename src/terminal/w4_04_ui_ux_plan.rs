@@ -35,16 +35,17 @@ fn final_frame(raw: &str, columns: usize, rows: usize) -> Vec<String> {
                         'C' => col = (col + params.parse::<usize>().unwrap_or(1).max(1)).min(columns),
                         'D' => col = col.saturating_sub(params.parse::<usize>().unwrap_or(1).max(1)),
                         'J' if params.is_empty() || params == "0" => {
-                            for r in row..rows {
-                                for c in col..columns {
-                                    screen[r][c].clear();
+                            for (offset, line) in screen[row..rows].iter_mut().enumerate() {
+                                let start = if offset == 0 { col } else { 0 };
+                                for cell in line[start..columns].iter_mut() {
+                                    cell.clear();
                                 }
-                                col = 0;
                             }
+                            col = 0;
                         }
                         'K' if params.is_empty() || matches!(params.as_str(), "0" | "2") => {
-                            for c in col..columns {
-                                screen[row][c].clear();
+                            for cell in screen[row][col..columns].iter_mut() {
+                                cell.clear();
                             }
                         }
                         'r' => {
@@ -228,8 +229,7 @@ fn pinned_overlay_shrink_replays_bounded_visible_region_and_keeps_review() {
     inline_out.width = usize::from(columns);
     inline_out.rows = rows;
     inline_out.append("history alpha\nhistory omega\n").unwrap();
-    let mut inline_state = State::default();
-    inline_state.draft = "word ".repeat(80);
+    let mut inline_state = State { draft: "word ".repeat(80), ..Default::default() };
     draw_input_at(&mut inline_out, &mut inline_state, columns, rows).unwrap();
     inline_state.draft = "short".into();
     inline_out.writer.clear();
@@ -245,10 +245,8 @@ fn pinned_overlay_shrink_replays_bounded_visible_region_and_keeps_review() {
     out.width = usize::from(columns);
     out.rows = rows;
     out.append("history alpha\nhistory omega\n").unwrap();
-    let mut state = State::default();
-
     // Wrapped draft growth followed by shrink reclaims the extra prompt rows.
-    state.draft = "word ".repeat(80);
+    let mut state = State { draft: "word ".repeat(80), ..Default::default() };
     draw_input_at(&mut out, &mut state, columns, rows).unwrap();
     assert!(state.menu_rows > 2, "long draft should wrap: {}", state.menu_rows);
     state.draft = "short".into();
@@ -366,8 +364,7 @@ fn ui13_dock_renders_in_all_12_languages_without_overflow() {
         covered.insert(lang.code());
         for width in [20usize, 40, 80] {
             for color in [true, false] {
-                let mut state = State::default();
-                state.turn_active = true;
+                let mut state = State { turn_active: true, ..Default::default() };
                 state.status = crate::t!("思考中").to_owned();
                 state.task_progress(&Update::TasksUpdated {
                     tasks: vec![
@@ -464,11 +461,11 @@ fn ui13_dock_final_frame_geometry_holds_in_all_12_languages() {
 /// accepting any unrelated filesystem error.
 #[test]
 fn ui07_mcp_read_fails_closed_on_relative_path_with_exact_message() {
-    let err = crate::mcp::read(Path::new("mcp.json")).err().expect("relative path must be rejected").to_string();
+    let err = crate::mcp::read(Path::new("mcp.json")).expect_err("relative path must be rejected").to_string();
     assert_eq!(err, "MCP configuration path must be absolute");
-    let err = crate::mcp::read(Path::new("")).err().expect("empty path must be rejected").to_string();
+    let err = crate::mcp::read(Path::new("")).expect_err("empty path must be rejected").to_string();
     assert_eq!(err, "MCP configuration path must be absolute");
-    let err = crate::mcp::read(Path::new("../mcp.json")).err().expect("parent-relative path must be rejected").to_string();
+    let err = crate::mcp::read(Path::new("../mcp.json")).expect_err("parent-relative path must be rejected").to_string();
     assert_eq!(err, "MCP configuration path must be absolute");
 }
 
@@ -634,11 +631,13 @@ fn production_voice_key_handler_covers_enter_esc_shortcuts_and_modal_precedence(
     assert!(gate.accepts(next_token));
 
     // Open approval/update modal owns Enter/Esc; the capture stays untouched.
-    let mut modal = State::default();
-    modal.update = StartupUpdate::Prompt {
+    let mut modal = State {
+        update: StartupUpdate::Prompt {
         notice: crate::update::UpdateNotice { latest_version: "9.9.9".into(), recommended: false, notes: String::new() },
         selected: 0,
         page: 0,
+        },
+        ..Default::default()
     };
     let mut active = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Ok(vec![1]) };
     for key in [enter, esc] {
@@ -649,8 +648,7 @@ fn production_voice_key_handler_covers_enter_esc_shortcuts_and_modal_precedence(
 
     // Finish errors cancel the token and restore the draft.
     let mut failing = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Err("mic failed".into()) };
-    let mut error_state = State::default();
-    error_state.draft = "partial".into();
+    let mut error_state = State { draft: "partial".into(), ..Default::default() };
     let mut error_base = Some("base".to_owned());
     let old_token = gate.issue();
     let outcome = handle_voice_key_event(&mut error_state, &enter, &mut failing, false, &mut error_base, &mut gate);

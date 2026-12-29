@@ -1308,7 +1308,7 @@ async fn native_listings_page_with_their_own_headers_and_filter_a_reflected_key(
     let (ids, scope) = Model::discover_with(
         Api::Anthropic,
         &format!("{}/v1", mock.base),
-        Some("sk-ant-fixture".into()),
+        Some("sk-ant-fixture"),
         true,
         &options,
     )
@@ -1352,7 +1352,7 @@ async fn native_listings_page_with_their_own_headers_and_filter_a_reflected_key(
     let (ids, scope) = Model::discover_with(
         Api::Gemini,
         &format!("{}/v1beta", mock.base),
-        Some("AIza-fixture-0123456789".into()),
+        Some("AIza-fixture-0123456789"),
         true,
         &options,
     )
@@ -1408,7 +1408,7 @@ async fn native_listings_page_with_their_own_headers_and_filter_a_reflected_key(
             region: Some("us-east-1".into()),
             ..Default::default()
         };
-        let error = Model::discover_with(api, &mock.base, Some("k-fixture".into()), true, &options)
+        let error = Model::discover_with(api, &mock.base, Some("k-fixture"), true, &options)
             .await
             .unwrap_err()
             .to_string();

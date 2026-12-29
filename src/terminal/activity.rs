@@ -92,27 +92,15 @@ pub(super) fn strip_shell_boilerplate(raw: &str) -> String {
         let next = if lower.starts_with("set ") {
             if let Some(idx) = trimmed.find(';') {
                 Some(&trimmed[idx + 1..])
-            } else if let Some(idx) = trimmed.find("&&") {
-                Some(&trimmed[idx + 2..])
-            } else {
-                None
-            }
+            } else { trimmed.find("&&").map(|idx| &trimmed[idx + 2..]) }
         } else if lower.starts_with("cd ") {
             if let Some(idx) = trimmed.find("&&") {
                 Some(&trimmed[idx + 2..])
-            } else if let Some(idx) = trimmed.find(';') {
-                Some(&trimmed[idx + 1..])
-            } else {
-                None
-            }
+            } else { trimmed.find(';').map(|idx| &trimmed[idx + 1..]) }
         } else if lower.starts_with("export ") {
             if let Some(idx) = trimmed.find(';') {
                 Some(&trimmed[idx + 1..])
-            } else if let Some(idx) = trimmed.find("&&") {
-                Some(&trimmed[idx + 2..])
-            } else {
-                None
-            }
+            } else { trimmed.find("&&").map(|idx| &trimmed[idx + 2..]) }
         } else {
             None
         };

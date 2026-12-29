@@ -90,7 +90,7 @@ impl KvCachePrefixGuard {
         let canonical = canonical_json(&canonical);
         let prefix_hash = sha256_hex(canonical.as_bytes());
         Self {
-            system_prompt: system_prompt.into(),
+            system_prompt,
             tool_schemas: tools,
             model,
             prefix_hash,

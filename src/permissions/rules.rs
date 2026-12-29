@@ -1633,6 +1633,7 @@ mod tests {
         Call::new(name, &args, target(name, &args))
     }
 
+    #[allow(clippy::type_complexity)]
     fn files(
         global: &[(&str, &[&str])],
         project: Option<(&[(&str, &[&str])], bool)>,
@@ -1655,6 +1656,7 @@ mod tests {
             .collect()
     }
 
+    #[allow(clippy::type_complexity)]
     fn level(
         command: &str,
         global: &[(&str, &[&str])],

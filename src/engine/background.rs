@@ -423,7 +423,7 @@ impl Tasks {
         let mut pending = Vec::new();
         let mut finished = Vec::new();
         for (id, state, _) in &running {
-            let state = lock(&state);
+            let state = lock(state);
             if !state.settled {
                 pending.push(id);
             } else if all || finished.is_empty() {
@@ -860,7 +860,7 @@ impl Task {
 async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
     let mut buf = [0; 4096];
     while let Ok(n @ 1..) = pipe.read(&mut buf).await {
-        let mut state = lock(&state);
+        let mut state = lock(state);
         let mut discard = (state.output.len() + n).saturating_sub(OUTPUT);
         state.truncated |= discard > 0;
         if discard > 0 {

@@ -330,8 +330,7 @@ mod tests {
 
     #[test]
     fn board_header_counts_partial_as_failed() {
-        let mut b = Board::default();
-        b.open = true;
+        let mut b = Board { open: true, ..Default::default() };
         b.update(vec![crate::engine::Snapshot {
             id: 1,
             role: "qa".into(),

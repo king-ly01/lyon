@@ -477,12 +477,11 @@ fn gather(root: &Tools, prompt: &str, files: &[String]) -> Gathered {
         if !seen.insert(path.clone()) {
             continue;
         }
-        if let Ok(Attached::Text(text)) = attach(root, &path) {
-            if text.len() <= BARE_ATTACHMENT_LIMIT {
+        if let Ok(Attached::Text(text)) = attach(root, &path)
+            && text.len() <= BARE_ATTACHMENT_LIMIT {
                 attached.push((path, Attached::Text(text), false));
                 bare_count += 1;
             }
-        }
     }
     (attached, skipped)
 }
@@ -1552,6 +1551,7 @@ pub(crate) fn read_image(root: &Tools, path: &str) -> Result<Option<(&'static st
     Ok(read_image_details(root, path)?.map(|(mime, data, _)| (mime, data)))
 }
 
+#[allow(clippy::type_complexity)]
 pub(crate) fn read_image_details(
     root: &Tools,
     path: &str,

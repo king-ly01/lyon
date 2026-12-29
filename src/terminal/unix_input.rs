@@ -311,7 +311,7 @@ impl Decoder {
                         break;
                     }
                     let b = self.buf[2];
-                    if b < 0x20 || b >= 0x7f {
+                    if !(0x20..0x7f).contains(&b) {
                         self.buf.drain(..2);
                         continue;
                     }
@@ -483,21 +483,13 @@ fn normal_ascii(byte: u8, extra: KeyModifiers) -> Option<Event> {
     Some(press(KeyCode::Char(c), modifiers))
 }
 
+#[derive(Default)]
 pub(super) struct Input {
     decoder: Decoder,
     size: Option<(u16, u16)>,
     last_input: Option<Instant>,
 }
 
-impl Default for Input {
-    fn default() -> Self {
-        Self {
-            decoder: Decoder::default(),
-            size: None,
-            last_input: None,
-        }
-    }
-}
 
 impl Input {
     pub(super) fn guard(&mut self, _guarded: bool) {}
