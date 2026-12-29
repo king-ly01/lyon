@@ -280,7 +280,6 @@ pub fn open_absolute_dir(path: &Path) -> Result<Dir> {
     descend(root, &parts, false)
 }
 
-#[cfg(target_os = "linux")]
 pub fn create_absolute_dir(path: &Path) -> Result<Dir> {
     let (root, parts) = root_and_parts(path)?;
     descend(root, &parts, true)
