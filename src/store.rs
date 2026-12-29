@@ -121,7 +121,7 @@ fn checked(db: &Connection) -> Result<()> {
     let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let mut stmt = db.prepare(
-        "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name != 'session_prompts' AND name NOT LIKE 'dag_%' ORDER BY name",
+        "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name != 'session_prompts' AND name NOT LIKE 'dag_%' AND name != 'turn_budget' ORDER BY name",
     )?;
     let objects = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -136,7 +136,7 @@ fn checked(db: &Connection) -> Result<()> {
             .collect::<String>()
     };
     if app != APPLICATION_ID
-        || version != 1
+        || !matches!(version, 1 | 2)
         || objects.len() != expected.len()
         || objects
             .iter()
