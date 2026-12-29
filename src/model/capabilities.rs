@@ -202,31 +202,73 @@ impl EffortSpec {
     }
 }
 
-static LEARNED_EFFORTS: LazyLock<RwLock<HashMap<(Api, String, String), EffortSpec>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
-
-fn cache_key(api: Api, origin: &str, model_id: &str) -> (Api, String, String) {
-    (api, origin.trim().to_ascii_lowercase(), model_id.trim().to_ascii_lowercase())
+struct LearnedEffort {
+    spec: EffortSpec,
+    expires: std::time::SystemTime,
 }
 
-fn record_learned_effort(api: Api, origin: &str, model_id: &str, spec: EffortSpec) {
+/// A learned downgrade expires so a provider that later enables a higher effort is
+/// reprobed instead of being pinned to an old refusal forever.
+pub(crate) const LEARNED_EFFORT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+static LEARNED_EFFORTS: LazyLock<RwLock<HashMap<(Api, String, String, String), LearnedEffort>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn normalize_scope(origin: &str) -> String {
+    let origin = origin.trim();
+    if let Some((scheme, rest)) = origin.split_once("://") {
+        let split = rest.find('/').unwrap_or(rest.len());
+        let path = rest[split..].trim_end_matches('/');
+        return format!("{}://{}{}", scheme.to_ascii_lowercase(), rest[..split].to_ascii_lowercase(), path);
+    }
+    if let Some((host, path)) = origin.split_once('/') {
+        return format!("{}/{}", host.to_ascii_lowercase(), path);
+    }
+    origin.to_ascii_lowercase()
+}
+
+fn cache_key(api: Api, origin: &str, model_id: &str, account: &str) -> (Api, String, String, String) {
+    (api, normalize_scope(origin), model_id.trim().to_owned(), account.to_owned())
+}
+
+/// Records a validated downgrade for one endpoint, model and credential account.
+pub(crate) fn record_learned_effort(api: Api, origin: &str, model_id: &str, account: &str, spec: EffortSpec) {
+    record_learned_effort_for(api, origin, model_id, account, spec, LEARNED_EFFORT_TTL);
+}
+
+pub(crate) fn record_learned_effort_for(
+    api: Api,
+    origin: &str,
+    model_id: &str,
+    account: &str,
+    spec: EffortSpec,
+    ttl: std::time::Duration,
+) {
     if origin.is_empty() || model_id.is_empty() {
         return;
     }
     if let Ok(mut guard) = LEARNED_EFFORTS.write() {
-        guard.insert(cache_key(api, origin, model_id), spec);
+        let expires = std::time::SystemTime::now() + ttl;
+        guard.insert(cache_key(api, origin, model_id, account), LearnedEffort { spec, expires });
     }
 }
 
-fn get_learned_effort(api: Api, origin: &str, model_id: &str) -> Option<EffortSpec> {
-    LEARNED_EFFORTS
-        .read()
-        .ok()
-        .and_then(|guard| guard.get(&cache_key(api, origin, model_id)).cloned())
+fn get_learned_effort(api: Api, origin: &str, model_id: &str, account: &str) -> Option<EffortSpec> {
+    let key = cache_key(api, origin, model_id, account);
+    let guard = LEARNED_EFFORTS.read().ok()?;
+    let entry = guard.get(&key)?;
+    if std::time::SystemTime::now() >= entry.expires {
+        drop(guard);
+        if let Ok(mut guard) = LEARNED_EFFORTS.write() {
+            guard.remove(&key);
+        }
+        return None;
+    }
+    Some(entry.spec.clone())
 }
 
 /// Layer 3: Learns a model's real supported effort levels from an upstream HTTP 400 error.
-pub(crate) fn learn_effort_from_400(api: Api, origin: &str, model_id: &str, err_text: &str) -> Option<EffortSpec> {
+pub(crate) fn learn_effort_from_400(_api: Api, _origin: &str, _model_id: &str, err_text: &str) -> Option<EffortSpec> {
     let lower = err_text.to_ascii_lowercase();
     let mentions_effort = lower.contains("reasoning_effort")
         || lower.contains("reasoning.effort")
@@ -255,9 +297,7 @@ pub(crate) fn learn_effort_from_400(api: Api, origin: &str, model_id: &str, err_
             !(lower[..rejection.end()].ends_with("parameter") && PARAMETER_VALUE.is_match(tail))
         });
         if rejected_parameter {
-            let spec = EffortSpec::unsupported("learned");
-            record_learned_effort(api, origin, model_id, spec.clone());
-            return Some(spec);
+            return Some(EffortSpec::unsupported("learned"));
         }
         return None;
     };
@@ -289,17 +329,15 @@ pub(crate) fn learn_effort_from_400(api: Api, origin: &str, model_id: &str, err_
         } else {
             found[0]
         };
-        let spec = EffortSpec::levels(&found, default, "learned");
-        record_learned_effort(api, origin, model_id, spec.clone());
-        return Some(spec);
+        return Some(EffortSpec::levels(&found, default, "learned"));
     }
     None
 }
 
 /// Layer 1 + Layer 2 + Layer 3 adaptive effort profile for `(protocol, model_id, origin)`.
-pub(crate) fn detect_effort_spec(protocol: Api, model_id: &str, origin: Option<&str>) -> EffortSpec {
+pub(crate) fn detect_effort_spec(protocol: Api, model_id: &str, origin: Option<&str>, account: &str) -> EffortSpec {
     if let Some(orig) = origin
-        && let Some(learned) = get_learned_effort(protocol, orig, model_id)
+        && let Some(learned) = get_learned_effort(protocol, orig, model_id, account)
     {
         return learned;
     }
@@ -631,17 +669,21 @@ mod tests {
             "Invalid values: 'high' for reasoning.effort.",
             "Invalid temperature; allowed values: 'low'.",
             "value 'xhigh' for reasoning_effort is a not-supported parameter value"] {
-            assert!(learn_effort_from_400(Chat, origin, model, text).is_none(), "{text}");
-            assert!(get_learned_effort(Chat, origin, model).is_none());
+            assert!(learn_effort_from_400(Api::Chat, origin, model, text).is_none(), "{text}");
+            assert!(get_learned_effort(Chat, origin, model, "acc").is_none());
         }
         let text = "reasoning_effort 'xhigh' is not supported. Allowed values: 'low', 'medium', 'high'. Not 'max'.";
-        let learned = learn_effort_from_400(Chat, origin, model, text).unwrap();
+        let learned = learn_effort_from_400(Api::Chat, origin, model, text).unwrap();
         assert_eq!(learned.levels, [Effort::Low, Effort::Medium, Effort::High]);
-        assert_eq!(detect_effort_spec(Chat, model, Some(origin)), learned);
-        assert_ne!(detect_effort_spec(Responses, model, Some(origin)).source, "learned");
+        // Recording happens only after a response validates the downgrade.
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acc").source, "fallback");
+        record_learned_effort(Api::Chat, origin, model, "acc", learned.clone());
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acc"), learned);
+        assert_ne!(detect_effort_spec(Responses, model, Some(origin), "acc").source, "learned");
         let unsupported = learn_effort_from_400(Responses, origin, model, "Unknown parameter: 'reasoning.effort'").unwrap();
         assert_eq!(unsupported.mode, EffortMode::Unsupported);
-        assert_eq!(detect_effort_spec(Chat, model, Some(origin)), learned);
+        assert_eq!(detect_effort_spec(Responses, model, Some(origin), "acc").source, "fallback");
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acc"), learned);
     }
 
     #[test]
@@ -652,33 +694,61 @@ mod tests {
             "value 'xhigh' for reasoning_effort is a not-supported parameter value",
             "Value 'xhigh' for reasoning_effort is a Not-Supported Parameter Value.",
         ] {
-            assert!(learn_effort_from_400(Chat, origin, model, text).is_none(), "{text}");
-            assert!(get_learned_effort(Chat, origin, model).is_none(), "{text}");
-            let spec = detect_effort_spec(Chat, model, Some(origin));
+            assert!(learn_effort_from_400(Api::Chat, origin, model, text).is_none(), "{text}");
+            assert!(get_learned_effort(Chat, origin, model, "acc").is_none(), "{text}");
+            let spec = detect_effort_spec(Api::Chat, model, Some(origin), "acc");
             assert_ne!(spec.mode, EffortMode::Unsupported, "{text}");
             assert_eq!(spec.openai_wire(Effort::High), Some("high"), "{text}");
         }
         // An explicit field rejection is still learned, on the same key the value rejection left alone.
         let text = "reasoning_effort is a not-supported parameter";
-        let learned = learn_effort_from_400(Chat, origin, model, text)
+        let learned = learn_effort_from_400(Api::Chat, origin, model, text)
             .expect("a rejected effort parameter must be learned");
         assert_eq!(learned.mode, EffortMode::Unsupported);
-        assert_eq!(detect_effort_spec(Chat, model, Some(origin)).mode, EffortMode::Unsupported);
+        record_learned_effort(Api::Chat, origin, model, "acc", learned);
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acc").mode, EffortMode::Unsupported);
+        assert!(detect_effort_spec(Api::Chat, model, Some(origin), "other").is_configurable());
+    }
+
+    #[test]
+    fn learned_effort_is_account_scoped_and_expires_for_reprobe() {
+        let origin = "http://lyon-effort-account.invalid";
+        let model = "lyon-custom-account-model";
+        let learned = EffortSpec {
+            mode: EffortMode::Levels,
+            levels: vec![Effort::None, Effort::Low, Effort::Medium, Effort::High],
+            default: Effort::None,
+            source: "learned",
+        };
+        let baseline = detect_effort_spec(Api::Chat, model, Some(origin), "acct-b").levels;
+        record_learned_effort(Api::Chat, origin, model, "acct-a", learned.clone());
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acct-a").levels.len(), 4);
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acct-b").levels, baseline);
+        record_learned_effort(Api::Chat, origin, model, "acct-a", EffortSpec {
+            mode: EffortMode::Unsupported,
+            levels: vec![],
+            default: Effort::None,
+            source: "learned",
+        });
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acct-a").mode, EffortMode::Unsupported);
+        record_learned_effort_for(Api::Chat, origin, model, "acct-a", learned, std::time::Duration::ZERO);
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acct-a").levels, baseline, "expired downgrade must reprobe to baseline");
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "acct-b").levels, baseline, "accounts stay isolated");
     }
 
     #[test]
     fn effort_gpt51_has_none_but_not_minimal() {
-        let spec = detect_effort_spec(Responses, "east-GPT-5.1-2025", None);
+        let spec = detect_effort_spec(Responses, "east-GPT-5.1-2025", None, "");
         assert_eq!(spec.levels, [Effort::None, Effort::Low, Effort::Medium, Effort::High]);
         assert_eq!(spec.parse_input("none"), Ok(Effort::None));
         assert!(spec.parse_input("minimal").is_err());
         assert_ne!(spec.openai_wire(Effort::Minimal), Some("minimal"));
-        assert!(detect_effort_spec(Responses, "gpt-5.1-codex-max", None).levels.contains(&Effort::XHigh));
+        assert!(detect_effort_spec(Responses, "gpt-5.1-codex-max", None, "").levels.contains(&Effort::XHigh));
     }
 
     #[test]
     fn tri24_binary_default_aliases_none() {
-        let spec = detect_effort_spec(Ollama, "qwen3:32b", None);
+        let spec = detect_effort_spec(Ollama, "qwen3:32b", None, "");
         assert_eq!(spec.mode, EffortMode::Binary);
         for raw in ["default", "DEFAULT", " Default "] {
             assert_eq!(spec.parse_input(raw), Ok(Effort::None), "{raw:?}");
@@ -691,46 +761,46 @@ mod tests {
     #[test]
     fn adaptive_effort_spec_matches_each_vendor_natively() {
         // OpenAI GPT-5.2+/6.x/Astra -> 5 levels ending in xhigh
-        let astra = detect_effort_spec(Responses, "business-gpt-6.3-astra", None);
+        let astra = detect_effort_spec(Responses, "business-gpt-6.3-astra", None, "");
         assert_eq!(astra.levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh]);
         assert_eq!(astra.openai_wire(Effort::Max), Some("xhigh"));
         assert_eq!(astra.openai_wire(Effort::XHigh), Some("xhigh"));
 
         // OpenAI GPT-5 mini -> minimal/low/medium/high (no xhigh)
-        let gpt5m = detect_effort_spec(Responses, "gpt-5-mini", None);
+        let gpt5m = detect_effort_spec(Responses, "gpt-5-mini", None, "");
         assert_eq!(gpt5m.levels, vec![Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]);
         assert_eq!(gpt5m.clamp(Effort::XHigh), Effort::High);
 
         // OpenAI o3 -> low/medium/high only
-        let o3 = detect_effort_spec(Responses, "openai/o3", None);
+        let o3 = detect_effort_spec(Responses, "openai/o3", None, "");
         assert_eq!(o3.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
         assert_eq!(o3.clamp(Effort::None), Effort::Low);
 
         // Non-reasoning OpenAI -> unsupported
-        assert!(!detect_effort_spec(Chat, "gpt-4o", None).is_configurable());
-        assert!(!detect_effort_spec(Chat, "o1-mini", None).is_configurable());
+        assert!(!detect_effort_spec(Api::Chat, "gpt-4o", None, "").is_configurable());
+        assert!(!detect_effort_spec(Api::Chat, "o1-mini", None, "").is_configurable());
 
         // Anthropic Claude 4.6 -> off/low/medium/high/max
-        let claude46 = detect_effort_spec(Anthropic, "claude-opus-4-6", None);
+        let claude46 = detect_effort_spec(Anthropic, "claude-opus-4-6", None, "");
         assert_eq!(claude46.levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Max]);
         assert_eq!(claude46.display_label(Effort::None), "off");
-        assert!(!detect_effort_spec(Anthropic, "claude-3-5-sonnet", None).is_configurable());
+        assert!(!detect_effort_spec(Anthropic, "claude-3-5-sonnet", None, "").is_configurable());
 
         // Google Gemini 3 Pro -> low/high; Gemini 3 Flash -> minimal/low/medium/high; 2.5 Pro -> low/med/high; 2.5 Flash -> none/low/med/high
-        assert_eq!(detect_effort_spec(Gemini, "gemini-3-pro", None).levels, vec![Effort::Low, Effort::High]);
-        assert_eq!(detect_effort_spec(Gemini, "gemini-3-flash", None).levels, vec![Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]);
-        assert_eq!(detect_effort_spec(Gemini, "gemini-2.5-pro", None).levels, vec![Effort::Low, Effort::Medium, Effort::High]);
-        assert_eq!(detect_effort_spec(Gemini, "gemini-2.5-flash", None).levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High]);
-        assert!(!detect_effort_spec(Gemini, "gemini-2.0-flash", None).is_configurable());
+        assert_eq!(detect_effort_spec(Gemini, "gemini-3-pro", None, "").levels, vec![Effort::Low, Effort::High]);
+        assert_eq!(detect_effort_spec(Gemini, "gemini-3-flash", None, "").levels, vec![Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Gemini, "gemini-2.5-pro", None, "").levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Gemini, "gemini-2.5-flash", None, "").levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High]);
+        assert!(!detect_effort_spec(Gemini, "gemini-2.0-flash", None, "").is_configurable());
 
         // DeepSeek R1/Reasoner -> FixedOn; GLM-5.4 & Qwen3 -> none/low/medium/high
-        assert_eq!(detect_effort_spec(Chat, "deepseek-reasoner", None).mode, EffortMode::FixedOn);
-        assert_eq!(detect_effort_spec(Chat, "glm-5.4", None).levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Api::Chat, "deepseek-reasoner", None, "").mode, EffortMode::FixedOn);
+        assert_eq!(detect_effort_spec(Api::Chat, "glm-5.4", None, "").levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High]);
 
         // Ollama gpt-oss -> low/medium/high; qwen3 -> binary off/on; llama3 -> unsupported
-        assert_eq!(detect_effort_spec(Ollama, "gpt-oss:20b", None).levels, vec![Effort::Low, Effort::Medium, Effort::High]);
-        assert_eq!(detect_effort_spec(Ollama, "qwen3:32b", None).mode, EffortMode::Binary);
-        assert!(!detect_effort_spec(Ollama, "llama3:8b", None).is_configurable());
+        assert_eq!(detect_effort_spec(Ollama, "gpt-oss:20b", None, "").levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Ollama, "qwen3:32b", None, "").mode, EffortMode::Binary);
+        assert!(!detect_effort_spec(Ollama, "llama3:8b", None, "").is_configurable());
 
         // Layer 3 HTTP 400 enum learning
         let orig = "https://learn-test.example.invalid";
@@ -742,8 +812,60 @@ mod tests {
         )
         .expect("should learn enum from 400");
         assert_eq!(learned.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
-        let cached = detect_effort_spec(Chat, "custom-acme-model", Some(orig));
+        assert_eq!(detect_effort_spec(Api::Chat, "custom-acme-model", Some(orig), "acc").source, "fallback");
+        record_learned_effort(Api::Chat, orig, "custom-acme-model", "acc", learned.clone());
+        let cached = detect_effort_spec(Api::Chat, "custom-acme-model", Some(orig), "acc");
         assert_eq!(cached.source, "learned");
         assert_eq!(cached.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+    }
+}
+
+#[cfg(test)]
+mod w4_02_tenant_tests {
+    use super::*;
+
+    #[test]
+    fn model10_capability_cache_preserves_tenant_path_case_and_model_case() {
+        let tenant = "https://Gateway.Example/TenantA/v1";
+        let spec = learn_effort_from_400(Api::Chat, tenant, "Acme-Model", "reasoning_effort must be one of: 'low', 'medium', 'high'")
+            .unwrap();
+        assert_eq!(spec.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        // Unvalidated parse alone never poisons the cache.
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-a").source, "fallback");
+        record_learned_effort(Api::Chat, tenant, "Acme-Model", "acct-a", spec.clone());
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-a").source, "learned");
+        assert_ne!(detect_effort_spec(Api::Chat, "acme-model", Some(tenant), "acct-a").source, "learned");
+        assert_ne!(
+            detect_effort_spec(Api::Chat, "Acme-Model", Some("https://gateway.example/tenanta/v1"), "acct-a").source,
+            "learned",
+            "case-sensitive tenant path isolates learned capability"
+        );
+        assert_eq!(
+            detect_effort_spec(Api::Chat, "Acme-Model", Some("https://gateway.example/TenantA/v1/"), "acct-a").source,
+            "learned",
+            "host case normalization and normalized equivalent path still match"
+        );
+    }
+
+    #[test]
+    fn model10_learned_downgrade_is_account_isolated_and_expires_for_reprobe() {
+        let tenant = "https://Gateway.Example/accounts/v1";
+        let spec = learn_effort_from_400(Api::Chat, tenant, "Acme-Model", "reasoning_effort must be one of: 'low', 'high'")
+            .unwrap();
+        record_learned_effort(Api::Chat, tenant, "Acme-Model", "acct-a", spec.clone());
+        // Account A sees the downgrade; account B on the same endpoint/model does not.
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-a").source, "learned");
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-b").source, "fallback");
+        // Short TTL: once expired, a reprobe sees the fallback spec and can record a fresh result.
+        record_learned_effort_for(Api::Chat, tenant, "Acme-Model", "acct-b", spec, std::time::Duration::ZERO);
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-b").source, "fallback");
+        let fresh = detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-a");
+        assert_eq!(fresh.source, "learned");
+        let upgraded = learn_effort_from_400(Api::Chat, tenant, "Acme-Model", "reasoning_effort must be one of: 'low', 'medium', 'high'")
+            .unwrap();
+        record_learned_effort(Api::Chat, tenant, "Acme-Model", "acct-b", upgraded.clone());
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-b").levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        // Switching back to account A restores its own earlier learned levels.
+        assert_eq!(detect_effort_spec(Api::Chat, "Acme-Model", Some(tenant), "acct-a").levels, vec![Effort::Low, Effort::High]);
     }
 }

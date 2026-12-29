@@ -81,13 +81,23 @@ pub(super) struct Run {
     pub id: String,
     dir: PathBuf,
     session: String,
+    workspace: String,
     _lock: Owner,
 }
 
-#[derive(Default)]
 struct Record {
     next: u64,
+    session: String,
+    workspace: String,
     entries: Vec<SubagentEntry>,
+}
+
+fn default_workspace() -> String {
+    std::env::current_dir()
+        .ok()
+        .and_then(|path| path.canonicalize().ok())
+        .map(|path| platform::display_path(&path))
+        .unwrap_or_else(|| ".".to_owned())
 }
 
 pub(super) fn begin_run(
@@ -98,6 +108,21 @@ pub(super) fn begin_run(
     cap: Permissions,
     timeout_secs: u64,
     worktree: Option<(&Path, &str)>) -> Result<Run> {
+    begin_run_in(dir, session, &default_workspace(), task_hash, agent, cap, timeout_secs, worktree)
+}
+
+pub(super) fn begin_run_in(
+    dir: &Path,
+    session: &str,
+    workspace: &str,
+    task_hash: &str,
+    agent: Option<&str>,
+    cap: Permissions,
+    timeout_secs: u64,
+    worktree: Option<(&Path, &str)>) -> Result<Run> {
+    if workspace.is_empty() {
+        return Err("subagent record: workspace binding is empty".into());
+    }
     let path = path(dir, session)?;
     // A writable run records its worktree up front so a parent cancelled mid-run still
     // leaves the unfinished (possibly dirty) worktree discoverable for recovery.
@@ -116,7 +141,7 @@ pub(super) fn begin_run(
         return Err(format!("subagent record: timeout_secs must be 1..={MAX_TIMEOUT}").into());
     }
     let _session = lock(dir, &session_lock(session))?;
-    let mut record = load(&path)?;
+    let mut record = load(&path, session, workspace)?;
     let number = record.next.max(1);
     let id = format!("sub-{number}");
     record.next = number.checked_add(1).ok_or("subagent run IDs exhausted")?;
@@ -148,6 +173,7 @@ pub(super) fn begin_run(
         id,
         dir: dir.to_owned(),
         session: session.to_owned(),
+        workspace: workspace.to_owned(),
         _lock: run,
     })
 }
@@ -169,7 +195,7 @@ pub(super) fn finish_run(
     let path = path(&run.dir, &run.session)?;
     {
         let _session = lock(&run.dir, &session_lock(&run.session))?;
-        let mut record = load(&path)?;
+        let mut record = load(&path, &run.session, &run.workspace)?;
         let entry = record
             .entries
             .iter_mut()
@@ -194,18 +220,31 @@ pub(super) fn finish_run(
 }
 
 pub(super) fn list(dir: &Path, session: &str) -> Result<Vec<SubagentEntry>> {
-    Ok(load(&path(dir, session)?)?.entries)
+    list_in(dir, session, &default_workspace())
+}
+
+pub(super) fn list_in(dir: &Path, session: &str, workspace: &str) -> Result<Vec<SubagentEntry>> {
+    Ok(load(&path(dir, session)?, session, workspace)?.entries)
 }
 
 pub(super) fn recover(
     dir: &Path,
     session: &str,
+    on_interrupted: impl FnMut(&SubagentEntry),
+) -> Result<Vec<SubagentEntry>> {
+    recover_in(dir, session, &default_workspace(), on_interrupted)
+}
+
+pub(super) fn recover_in(
+    dir: &Path,
+    session: &str,
+    workspace: &str,
     mut on_interrupted: impl FnMut(&SubagentEntry),
 ) -> Result<Vec<SubagentEntry>> {
     let path = path(dir, session)?;
     let (entries, lost) = {
         let _session = lock(dir, &session_lock(session))?;
-        let mut record = load(&path)?;
+        let mut record = load(&path, session, workspace)?;
         let mut lost = Vec::new();
         for entry in &mut record.entries {
             if entry.status == Status::Running
@@ -346,19 +385,25 @@ fn record_parts(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
     Ok((store, path.file_name().ok_or(NOT_A_SESSION)?))
 }
 
-fn load(path: &Path) -> Result<Record> {
+fn load(path: &Path, session: &str, workspace: &str) -> Result<Record> {
+    let empty = || Record {
+        next: 0,
+        session: session.to_owned(),
+        workspace: workspace.to_owned(),
+        entries: Vec::new(),
+    };
     #[cfg(unix)]
     let file = {
         let (store, name) = record_parts(path)?;
         let Some(dir) = subagents_dir(store, false)? else {
-            return Ok(Record::default());
+            return Ok(empty());
         };
         private_record(&dir, name)?
     };
     #[cfg(windows)]
     let file = platform::open_config(path)?;
     let Some(file) = file else {
-        return Ok(Record::default());
+        return Ok(empty());
     };
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -366,12 +411,19 @@ fn load(path: &Path) -> Result<Record> {
         return Err("subagent record too large; refusing to reset run IDs".into());
     }
     let value: Value = serde_json::from_slice(&bytes)?;
-    parse(&value).ok_or_else(|| "unsupported subagent record; refusing to reset run IDs".into())
+    let record = parse(&value)
+        .ok_or_else(|| "unsupported subagent record; refusing to reset run IDs")?;
+    if record.session != session || record.workspace != workspace {
+        return Err("subagent record belongs to another session or workspace".into());
+    }
+    Ok(record)
 }
 
 fn save(path: &Path, record: &Record) -> Result<()> {
     let value = json!({
         "version": VERSION,
+        "session": record.session,
+        "workspace": record.workspace,
         "next": record.next,
         "entries": record.entries.iter().map(SubagentEntry::json).collect::<Vec<_>>(),
     });
@@ -396,8 +448,17 @@ fn parse(value: &Value) -> Option<Record> {
         return None;
     }
     let entries = value["entries"].as_array()?;
+    let session = value["session"].as_str()?;
+    let workspace = value["workspace"].as_str()?;
+    if !plain(session) || workspace.is_empty() || workspace.len() > 4096
+        || workspace.chars().any(char::is_control)
+    {
+        return None;
+    }
     let mut record = Record {
         next: value["next"].as_u64()?,
+        session: session.to_owned(),
+        workspace: workspace.to_owned(),
         entries: Vec::with_capacity(entries.len()),
     };
     for item in entries {
@@ -660,7 +721,7 @@ mod tests {
         );
         assert_eq!(
             read(&file),
-            json!({"version": VERSION, "next": 3, "entries": [done[0].json(), done[1].json()]}),
+            json!({"version": VERSION, "session": "s", "workspace": default_workspace(), "next": 3, "entries": [done[0].json(), done[1].json()]}),
             "a record another run left keeps its numbering"
         );
         std::fs::remove_file(&file).unwrap();
@@ -992,7 +1053,7 @@ mod tests {
         finish_run(&run, "completed", Some((Path::new("/w/t"), "b")), None, 0).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(keys(&value), BTreeSet::from(["version", "next", "entries"]));
+        assert_eq!(keys(&value), BTreeSet::from(["version", "session", "workspace", "next", "entries"]));
         let entry = &value["entries"][0];
         assert_eq!(
             keys(entry),
@@ -1055,7 +1116,7 @@ mod tests {
             entry[field] = value;
             entry
         };
-        let value = json!({"version": 1, "next": 2, "entries": [
+        let value = json!({"version": 1, "session": "s", "workspace": "/ws", "next": 2, "entries": [
             full.clone(),
             {"id": "sub-9", "status": "running"},
             with("sub-3", "status", json!("exited")),
@@ -1091,7 +1152,7 @@ mod tests {
         retained.verify_rounds = 3;
         for entry in [record.entries[0].clone(), retained] {
             let back =
-                parse(&json!({"version": VERSION, "next": 1, "entries": [entry.json()]})).unwrap();
+                parse(&json!({"version": VERSION, "session": "s", "workspace": "/ws", "next": 1, "entries": [entry.json()]})).unwrap();
             assert_eq!(back.entries, vec![entry]);
             assert_eq!(back.next, 2);
         }
@@ -1156,7 +1217,7 @@ mod tests {
         std::fs::rename(&file, &other).unwrap();
         let refused = || {
             assert!(list(&dir.0, "s").is_err());
-            assert!(save(&file, &Record::default()).is_err());
+            assert!(save(&file, &Record { next: 0, session: "s".into(), workspace: default_workspace(), entries: Vec::new() }).is_err());
         };
         std::fs::hard_link(&other, &file).unwrap();
         refused();
@@ -1196,5 +1257,26 @@ mod tests {
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
         refused();
         assert_eq!(folder.metadata().unwrap().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn transplanted_records_keep_their_session_and_workspace_binding() {
+        let dir = Dir::new("isolation");
+        let run = begin_run_in(&dir.0, "s1", "/workspace/a", HASH, None, CAP, 60, None).unwrap();
+        finish_run(&run, "completed", None, None, 0).unwrap();
+        let file = dir.0.join("subagents/s1.json");
+        let value = read(&file);
+        assert_eq!(value["session"], "s1");
+        assert_eq!(value["workspace"], "/workspace/a");
+        drop(begin_run_in(&dir.0, "s2", "/workspace/a", HASH, None, CAP, 60, None).unwrap());
+        std::fs::copy(&file, dir.0.join("subagents/s2.json")).unwrap();
+        assert!(list_in(&dir.0, "s2", "/workspace/a").is_err(), "session transplant rejected");
+        assert!(list_in(&dir.0, "s1", "/workspace/b").is_err(), "workspace transplant rejected");
+        assert_eq!(list_in(&dir.0, "s1", "/workspace/a").unwrap().len(), 1);
+        let mut forged = value;
+        forged["workspace"] = json!("/workspace/b");
+        std::fs::write(&file, serde_json::to_vec(&forged).unwrap()).unwrap();
+        assert!(list_in(&dir.0, "s1", "/workspace/a").is_err());
+        assert_eq!(list_in(&dir.0, "s1", "/workspace/b").unwrap().len(), 1, "the file itself binds the record; only mismatched requests are refused");
     }
 }

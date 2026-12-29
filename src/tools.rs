@@ -2,6 +2,8 @@ pub(crate) mod multimodal;
 mod office_write;
 mod patch;
 mod search;
+mod semantic;
+mod symbol_index;
 #[cfg(unix)]
 mod shell_pool;
 use crate::platform::{self, Dir};
@@ -20,6 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 
 #[cfg(unix)]
 use {
@@ -51,7 +54,62 @@ const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
 /// Entries named as examples when the system kept a search from reading some of them.
 const UNREADABLE_EXAMPLES: usize = 3;
 const MAX_SHELL_TIMEOUT: u64 = 300;
+/// Upper bound for `start_seconds`/`end_seconds` media clipping; a longer clip is
+/// read in full, so requests must stay a bounded, reviewable window.
+pub(crate) const MAX_MEDIA_SECONDS: u64 = 6 * 60 * 60;
+/// Default for a command whose class is not known to run long: a listing, a probe,
+/// a one-shot script. Builds, test suites, renders and installs have their own
+/// default ([`HEAVY_SHELL_TIMEOUT`]); an explicit `timeout_secs` always wins.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default for a command of a class that routinely runs past half a minute (a build,
+/// a test suite, a media render, an install, a container build): a 30 s cutoff would
+/// kill it mid-work and leave the model to read a timeout as a failure of the task.
+const HEAVY_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether `command` belongs to a class that routinely runs longer than the short
+/// default. Judged on the program name and its subcommand of every `;`/`&&`/`||`/`|`
+/// segment, so `cargo build && ./out` is heavy and `ls && cargo build` is too: the
+/// slowest segment decides, and a heavy step anywhere in a pipeline needs the room.
+fn heavy_shell_command(command: &str) -> bool {
+    let segments: Vec<&str> = command.split([';', '\n']).collect();
+    segments.iter().any(|segment| {
+        segment.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split('|')).any(|piece| {
+            // `NAME=value cmd` and `env cmd` are wrappers around the program.
+            let words: Vec<&str> = piece.split_whitespace().filter(|w| !w.contains('=') || w.starts_with('-')).collect();
+            let words: Vec<&str> = match words.first() {
+                Some(&"env") => words[1..].iter().filter(|w| !w.starts_with('-')).copied().collect(),
+                _ => words,
+            };
+            let Some(first) = words.first() else { return false };
+            let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+            let program = program.strip_suffix(".exe").unwrap_or(program).to_ascii_lowercase();
+            let sub = words.get(1).map(|w| w.trim_start_matches('-').to_ascii_lowercase()).unwrap_or_default();
+            match program.as_str() {
+                "cargo" => !matches!(sub.as_str(), "version" | "v" | "help" | "h"),
+                "rustc" | "make" | "cmake" | "ninja" | "meson" | "gradle" | "mvn" | "bazel" | "buck2" | "xcodebuild" | "swift" => true,
+                "go" => matches!(sub.as_str(), "test" | "build" | "vet" | "generate" | "mod"),
+                "docker" | "podman" | "nerdctl" | "kubectl" | "helm" | "terraform" | "vagrant" => true,
+                "ffmpeg" | "ffprobe" | "blender" | "magick" | "convert" | "gmic" | "sox" | "handbrakecli" | "vlc" => true,
+                "git" => matches!(sub.as_str(), "clone" | "fetch" | "pull" | "submodule" | "bisect" | "lfs"),
+                "pip" | "pip3" | "uv" | "poetry" | "pipenv" | "conda" | "mamba" => true,
+                "pytest" | "py.test" | "vitest" | "jest" | "playwright" | "cypress" | "mocha" | "nyc" | "tox" | "nox" => true,
+                "python" | "python3" | "py" => matches!(sub.as_str(), "m") && words.get(2).is_some_and(|m| matches!(*m, "pytest" | "tox" | "build" | "pip" | "numpy" | "cython")),
+                "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" => !matches!(sub.as_str(), "ls" | "list" | "view" | "v" | "info" | "root" | "prefix" | "version"),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// The cutoff for one shell call: the model's explicit `timeout_secs` when given,
+/// otherwise the class default. Never above `MAX_SHELL_TIMEOUT`.
+fn shell_timeout_for(command: &str, requested: Option<u64>) -> Duration {
+    match requested {
+        Some(secs) => Duration::from_secs(secs.min(MAX_SHELL_TIMEOUT)),
+        None if heavy_shell_command(command) => HEAVY_SHELL_TIMEOUT,
+        None => SHELL_TIMEOUT,
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ShellTimeout;
@@ -146,6 +204,12 @@ pub struct Tools {
     session: String,
     spill_capture: bool,
     session_tmp: Arc<std::sync::OnceLock<Option<SessionTmp>>>,
+    /// Test-only: the stub directory put in front of the shell's `PATH` (`with_shell_path`).
+    #[cfg(test)]
+    shell_path: Option<PathBuf>,
+    /// The host approval gate for sensitive desktop actions; `None` (no attached
+    /// terminal, a subagent) means nothing can be approved and nothing sensitive runs.
+    approvals: Option<mpsc::Sender<crate::engine::Approval>>,
 }
 
 /// A session's temporary directory below the workspace: `<workspace>/.lyon-tmp/<session>`,
@@ -270,6 +334,14 @@ where
     outcome
 }
 
+/// No host is attached to approve a sensitive desktop action (detached run,
+/// subagent, or a display that never installed the approval channel).
+const DESKTOP_NO_REVIEWER: &str = "desktop action not executed: sensitive desktop actions need approval from the host terminal, which is not attached here; do not retry";
+/// The host denied the approval prompt.
+const DESKTOP_DENIED: &str = "desktop action not executed: denied by the host approval gate; do not retry";
+/// The host dismissed (cancelled) the prompt without deciding.
+const DESKTOP_CANCELLED: &str = "desktop action not executed: the approval prompt was cancelled; do not retry unless the host asks for it";
+
 impl Tools {
     pub(crate) fn for_agent(root: &Path, shell: bool) -> crate::Result<Self> {
         Ok(Self {
@@ -312,6 +384,8 @@ impl Tools {
             pool: Arc::default(),
             spill_capture: false,
             session_tmp: Arc::default(),
+            #[cfg(test)]
+            shell_path: None,
             root: Arc::new(dir),
             root_path,
             extra: Vec::new(),
@@ -323,7 +397,49 @@ impl Tools {
             web: false,
             browser: Arc::new(crate::browser::Browser::new()),
             session,
+            approvals: None,
         })
+    }
+
+    /// Routes sensitive desktop actions (`RiskLevel::Confirm`) to the host approval
+    /// gate. Without a gate nothing sensitive can run; the model cannot approve it.
+    pub(crate) fn with_approvals(mut self, approvals: mpsc::Sender<crate::engine::Approval>) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
+    /// The gate's decision for one desktop call: `Ok(true)` runs it as approved,
+    /// `Ok(false)` returns the not-executed notice (the classifier reports it as
+    /// sensitive and the host allowed it only in the reflex path), and `Err` refuses.
+    async fn desktop_gate(&self, name: &str, args: &Value) -> crate::Result<bool> {
+        let (action, target) = match name {
+            "desktop_act" | "desktop_action" => (
+                args["action"].as_str().unwrap_or(""),
+                args["target"].as_str().unwrap_or(""),
+            ),
+            "desktop_reflex" => ("", args["command"].as_str().unwrap_or("")),
+            _ => return Ok(false),
+        };
+        let Some((action, target)) =
+            crate::desktop::sensitive_desktop_action(name, action, target)
+        else {
+            return Ok(false);
+        };
+        let Some(approvals) = &self.approvals else {
+            return Err(DESKTOP_NO_REVIEWER.into());
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let class = "desktop";
+        let summary = format!("desktop {action}: {target}");
+        approvals
+            .send(crate::engine::Approval::desktop(tx, name, &args.to_string(), class, summary))
+            .await
+            .map_err(|_| DESKTOP_NO_REVIEWER.to_owned())?;
+        match rx.await {
+            Ok((crate::engine::Decision::Once, _)) => Ok(true),
+            Ok(_) => Err(DESKTOP_DENIED.into()),
+            Err(_) => Err(DESKTOP_CANCELLED.into()),
+        }
     }
 
     /// Names the session the temporary directory below the workspace is for, so the
@@ -343,6 +459,26 @@ impl Tools {
     #[cfg(test)]
     pub(crate) fn with_skills_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.skills_roots = open_skills_roots(roots);
+        self
+    }
+
+    /// The scripts the real executor ran since the last `clear_shell_transcript`, in order.
+    #[cfg(test)]
+    pub(crate) fn shell_transcript() -> &'static std::sync::Mutex<Vec<String>> {
+        static TRANSCRIPT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        &TRANSCRIPT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_shell_transcript() {
+        Self::shell_transcript().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// Puts `stub` in front of the executor's `PATH`: the instrumented executor. Whatever
+    /// executable a test names, only a stub planted in this directory can run.
+    #[cfg(test)]
+    pub(crate) fn with_shell_path(mut self, stub: PathBuf) -> Self {
+        self.shell_path = Some(stub);
         self
     }
 
@@ -453,11 +589,11 @@ impl Tools {
             (
                 "read_file",
                 if self.spill_capture {
-                    "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas), PDF (page_text/page_image), media (frames 1-6), or a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
+                    "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas; formulas read back with their cached value or an explicit uncached marker), PDF (page_text/page_image), media (frames 1-6, bounded start_seconds/end_seconds clipping), or a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
                 } else {
                     "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas), PDF (page_text/page_image), media (frames 1-6), or a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file."
                 },
-                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"},"sheet_index":{"type":"integer","minimum":1},"visible_cells":{"type":"string"},"start_page":{"type":"integer","minimum":1},"end_page":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":6},"content_layers":{"type":"array","items":{"type":"string","enum":["data","formulas","page_text","page_image","frames"]}}}),
+                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"},"sheet_index":{"type":"integer","minimum":1},"visible_cells":{"type":"string"},"start_page":{"type":"integer","minimum":1},"end_page":{"type":"integer","minimum":1},"start_seconds":{"type":"integer","minimum":0,"maximum":21600},"end_seconds":{"type":"integer","minimum":0,"maximum":21600},"frames":{"type":"integer","minimum":1,"maximum":6},"content_layers":{"type":"array","items":{"type":"string","enum":["data","formulas","page_text","page_image","frames"]}}}),
                 json!(["path"]),
             ),
             (
@@ -480,8 +616,8 @@ impl Tools {
             ),
             (
                 "grep_search",
-                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. symbol: true treats query as a single identifier and lists likely declarations before references (40 each, lexical). Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
-                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"},"symbol":{"type":"boolean"}}),
+                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. symbol: true treats query as a single identifier and lists likely declarations before references (40 each, lexical). semantic: true opts into a workspace-authorized .lyon/lsp.json provider and verifies locations against source, explicitly labeling lexical fallback when unavailable. Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
+                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"},"symbol":{"type":"boolean"},"semantic":{"type":"boolean"}}),
                 json!(["query"]),
             ),
         ];
@@ -543,14 +679,14 @@ impl Tools {
             ));
         }
         let shell_description = format!(
-            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300 (default 30) and bounded output.{}",
+            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300; the default is 30 for a short command and 120 for builds, test suites, renders, installs and containers (cargo, npm/pnpm, pytest, go test, docker, ffmpeg, blender, git clone, pip, make, ...). Bounded output. Set background=true to start it as a managed background task.{}",
             platform::shell_note()
         );
         if self.shell {
             specs.push((
                 "shell",
                 &shell_description,
-                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30}}),
+                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"background":{"type":"boolean","default":false,"description":"Start the command as a managed background task (same as background_run)."}}),
                 json!(["command"]),
             ));
             specs.push((
@@ -567,20 +703,18 @@ impl Tools {
             ));
             specs.push((
                 "desktop_act",
-                "Execute a desktop reflex/control action through Lyon AutoSafe risk gate. Safe actions (page_down, page_up, zoom_in, zoom_out, reload, next_tab, prev_tab, back, find, focus, open_app, save_note) run immediately; sensitive actions require confirmed=true.",
+                "Execute a desktop reflex/control action through Lyon AutoSafe risk gate. Safe actions (page_down, page_up, zoom_in, zoom_out, reload, next_tab, prev_tab, back, find, focus, open_app, save_note) run immediately; sensitive actions (click, type, key_raw, unknown) are held for the host approval gate, which decides allow / deny / cancel — the model cannot approve them.",
                 json!({
                     "action": {"type": "string"},
-                    "target": {"type": "string"},
-                    "confirmed": {"type": "boolean", "default": false}
+                    "target": {"type": "string"}
                 }),
                 json!(["action"]),
             ));
             specs.push((
                 "desktop_reflex",
-                "Execute a natural-language desktop reflex command (e.g. '下一页', '切到 Chrome', '记一下 ...', '看看屏幕') through Lyon AutoSafe risk gate.",
+                "Execute a natural-language desktop reflex command (e.g. '下一页', '切到 Chrome', '记一下 ...', '看看屏幕') through Lyon AutoSafe risk gate. Matched safe reflexes run immediately; anything else is held for the host approval gate.",
                 json!({
-                    "command": {"type": "string"},
-                    "confirmed": {"type": "boolean", "default": false}
+                    "command": {"type": "string"}
                 }),
                 json!(["command"]),
             ));
@@ -641,6 +775,10 @@ impl Tools {
         ) {
             let name = name.to_owned();
             let args = args.clone();
+            // The risk is settled by the classifier and, for sensitive actions, by the
+            // host. A `confirmed` argument from the model is not a parameter of either
+            // tool and so never reaches this point.
+            let approved = self.desktop_gate(name.as_str(), &args).await?;
             let out = run_desktop_blocking(move |cancel| -> crate::Result<String> {
                 match name.as_str() {
                     "desktop_windows" => {
@@ -658,17 +796,15 @@ impl Tools {
                     "desktop_act" | "desktop_action" => {
                         let action = args["action"].as_str().unwrap_or("");
                         let target = args["target"].as_str().unwrap_or("");
-                        let confirmed = args["confirmed"].as_bool().unwrap_or(false);
                         let out = crate::desktop::run_tool_action_cancellable(
-                            action, target, confirmed, &cancel,
+                            action, target, approved, &cancel,
                         )?;
                         Ok(serde_json::to_string_pretty(&out)?)
                     }
                     "desktop_reflex" => {
                         let command = args["command"].as_str().unwrap_or("");
-                        let confirmed = args["confirmed"].as_bool().unwrap_or(false);
                         let out = crate::desktop::run_reflex_command_cancellable(
-                            command, confirmed, &cancel,
+                            command, approved, &cancel,
                         )?;
                         Ok(serde_json::to_string_pretty(&out)?)
                     }
@@ -680,11 +816,7 @@ impl Tools {
         }
         if name == "shell" {
             let _permit = SHELL_SLOTS.acquire().await?;
-            let timeout = Duration::from_secs(
-                args["timeout_secs"]
-                    .as_u64()
-                    .unwrap_or(SHELL_TIMEOUT.as_secs()),
-            );
+            let timeout = shell_timeout_for(args["command"].as_str().unwrap_or(""), args["timeout_secs"].as_u64());
             return Ok((
                 self.run_shell(args["command"].as_str().unwrap(), timeout)
                     .await?,
@@ -773,6 +905,12 @@ impl Tools {
     /// prefix that spells the same location in a tool call: an added directory for
     /// `@alias/rest`, the added directory an absolute path lies under, or the main root for
     /// anything else. Absolute paths under the main root stay refused.
+    /// Names of the configured `@alias` roots, for scoring a read of `@alias/rest`
+    /// as a read of the location the alias names rather than of a different file.
+    pub(crate) fn aliases(&self) -> Vec<String> {
+        self.extra.iter().map(|extra| extra.alias.clone()).collect()
+    }
+
     fn locate<'a>(
         &self,
         path: &'a str,
@@ -911,6 +1049,7 @@ impl Tools {
                         args["case_insensitive"].as_bool().unwrap_or(false),
                         args["regex"].as_bool().unwrap_or(true),
                         args["symbol"].as_bool().unwrap_or(false),
+                        args["semantic"].as_bool().unwrap_or(false),
                     )?,
                     Vec::new(),
                 ));
@@ -1259,6 +1398,7 @@ impl Tools {
         case_insensitive: bool,
         regex_enabled: bool,
         symbol: bool,
+        semantic: bool,
     ) -> crate::Result<String> {
         let mut declarations = Vec::new();
         let mut references = Vec::new();
@@ -1266,6 +1406,11 @@ impl Tools {
         let (matcher, declaration) = if symbol {
             if query.len() > 256 || !query.chars().all(|c| c == '_' || c.is_alphanumeric()) {
                 return Err("grep_search: symbol requires one identifier (up to 256 bytes)".into());
+            }
+            if path.is_none() {
+                if let Some(output) = symbol_index::search(self, query, case_insensitive)? {
+                    return Ok(output);
+                }
             }
             let name = regex::escape(query);
             let pattern = format!(r"\b{name}\b");
@@ -1432,73 +1577,111 @@ impl Tools {
         // What the walk could not see is said here too, so "No matches." means the whole
         // tree was searched.
         output.push_str(&budget.notes("pass \"path\" to search one directory"));
-        Ok(if output.is_empty() {
+        let result = if output.is_empty() {
             "No matches.".to_owned()
         } else if self.spill_capture {
             output
         } else {
             fit_output(output)
-        })
+        };
+        if semantic {
+            return match semantic::search(self, query, path)? {
+                semantic::Semantic::Hits(text) => Ok(text),
+                semantic::Semantic::Unavailable(reason) => {
+                    Ok(format!("Search: lexical fallback (semantic provider unavailable: {reason})\n{result}"))
+                }
+            };
+        }
+        Ok(result)
     }
 
     pub(crate) fn shell_command(&self, command: &str) -> crate::Result<tokio::process::Command> {
-        let command = tokio::process::Command::from(
-            {
-                let configured = crate::profiles::extra_env();
-                let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
-                let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite && let Some((_, value)) = custom {
-                    let path = PathBuf::from(value);
-                    let dir = platform::open_absolute_dir(&path)?;
-                    Some((path, dir))
-                } else {
-                    None
-                };
-                let mut cmd = self.sandbox.shell(
-                    command,
-                    (&self.root_path, &self.root),
-                    self.extra
-                        .iter()
-                        .map(|d| (d.path.as_path(), d.dir.as_ref()))
-                        .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
-                )?;
-                cmd.env_clear();
-                if custom.is_none() && (self.sandbox == SandboxPolicy::WorkspaceWrite
-                    || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
-                    self.session_tmp.get_or_init(|| {
-                        SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
-                            let unique = format!("p{}-{}", std::process::id(), platform::serial());
-                            SessionTmp::create(&self.root_path, &unique)
-                        }).ok()
-                    }).as_ref().ok_or("cannot create a private workspace temporary directory")?;
+        Ok(self.shell_std(command)?.into())
+    }
+
+    /// A sandbox-confined shell process for internal helpers that need direct stdio.
+    pub(crate) fn shell_std(&self, command: &str) -> crate::Result<std::process::Command> {
+        let configured = crate::profiles::extra_env();
+        let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
+        // Workspace-write under bubblewrap writes temporary files into a private
+        // tmpfs mounted at /tmp, so no .lyon-tmp directory is created in the workspace.
+        let private_tmp = self.sandbox.private_tmp_namespace();
+        let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite && let Some((_, value)) = custom {
+            let path = PathBuf::from(value);
+            let dir = platform::open_absolute_dir(&path)?;
+            Some((path, dir))
+        } else {
+            None
+        };
+        let mut cmd = self.sandbox.shell(
+            command,
+            (&self.root_path, &self.root),
+            self.extra
+                .iter()
+                .map(|d| (d.path.as_path(), d.dir.as_ref()))
+                .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
+        )?;
+        cmd.env_clear();
+        if custom.is_none() && !private_tmp && (self.sandbox == SandboxPolicy::WorkspaceWrite
+            || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
+            self.session_tmp.get_or_init(|| {
+                SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
+                    let unique = format!("p{}-{}", std::process::id(), platform::serial());
+                    SessionTmp::create(&self.root_path, &unique)
+                }).ok()
+            }).as_ref().ok_or("cannot create a private workspace temporary directory")?;
+        }
+        #[cfg(windows)]
+        {
+            platform::keep_basics_std(&mut cmd);
+            cmd.env("PATH", build_shell_path());
+        }
+        #[cfg(unix)]
+        {
+            // HOME, USER, LANG, PATH and TMPDIR: the workspace's own directory when
+            // the system takes no files. The profile's own `env` and `tmpdir` follow.
+            platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
+        }
+        // The test-only executor: a stub directory in front of `PATH`, so a test that
+        // names a real destructive tool runs only the stub it planted there.
+        #[cfg(test)]
+        if let Some(stub) = &self.shell_path {
+            let inherited = cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+                .and_then(|(_, v)| v)
+                .map(std::env::split_paths)
+                .into_iter()
+                .flatten();
+            let joined = std::env::join_paths(std::iter::once(stub.clone()).chain(inherited))
+                .unwrap_or_else(|_| std::ffi::OsString::from(stub));
+            cmd.env("PATH", joined);
+        }
+        // LYON-PSTACK-144: the nested-dispatch marker is the one variable beyond the
+        // basics that a shell child inherits, always as the constant `1`, so a
+        // nested dispatcher's guard (`if os.getenv('LYON_PSTACK_CHILD')`) sees it
+        // through `shell`, `background_run` and the warm pool worker alike.
+        if let Some(marker) = nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
+            cmd.env("LYON_PSTACK_CHILD", marker);
+        }
+        if private_tmp {
+            // Default to the namespace /tmp; an explicit profile setting stays.
+            for key in ["TMPDIR", "TEMP", "TMP"] {
+                if !configured.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                    cmd.env(key, "/tmp");
                 }
-                #[cfg(windows)]
-                {
-                    platform::keep_basics_std(&mut cmd);
-                    cmd.env("PATH", build_shell_path());
-                }
-                #[cfg(unix)]
-                {
-                    // HOME, USER, LANG, PATH and TMPDIR: the workspace's own directory when
-                    // the system takes no files. The profile's own `env` and `tmpdir` follow.
-                    platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
-                }
-                // LYON-PSTACK-144: the nested-dispatch marker is the one variable beyond the
-                // basics that a shell child inherits, always as the constant `1`, so a
-                // nested dispatcher's guard (`if os.getenv('LYON_PSTACK_CHILD')`) sees it
-                // through `shell`, `background_run` and the warm pool worker alike.
-                if let Some(marker) = nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
-                    cmd.env("LYON_PSTACK_CHILD", marker);
-                }
-                if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
-                    for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
-                }
-                cmd
-            },
-        );
-        Ok(command)
+            }
+        } else if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
+            for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
+        }
+        Ok(cmd)
     }
 
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
+        // WIN-P0-10: the executor's own transcript. Every script that reaches a shell is
+        // recorded before it runs, so a test can prove a refusal or a cancelled approval
+        // left nothing at the executor at all, without trusting the absence of side effects.
+        #[cfg(test)]
+        Self::shell_transcript().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(command.to_owned());
         let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         #[cfg(unix)]
         if self.pools_shell() && shell_pool::eligible(command) {
@@ -1515,7 +1698,12 @@ impl Tools {
     /// serve one: the child's background processes would escape that cleanup.
     #[cfg(unix)]
     fn pools_shell(&self) -> bool {
-        !self.linked_agent && self.sandbox == SandboxPolicy::Off
+        let eligible = !self.linked_agent && self.sandbox == SandboxPolicy::Off;
+        // A warm worker was started with its own `PATH`; the instrumented executor must
+        // spawn a fresh shell per command so the stub directory is in front.
+        #[cfg(test)]
+        let eligible = eligible && self.shell_path.is_none();
+        eligible
     }
 
     async fn run_cold_shell(&self, command: &str, timeout: Duration, limit: usize) -> crate::Result<String> {
@@ -1560,7 +1748,7 @@ impl Tools {
         platform::own_group(&mut command);
         command.kill_on_drop(true);
         let mut child = command.spawn()?;
-        let mut group = platform::Group::of(&child).ok_or("missing child PID")?;
+        let mut group = contain_child(&mut child, platform::Group::of).await?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         #[cfg(unix)]
@@ -2168,6 +2356,7 @@ enum Kind {
     Text,
     Flag,
     Line,
+    Seconds,
     Timeout,
     Chars,
     Array,
@@ -2185,6 +2374,9 @@ impl Kind {
             Kind::Line => value.as_u64().is_some_and(|line| line >= 1),
             Kind::ZeroBased => value.as_u64().is_some(),
             Kind::BudgetMs => value.as_u64().is_some_and(|ms| (1..=300).contains(&ms)),
+            // Clipping bounds are `0 <= start <= end <= 6h`, checked per pair in
+            // `multimodal::read` so each format can name its own limit.
+            Kind::Seconds => value.as_u64().is_some_and(|secs| secs <= MAX_MEDIA_SECONDS),
             Kind::Timeout => value
                 .as_u64()
                 .is_some_and(|secs| (1..=MAX_SHELL_TIMEOUT).contains(&secs)),
@@ -2212,6 +2404,7 @@ impl Kind {
             Kind::Line => "a positive integer".into(),
             Kind::ZeroBased => "a non-negative integer".into(),
             Kind::BudgetMs => "an integer from 1 to 300".into(),
+            Kind::Seconds => format!("an integer from 0 to {MAX_MEDIA_SECONDS}"),
             Kind::Timeout => format!("an integer from 1 to {MAX_SHELL_TIMEOUT}"),
             Kind::Chars => "an integer from 1000 to 32768".into(),
             Kind::Edits => "a non-empty array of {target, replacement} objects".into(),
@@ -2221,6 +2414,13 @@ impl Kind {
 
 fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
     let (required, optional): (&[&str], &[(&str, Kind)]) = match tool {
+        // A `confirmed` flag from the model grants nothing: the risk classifier and
+        // the host decide, so the key is ignored rather than rejected.
+        "desktop_act" | "desktop_reflex" if args.contains_key("confirmed") => {
+            let mut args = args.clone();
+            args.remove("confirmed");
+            return validate(tool, &args);
+        }
         "read_file" => (
             &["path"],
             &[
@@ -2233,6 +2433,8 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("content_layers", Kind::Array),
                 ("start_page", Kind::Line),
                 ("end_page", Kind::Line),
+                ("start_seconds", Kind::Seconds),
+                ("end_seconds", Kind::Seconds),
             ],
         ),
         "list_dir" | "view_image" => (&["path"], &[]),
@@ -2244,6 +2446,7 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("case_insensitive", Kind::Flag),
                 ("regex", Kind::Flag),
                 ("symbol", Kind::Flag),
+                ("semantic", Kind::Flag),
             ],
         ),
         "office_create" => (
@@ -2269,11 +2472,8 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
         "desktop_windows" => (&[], &[]),
         "desktop_observe" => (&[], &[("include_image", Kind::Flag)]),
-        "desktop_act" => (
-            &["action"],
-            &[("target", Kind::Text), ("confirmed", Kind::Flag)],
-        ),
-        "desktop_reflex" => (&["command"], &[("confirmed", Kind::Flag)]),
+        "desktop_act" => (&["action"], &[("target", Kind::Text)]),
+        "desktop_reflex" => (&["command"], &[]),
         "apply_patch" => (&["patch"], &[]),
         "load_skill" => (&["name"], &[]),
         "code_definition" | "code_hover" => (
@@ -2587,11 +2787,16 @@ async fn drain_bounded_read(
         return Ok(capture(decode_shell_bytes(&head)));
     }
     let omitted = total.saturating_sub(head.len() + tail.len());
-    let mut out = decode_shell_bytes(&head);
+    // Only the retention boundaries were cut: the head ends mid-stream and the tail
+    // starts there, so a character split by them is trimmed and nothing else is.
+    let mut out = decode_cut_shell_bytes(&head, Cut { start: false, end: true });
     out.push_str(&format!(
         "\n... [output truncated: {omitted} bytes omitted; total {total} bytes] ...\n"
     ));
-    out.push_str(&decode_shell_bytes(tail.make_contiguous()));
+    out.push_str(&decode_cut_shell_bytes(
+        tail.make_contiguous(),
+        Cut { start: true, end: false },
+    ));
     Ok(capture(out))
 }
 
@@ -2611,25 +2816,189 @@ async fn shell_keeps_output_when_a_descendant_holds_the_pipe_open() {
     assert_eq!(output.text, "launched");
 }
 
+/// How long a child whose containment failed may take to end before the cleanup error is
+/// reported. The child also carries kill-on-drop, so a child outliving this stays killed.
+const CONTAINMENT_CLEANUP: Duration = Duration::from_secs(5);
+
+async fn contain_child(
+    child: &mut tokio::process::Child,
+    attach: impl FnOnce(&tokio::process::Child) -> Option<platform::Group>,
+) -> crate::Result<platform::Group> {
+    let Some(group) = attach(child) else {
+        let mut report = String::from("shell containment initialization failed");
+        if let Err(error) = child.start_kill() {
+            report.push_str(&format!("; termination failed: {error}"));
+        }
+        match tokio::time::timeout(CONTAINMENT_CLEANUP, child.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => report.push_str(&format!("; reap failed: {error}")),
+            Err(_) => report.push_str("; reap timed out"),
+        }
+        return Err(report.into());
+    };
+    Ok(group)
+}
+
+const CP_UTF8: u32 = 65001;
+const CP_GBK: u32 = 936;
+
+#[cfg(not(windows))]
+fn unavailable_code_page(_: u32, _: bool, _: &[u8]) -> Option<String> {
+    None
+}
+
+/// Which ends of a buffer continue beyond it: a retained head was cut at its end, a
+/// retained tail at its start. A complete capture is cut at neither.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    start: bool,
+    end: bool,
+}
+
+/// Decode a complete capture: nothing was cut, so nothing is dropped.
 pub(crate) fn decode_shell_bytes(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
+    decode_shell_bytes_cut(bytes, false)
+}
+
+/// Decode a capture whose tail was cut when it was bounded.
+pub(crate) fn decode_shell_bytes_cut(bytes: &[u8], cut_end: bool) -> String {
+    decode_cut_shell_bytes(bytes, Cut { start: false, end: cut_end })
+}
+
+fn decode_cut_shell_bytes(bytes: &[u8], cut: Cut) -> String {
     #[cfg(windows)]
     {
-        if let Some(text) = decode_windows_acp(bytes) {
+        decode_shell_bytes_with(
+            bytes,
+            active_windows_code_page(),
+            decode_windows_code_page,
+            cut,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        decode_shell_bytes_with(bytes, 0, unavailable_code_page, cut)
+    }
+}
+
+/// UTF-8 text of `bytes`, or `None` when they are not UTF-8. Only a leading continuation
+/// sequence (cut start) and a trailing incomplete sequence (cut end) are dropped.
+fn utf8_shell_text(bytes: &[u8], cut: Cut) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_owned()),
+        Err(error) if cut.end && error.error_len().is_none() => {
+            Some(std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?.to_owned())
+        }
+        Err(_) => None,
+    }
+}
+
+/// Bytes a cut may have split: continuation bytes at a cut start, and the lead byte of a
+/// double-byte character at a cut end.
+fn without_split_head(bytes: &[u8], cut: Cut) -> &[u8] {
+    if !cut.start {
+        return bytes;
+    }
+    let drop = bytes
+        .iter()
+        .take(3)
+        .take_while(|byte| (**byte & 0xC0) == 0x80)
+        .count();
+    &bytes[drop..]
+}
+
+fn without_split_gbk_tail(bytes: &[u8], cut: Cut) -> &[u8] {
+    if !cut.end {
+        return bytes;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let lead = bytes[index];
+        if lead < 0x80 {
+            index += 1;
+        } else if (0x81..=0xFE).contains(&lead) {
+            if index + 1 == bytes.len() {
+                return &bytes[..index];
+            }
+            index += 2;
+        } else {
+            return bytes;
+        }
+    }
+    bytes
+}
+
+fn decode_shell_bytes_with<F>(bytes: &[u8], code_page: u32, mut convert: F, cut: Cut) -> String
+where
+    F: FnMut(u32, bool, &[u8]) -> Option<String>,
+{
+    let bytes = without_split_head(bytes, cut);
+    if let Some(text) = utf8_shell_text(bytes, cut) {
+        return text;
+    }
+    if code_page == CP_UTF8 || code_page == CP_GBK {
+        let bytes = without_split_gbk_tail(bytes, cut);
+        if let Some(text) = convert(CP_GBK, true, bytes) {
             return text;
         }
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if let Some(text) = convert(code_page, false, bytes) {
+        return text;
     }
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[cfg(windows)]
-fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
+fn active_windows_code_page() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetACP() -> u32;
+    }
+    unsafe { GetACP() }
+}
+
+const MB_ERR_INVALID_CHARS: u32 = 0x8;
+
+/// `MultiByteToWideChar` validates CP_UTF8 and CP936 only when asked to; a strict
+/// conversion must be refused by the API itself, not by inspecting its result.
+fn conversion_flags(code_page: u32, strict: bool) -> u32 {
+    if strict && matches!(code_page, CP_UTF8 | CP_GBK) {
+        MB_ERR_INVALID_CHARS
+    } else {
+        0
+    }
+}
+
+#[cfg(any(windows, test))]
+fn valid_gbk(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte < 0x80 {
+            index += 1;
+            continue;
+        }
+        if !(0x81..=0xFE).contains(&byte) || index + 1 >= bytes.len() {
+            return false;
+        }
+        let trail = bytes[index + 1];
+        if !((0x40..=0x7E).contains(&trail) || (0x80..=0xFE).contains(&trail)) {
+            return false;
+        }
+        index += 2;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn decode_windows_code_page(code_page: u32, strict: bool, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
     }
-    const CP_ACP: u32 = 0;
+    if strict && code_page == CP_GBK && !valid_gbk(bytes) {
+        return None;
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MultiByteToWideChar(
@@ -2641,20 +3010,31 @@ fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
             wide_char_len: i32,
         ) -> i32;
     }
+    let flags = conversion_flags(code_page, strict);
     let len = i32::try_from(bytes.len()).ok()?;
-    let needed = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    let needed = unsafe {
+        MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+    };
     if needed <= 0 {
         return None;
     }
     let mut wide = vec![0u16; needed as usize];
     let written = unsafe {
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+        MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
     };
     if written <= 0 {
         return None;
     }
     wide.truncate(written as usize);
-    Some(String::from_utf16_lossy(&wide))
+    let text = if strict {
+        String::from_utf16(&wide).ok()?
+    } else {
+        String::from_utf16_lossy(&wide)
+    };
+    if strict && text.contains('\u{FFFD}') {
+        return None;
+    }
+    Some(text)
 }
 
 fn append_tail(tail: &mut VecDeque<u8>, chunk: &[u8], limit: usize) {
@@ -3251,13 +3631,21 @@ mod tests {
             zip.finish()?;
             Ok(())
         };
-        for path in ["example.odt", "example.ods", "example.odp"] {
+        for (path, kind) in [
+            ("example.odt", "text"),
+            ("example.ods", "spreadsheet"),
+            ("example.odp", "presentation"),
+        ] {
+            let mimetype = format!("application/vnd.oasis.opendocument.{kind}");
             package(
                 path,
-                &[(
-                    "content.xml",
-                    "<office:body><text:h>标题</text:h><text:p>A &amp; B</text:p><table:table><table:table-row><table:table-cell><text:p>42</text:p></table:table-cell></table:table-row></table:table></office:body>",
-                )],
+                &[
+                    ("mimetype", mimetype.as_str()),
+                    (
+                        "content.xml",
+                        "<office:document-content><office:body><text:h>标题</text:h><text:p>A &amp; B</text:p><table:table><table:table-row><table:table-cell><text:p>42</text:p></table:table-cell></table:table-row></table:table></office:body></office:document-content>",
+                    ),
+                ],
             )?;
             let data = call(&tools, "read_file", json!({"path":path})).await?;
             assert!(data.contains("标题") && data.contains("A & B") && data.contains("| 42 |"));
@@ -3266,12 +3654,20 @@ mod tests {
             "r.xlsx",
             &[
                 (
+                    "[Content_Types].xml",
+                    "<Types><Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/></Types>",
+                ),
+                (
+                    "_rels/.rels",
+                    "<Relationships><Relationship Id='rId1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='xl/workbook.xml'/></Relationships>",
+                ),
+                (
                     "xl/workbook.xml",
                     "<workbook><sheets><sheet name='Budget' r:id='rId2'/></sheets></workbook>",
                 ),
                 (
                     "xl/_rels/workbook.xml.rels",
-                    "<Relationships><Relationship Id='rId2' Target='worksheets/sheet7.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='rId2' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='worksheets/sheet7.xml'/></Relationships>",
                 ),
                 (
                     "xl/sharedStrings.xml",
@@ -3410,16 +3806,21 @@ mod tests {
                 ))
                 .args(["--headless", "--convert-to", "pdf", path])
                 .output()?;
-            let calc_missing = path.ends_with(".xlsx")
-                && !root.0.join(pdf).is_file()
-                && String::from_utf8_lossy(&output.stderr)
-                    .contains("source file could not be loaded");
-            if calc_missing {
+            // Reopen the produced package independently of our own reader: a valid ZIP
+            // with its XML parts must exist even where LibreOffice is unavailable.
+            {
                 let mut z = zip::ZipArchive::new(std::fs::File::open(root.0.join(path))?)?;
-                let mut s1 = String::new();
-                std::io::Read::read_to_string(&mut z.by_name("xl/worksheets/sheet1.xml")?, &mut s1)?;
-                assert!(s1.contains("<f>SUM(D2:D4)</f>"), "{s1}");
-                continue;
+                let main = match path.rsplit('.').next().unwrap() {
+                    "docx" => "word/document.xml",
+                    "xlsx" => "xl/worksheets/sheet1.xml",
+                    _ => "ppt/slides/slide1.xml",
+                };
+                let mut xml = String::new();
+                std::io::Read::read_to_string(&mut z.by_name(main)?, &mut xml)?;
+                assert!(xml.contains('<') && xml.contains("</"), "{main}: {xml}");
+                if path.ends_with(".xlsx") {
+                    assert!(xml.contains("<f>SUM(D2:D4)</f>"), "{xml}");
+                }
             }
             assert!(
                 output.status.success() && root.0.join(pdf).is_file(),
@@ -3459,6 +3860,113 @@ mod tests {
     }
     async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
         tools.call(name, &args.to_string()).await
+    }
+
+    /// [LHE-P2-2] The cutoff follows the command's class, not one universal 30 s: a
+    /// build, test suite, render, install or container build gets room to finish, a
+    /// probe stays short, and the slowest segment of a pipeline decides. An explicit
+    /// `timeout_secs` always wins, bounded by `MAX_SHELL_TIMEOUT`.
+    #[test]
+    fn lhe_p2_2_shell_timeout_follows_the_command_class_and_an_explicit_value_wins() {
+        let heavy = |command: &str| assert_eq!(shell_timeout_for(command, None), HEAVY_SHELL_TIMEOUT, "{command}");
+        let short = |command: &str| assert_eq!(shell_timeout_for(command, None), SHELL_TIMEOUT, "{command}");
+        for command in [
+            "cargo test --bin lyon-rust",
+            "cargo build --release",
+            "/home/u/.cargo/bin/cargo check",
+            "npm install",
+            "pnpm run build",
+            "yarn test",
+            "bun x vitest run",
+            "npx playwright test",
+            "pytest -x tests/",
+            "python3 -m pytest",
+            "go test ./...",
+            "go build ./...",
+            "docker build -t app .",
+            "docker compose up -d",
+            "ffmpeg -i in.mp4 -vf scale=1280:-1 out.mp4",
+            "blender -b scene.blend -o //render_ -a",
+            "magick input.png -resize 50% output.png",
+            "git clone https://example.com/repo.git",
+            "git fetch --all",
+            "pip install -r requirements.txt",
+            "uv sync",
+            "make",
+            "cmake --build build",
+            "xcodebuild -scheme App build",
+            "cd app && cargo build && ./bin",
+            "ls; npm run build",
+            "echo start | docker run -i alpine",
+            "CARGO_TARGET_DIR=target cargo.exe build",
+            "env FOO=1 pytest tests",
+            "FOO=bar; npm run build",
+        ] {
+            heavy(command);
+        }
+        for command in [
+            "ls -la",
+            "cat README.md",
+            "echo hello && cat a.txt",
+            "git status",
+            "git commit -m x",
+            "npm ls",
+            "npm view left-pad version",
+            "python3 script.py",
+            "cargo.exe --version",
+            "ls | grep foo",
+            "",
+        ] {
+            short(command);
+        }
+        assert_eq!(shell_timeout_for("cargo build", Some(5)), Duration::from_secs(5), "an explicit timeout wins over the class default");
+        assert_eq!(shell_timeout_for("ls", Some(200)), Duration::from_secs(200));
+        assert_eq!(shell_timeout_for("ls", Some(10_000)), Duration::from_secs(MAX_SHELL_TIMEOUT), "never above the maximum");
+        assert_eq!(HEAVY_SHELL_TIMEOUT.as_secs(), 120);
+        assert!(HEAVY_SHELL_TIMEOUT.as_secs() <= MAX_SHELL_TIMEOUT);
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let shell = tools.definitions().into_iter().find(|d| d["function"]["name"] == "shell").unwrap();
+        let description = shell["function"]["description"].as_str().unwrap();
+        assert!(description.contains("120") && description.contains("cargo") && description.contains("ffmpeg"), "{description}");
+    }
+
+    /// [LHE-P2-2] A real heavy-class command runs past the short default without being
+    /// cut, because its class gives it the longer cutoff; the same command with an
+    /// explicit short timeout is cut at that timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lhe_p2_2_heavy_command_survives_past_the_short_default_and_an_explicit_timeout_still_cuts() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        // The class is judged by the program name; a `cargo` that is only a sleep
+        // keeps the heavy cutoff and finishes well after the 30 s short default
+        // would have killed it. It runs only a few seconds: the point is the cutoff,
+        // not the wait.
+        std::fs::create_dir_all(root.0.join("bin")).unwrap();
+        std::fs::write(root.0.join("bin/cargo"), "#!/bin/sh\nsleep 3\necho built\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.0.join("bin/cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake = root.0.join("bin/cargo");
+        let started = std::time::Instant::now();
+        let result: Value = serde_json::from_str(
+            &call(&tools, "shell", json!({"command": format!("{} build", fake.display())}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3), "the command was not cut short");
+        assert_eq!(result["status"], 0, "{result}");
+        assert!(result["stdout"].as_str().unwrap().contains("built"), "{result}");
+        // An explicit short timeout still cuts the same command and reports the cutoff.
+        let error = call(&tools, "shell", json!({"command": format!("{} build", fake.display()), "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out") || error.contains("timeout"), "{error}");
     }
 
     #[tokio::test]
@@ -3695,32 +4203,62 @@ mod tests {
                         json!(["command"]).to_string()
                     );
                 }
-                assert_eq!(
-                    call(
-                        &tools,
-                        "write_file",
-                        json!({"path":"file", "content":"hello"})
-                    )
-                    .await
-                    .is_ok(),
-                    write
-                );
-                assert_eq!(
+                let marker = root.0.join(format!("shell-{write}-{shell}"));
+                let _ = std::fs::remove_file(&marker);
+                let write_result = call(
+                    &tools,
+                    "write_file",
+                    json!({"path":"file", "content":"hello"}),
+                )
+                .await;
+                if write {
+                    write_result.unwrap();
+                    assert_eq!(std::fs::read_to_string(root.0.join("file")).unwrap(), "hello");
+                } else {
+                    assert_eq!(write_result.unwrap_err().to_string(), "tool permission denied");
+                    assert!(!root.0.join("file").exists(), "denied write must leave no file");
+                }
+                let edit_result = if write {
                     call(
                         &tools,
                         "edit_file",
-                        json!({"path":"file", "target":"hello", "replacement":"hi"})
+                        json!({"path":"file", "target":"hello", "replacement":"hi"}),
                     )
                     .await
-                    .is_ok(),
-                    write
-                );
-                assert_eq!(
-                    call(&tools, "shell", json!({"command":"printf hello"}))
-                        .await
-                        .is_ok(),
-                    shell
-                );
+                } else {
+                    std::fs::write(root.0.join("edit-denied-target"), "hello").unwrap();
+                    call(
+                        &tools,
+                        "edit_file",
+                        json!({"path":"edit-denied-target", "target":"hello", "replacement":"hi"}),
+                    )
+                    .await
+                };
+                if write {
+                    edit_result.unwrap();
+                    assert_eq!(std::fs::read_to_string(root.0.join("file")).unwrap(), "hi");
+                } else {
+                    assert_eq!(edit_result.unwrap_err().to_string(), "tool permission denied");
+                    assert_eq!(
+                        std::fs::read_to_string(root.0.join("edit-denied-target")).unwrap(),
+                        "hello",
+                        "denied edit must not change bytes"
+                    );
+                }
+                let shell_result = call(
+                    &tools,
+                    "shell",
+                    json!({"command": format!("printf hello; printf x > '{}'", marker.display())}),
+                )
+                .await;
+                if shell {
+                    let output = shell_result.unwrap();
+                    assert!(output.contains("hello"), "{output}");
+                    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+                } else {
+                    assert_eq!(shell_result.unwrap_err().to_string(), "tool permission denied");
+                    assert!(!marker.exists(), "denied shell must not execute");
+                }
                 for (name, args) in [
                     ("find_files", json!({"pattern":"file"})),
                     ("grep_search", json!({"query":"hi"})),
@@ -3729,10 +4267,21 @@ mod tests {
                 }
             }
         }
-        assert!(
+        assert_eq!(
             call(&root.tools(true, true), "unknown", json!({}))
                 .await
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            "unknown tool"
+        );
+        assert!(
+            call(
+                &root.tools(true, true),
+                "desktop_act",
+                json!({"action":"open_app","target":"calc","confirmed":true})
+            )
+            .await
+            .is_err()
         );
         assert!(
             call(
@@ -3765,10 +4314,6 @@ mod tests {
                 "desktop_reflex: command must be a string",
             ),
             (
-                json!({"command":"下一页","confirmed":"yes"}),
-                "desktop_reflex: confirmed must be a boolean",
-            ),
-            (
                 json!({"command":"下一页","extra":true}),
                 "desktop_reflex: unknown argument extra",
             ),
@@ -3781,6 +4326,158 @@ mod tests {
                 expected
             );
         }
+        // A model-supplied `confirmed` grants nothing and is not a validation error:
+        // the page-down reflex is Safe, so it runs (or fails on the headless display)
+        // without ever consulting a flag the model controls.
+        let with_flag = call(
+            &tools,
+            "desktop_reflex",
+            json!({"command":"下一页","confirmed":true}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !with_flag.contains("unknown argument"),
+            "{with_flag}"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_gate_routes_sensitive_actions_to_the_host() {
+        let root = Root::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let rx = std::sync::Arc::new(tokio::sync::Mutex::new(rx));
+        let tools = root.tools(false, true).with_approvals(tx);
+        let sensitive = json!({"action":"open_app","target":"calc","confirmed":true});
+        // Allow: the action runs (and on this headless host fails on the missing
+        // display/tool, never on an approval error). The call is awaited in a task so the
+        // host can answer while the tool is parked on the gate.
+        let run = tokio::spawn({
+            let tools = tools.clone();
+            let sensitive = sensitive.clone();
+            async move { call(&tools, "desktop_act", sensitive).await.unwrap_err().to_string() }
+        });
+        let approval = rx.lock().await.recv().await.unwrap();
+        assert_eq!(approval.name, "desktop desktop_act");
+        assert!(approval.once_only);
+        assert!(approval.summary.contains("open_app"), "{}", approval.summary);
+        approval.reply.send(crate::engine::Decision::Once).expect("tool still waiting");
+        let out = run.await.unwrap();
+        assert!(!out.contains("approval"), "{out}");
+        // Deny: refused, not executed, never retried.
+        let host = tokio::spawn({
+            let rx = rx.clone();
+            async move {
+                let approval = rx.lock().await.recv().await.unwrap();
+                approval.reply.send(crate::engine::Decision::Deny).expect("tool still waiting");
+            }
+        });
+        let denied = call(&tools, "desktop_act", sensitive.clone()).await.unwrap_err().to_string();
+        host.await.unwrap();
+        assert!(denied.contains("denied by the host approval gate"), "{denied}");
+        assert!(denied.contains("not executed"), "{denied}");
+        // Cancel (prompt dropped): a refusal, never a silent approval.
+        let host = tokio::spawn({
+            let rx = rx.clone();
+            async move {
+                drop(rx.lock().await.recv().await.unwrap());
+            }
+        });
+        let cancelled = call(&tools, "desktop_act", sensitive.clone()).await.unwrap_err().to_string();
+        host.await.unwrap();
+        assert!(cancelled.contains("approval prompt was cancelled"), "{cancelled}");
+        // Without a gate the sensitive action is refused; the model's flag is irrelevant.
+        let bare = Root::new().tools(false, true);
+        let out = call(&bare, "desktop_act", sensitive).await.unwrap_err().to_string();
+        assert!(out.contains("not attached here"), "{out}");
+    }
+
+    /// The allow leg proven by its side effect: a host-approved sensitive action reaches
+    /// the driver, and a denied one never does. A fake `gnome-calculator` first on PATH
+    /// records its argv; the approval decides which of the two identical calls ran.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn desktop_approved_action_runs_and_denied_never_reaches_the_driver() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+
+        struct EnvGuard {
+            previous: Vec<(&'static str, Option<OsString>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Root::new();
+        let bin = root.0.join("bin");
+        let ran = root.0.join("calculator-ran");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("gnome-calculator");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\nprintf '%s' \"$@\" > '{}'\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = EnvGuard { previous: Vec::new() };
+        for name in ["PATH", "DISPLAY", "WAYLAND_DISPLAY", "LYONFALL_DESKTOP_SOCKET"] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        // SAFETY: this test runs with --test-threads=1 and EnvGuard restores every variable.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tools = root.tools(false, true).with_approvals(tx);
+        let open = json!({"command":"open calculator"});
+        // Allowed once: the driver runs and the call succeeds with its own summary.
+        let run = tokio::spawn({
+            let tools = tools.clone();
+            let open = open.clone();
+            async move { call(&tools, "desktop_reflex", open).await.map_err(|e| e.to_string()) }
+        });
+        let approval = rx.recv().await.unwrap();
+        assert!(approval.once_only && approval.summary.contains("open_app"), "{}", approval.summary);
+        approval.reply.send(crate::engine::Decision::Once).expect("tool still waiting");
+        let out = run.await.unwrap().expect("an approved action succeeds");
+        assert!(out.contains("calculator"), "{out}");
+        // The driver is launched asynchronously: poll for its marker instead of racing it.
+        let mut marker = None;
+        for _ in 0..20 {
+            if let Ok(text) = std::fs::read_to_string(&ran) {
+                marker = Some(text);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(marker.as_deref(), Some(""), "the driver was launched with no arguments");
+        // The same call again prompts again: a grant is once-only, so deny it and the
+        // driver is not launched a second time.
+        std::fs::remove_file(&ran).unwrap();
+        let run = tokio::spawn({
+            let tools = tools.clone();
+            let open = open.clone();
+            async move { call(&tools, "desktop_reflex", open).await.map_err(|e| e.to_string()) }
+        });
+        let approval = rx.recv().await.expect("a second identical call prompts again");
+        approval.reply.send(crate::engine::Decision::Deny).expect("tool still waiting");
+        let refused = run.await.unwrap().expect_err("a denied action fails");
+        assert!(refused.contains("denied by the host approval gate") && refused.contains("not executed"), "{refused}");
+        assert!(!ran.exists(), "a denied action reached the driver");
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -6228,6 +6925,85 @@ mod tests {
         assert!(tools.shell_command("true").is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_write_uses_private_tmp_and_leaves_no_residue() {
+        let root = Root::new();
+        let tools = root.tools(true, true).with_sandbox(SandboxPolicy::WorkspaceWrite);
+        if SandboxPolicy::WorkspaceWrite.backend() == "unavailable" {
+            return;
+        }
+        let sentinel = std::env::temp_dir().join(format!("lyon-host-sentinel-{}", std::process::id()));
+        std::fs::write(&sentinel, "host").unwrap();
+        let value: Value = serde_json::from_str(
+            &call(
+                &tools,
+                "shell",
+                json!({"command": "echo private > \"$TMPDIR/private.txt\" && test \"$(cat \"$TMPDIR/private.txt\")\" = private && printf %s \"$TMPDIR\""}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["status"], 0, "{value}");
+        if SandboxPolicy::WorkspaceWrite.private_tmp_namespace() {
+            assert_eq!(value["stdout"], "/tmp", "{value}");
+            assert!(std::fs::read_to_string(&sentinel).unwrap() == "host");
+            assert!(!root.0.join(".lyon-tmp").exists(), "workspace temp directory was created");
+            assert!(!std::env::temp_dir().join("private.txt").exists());
+            let again: Value = serde_json::from_str(
+                &call(&tools, "shell", json!({"command": "test ! -e /tmp/private.txt"}))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(again["status"], 0, "{again}");
+        }
+        let ro: Value = serde_json::from_str(
+            &call(
+                &tools.clone().with_sandbox(SandboxPolicy::ReadOnly),
+                "shell",
+                json!({"command": "touch /tmp/ro-blocked"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(ro["status"], 0, "{ro}");
+        assert!(!std::env::temp_dir().join("ro-blocked").exists());
+        std::fs::write(&sentinel, "host").unwrap();
+        let task = tokio::spawn({
+            let tools = tools.clone();
+            async move {
+                call(
+                    &tools,
+                    "shell",
+                    json!({"command": "(sleep 1; echo late > /tmp/lyon-late) & touch ready && wait"}),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.0.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!std::env::temp_dir().join("lyon-late").exists(), "delayed descendant wrote host /tmp");
+        drop(tools);
+        if SandboxPolicy::WorkspaceWrite.private_tmp_namespace() {
+            assert!(!root.0.join(".lyon-tmp").exists(), "workspace temp directory was created");
+        } else if let Ok(entries) = std::fs::read_dir(root.0.join(".lyon-tmp")) {
+            assert_eq!(entries.count(), 0, "cancellation left session temp files");
+        }
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "host");
+        let _ = std::fs::remove_file(sentinel);
+    }
+
     #[tokio::test]
     async fn shell_has_clean_environment_and_correct_cwd() {
         let root = Root::new();
@@ -6315,6 +7091,32 @@ mod tests {
             Some(expected) => assert_eq!(entry, Some((OsStr::new("LYON_PSTACK_CHILD"), Some(expected)))),
             None => assert_eq!(entry, None, "no host marker, none in the shell's environment"),
         }
+    }
+
+    // [WIN-P0-10] The instrumented executor itself: a stub directory put in front of the
+    // shell's `PATH` shadows whatever executable a script names, and every script that
+    // reaches the executor is recorded. Together they let a test name a real destructive
+    // command and prove, from the executor's own record, that it did or did not run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_shell_path_shadows_the_named_tool_and_records_the_transcript() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Root::new();
+        let bin = root.0.join("stub-bin");
+        let log = root.0.join("stub-calls.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("vssadmin");
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf 'vssadmin %s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = root.tools(false, true).with_shell_path(bin.clone());
+        assert!(!tools.pools_shell(), "a fresh shell per command, so the stub is in front");
+        Tools::clear_shell_transcript();
+        let result = call(&tools, "shell", json!({"command": "vssadmin delete shadows /all"})).await.unwrap();
+        assert!(result.contains("\"status\":0"), "{result}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "vssadmin delete shadows /all\n");
+        let recorded = Tools::shell_transcript().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert!(recorded.iter().any(|cmd| cmd == "vssadmin delete shadows /all"), "{recorded:?}");
+        Tools::clear_shell_transcript();
     }
 
     #[cfg(unix)]
@@ -6490,6 +7292,135 @@ mod tests {
             !root.0.join("escaped").exists(),
             "background descendant survived cancellation"
         );
+    }
+
+    /// Injected containment failure on a running child (no Windows job is suspended here):
+    /// the child is terminated and reaped, and a healthy cleanup stays quiet.
+    #[tokio::test]
+    async fn failed_containment_terminates_and_reaps_a_running_child() {
+        let mut command = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "/bin/sh" });
+        if cfg!(windows) {
+            command.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        } else {
+            command.args(["-c", "sleep 30"]);
+        }
+        command.kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        let error = contain_child(&mut child, |_| None).await.unwrap_err().to_string();
+        assert!(error.contains("containment"), "{error}");
+        assert!(!error.contains("reap") && !error.contains("termination"), "{error}");
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "failed containment did not reap the child"
+        );
+    }
+
+    #[test]
+    fn shell_decoder_prefers_utf8_and_falls_back_to_strict_gbk() {
+        fn gbk(code_page: u32, strict: bool, bytes: &[u8]) -> Option<String> {
+            assert_eq!(code_page, 936);
+            assert!(strict);
+            match bytes {
+                b"\xd6\xd0\xce\xc4" => Some("中文".into()),
+                b"a\xd6\xd0\xce\xc4z" => Some("a中文z".into()),
+                _ => None,
+            }
+        }
+        assert_eq!(decode_shell_bytes_with(b"\xd6\xd0\xce\xc4", 65001, gbk, Cut::default()), "中文");
+        assert_eq!(decode_shell_bytes_with(b"\xd6\xd0\xce\xc4", 936, gbk, Cut::default()), "中文");
+        assert_eq!(decode_shell_bytes_with(b"a\xd6\xd0\xce\xc4z", 65001, gbk, Cut::default()), "a中文z");
+
+        fn bypass(_: u32, _: bool, _: &[u8]) -> Option<String> {
+            panic!("valid UTF-8 or empty output must bypass code-page fallback")
+        }
+        assert_eq!(decode_shell_bytes_with("中文".as_bytes(), 65001, bypass, Cut::default()), "中文");
+        assert_eq!(decode_shell_bytes_with(b"mixed ascii", 936, bypass, Cut::default()), "mixed ascii");
+        assert_eq!(decode_shell_bytes_with(b"", 65001, bypass, Cut::default()), "");
+    }
+
+    #[test]
+    fn shell_decoder_trims_only_known_cut_boundaries() {
+        fn bypass(_: u32, _: bool, _: &[u8]) -> Option<String> {
+            panic!("a cut UTF-8 boundary must not be reinterpreted as GBK")
+        }
+        // A complete capture drops nothing: CP936 pairs, CP1252 high bytes and invalid
+        // UTF-8 all survive as their own decoding.
+        assert_eq!(decode_shell_bytes(b"abc\xe4\xb8"), "abc\u{FFFD}");
+        assert_eq!(decode_shell_bytes(b"\xb8\xadabc"), "\u{FFFD}\u{FFFD}abc");
+        assert_eq!(decode_shell_bytes(b"\xd6\xd0\xce\xc4"), "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            decode_shell_bytes_with(b"\xd6\xd0\xce\xc4", 936, |cp, strict, _| {
+                assert_eq!((cp, strict), (936, true));
+                Some("中文".into())
+            }, Cut::default()),
+            "中文"
+        );
+        assert_eq!(
+            decode_shell_bytes_with(b"ok\xe9", 1252, |cp, strict, _| {
+                assert_eq!((cp, strict), (1252, false));
+                Some("oké".into())
+            }, Cut::default()),
+            "oké"
+        );
+        // The character a known cut split is the only thing dropped.
+        assert_eq!(
+            decode_shell_bytes_with(b"abc\xe4\xb8", 65001, bypass, Cut { start: false, end: true }),
+            "abc"
+        );
+        assert_eq!(
+            decode_shell_bytes_with(b"\xb8\xadabc", 65001, bypass, Cut { start: true, end: false }),
+            "abc"
+        );
+        assert_eq!(
+            decode_shell_bytes_with(b"\xad\xe6\x96\x87", 936, bypass, Cut { start: true, end: false }),
+            "文"
+        );
+        let gbk = |code_page: u32, strict: bool, bytes: &[u8]| {
+            assert_eq!((code_page, strict), (936, true));
+            (bytes == b"a\xd6\xd0").then(|| "a中".to_owned())
+        };
+        assert_eq!(
+            decode_shell_bytes_with(b"a\xd6\xd0\xce", 936, gbk, Cut { start: false, end: true }),
+            "a中"
+        );
+
+        let mut strict_calls = 0;
+        let malformed = decode_shell_bytes_with(b"\xd6\xd0\xff", 65001, |cp, strict, _| {
+            strict_calls += 1;
+            assert_eq!(cp, 936);
+            assert!(strict);
+            None
+        }, Cut::default());
+        assert_eq!(strict_calls, 1, "malformed bytes must not use permissive ACP");
+        assert!(malformed.contains('\u{FFFD}'));
+        // Windows validates CP936 through the API itself, not only CP_UTF8.
+        assert_eq!(conversion_flags(65001, true), MB_ERR_INVALID_CHARS);
+        assert_eq!(conversion_flags(936, true), MB_ERR_INVALID_CHARS);
+        assert_eq!(conversion_flags(936, false), 0);
+        assert_eq!(conversion_flags(1252, true), 0);
+    }
+
+    #[test]
+    fn gbk_validator_rejects_malformed_byte_sequences() {
+        for valid in [
+            &b""[..],
+            b"plain ascii",
+            b"\xd6\xd0\xce\xc4",
+            b"\x81\x40",
+            b"\xfe\xfe",
+        ] {
+            assert!(valid_gbk(valid), "{valid:?}");
+        }
+        for malformed in [
+            &b"\x80"[..],
+            b"\xd6",
+            b"\xd6\xd0\xce",
+            b"\x81\x7f",
+            b"\x81\xff",
+            b"\xff\x40",
+        ] {
+            assert!(!valid_gbk(malformed), "{malformed:?}");
+        }
     }
 
     /// A delegated worker's shell guard stays armed after a normal exit: nothing the
@@ -7832,6 +8763,303 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    struct Root(std::path::PathBuf);
+
+    impl Root {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lyon-tools-test-{}-{}",
+                std::process::id(),
+                crate::platform::serial()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn tools(&self, write: bool, shell: bool) -> Tools {
+            Tools::new(&self.0, write, shell).unwrap()
+        }
+
+        /// A fixture that may run shell commands on Windows: a restricted policy has no
+        /// backend here, so every permitted lifecycle test selects the off policy.
+        fn permitted(&self, write: bool, shell: bool) -> Tools {
+            self.tools(write, shell).with_sandbox(SandboxPolicy::Off)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
+        tools.call(name, &args.to_string()).await
+    }
+
+    /// Restricted policies are refused on Windows before any command runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_restricted_policies_refuse_shell_commands() {
+        let root = Root::new();
+        assert_eq!(SandboxPolicy::WorkspaceWrite.backend(), "unavailable");
+        for tools in [
+            root.tools(true, true),
+            root.tools(true, true).with_sandbox(SandboxPolicy::ReadOnly),
+        ] {
+            let refused = call(&tools, "shell", json!({"command": "echo leaked > leaked.txt"}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("unavailable"), "{refused}");
+            assert!(!root.0.join("leaked.txt").exists());
+        }
+    }
+
+    /// [LHE-P2-2] Windows: a heavy command cut at its cutoff must release its pipes
+    /// (`drain_bounded_read`'s exit cutoff, since a killed child's descendants can
+    /// hold the handles open), kill the job, and leave the tool usable: the next
+    /// shell call runs and reports normally instead of inheriting a stale permit,
+    /// a hung read or a leaked group. Runs only on Windows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lhe_p2_2_windows_interrupted_heavy_command_releases_pipes_and_the_next_call_recovers() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let root = Root::new();
+        let tools = root.permitted(false, true);
+        // A heavy-class command (ffmpeg) that never finishes: `timeout_secs` cuts it.
+        let started = std::time::Instant::now();
+        let error = call(&tools, "shell", json!({"command": "ffmpeg -f lavfi -i color=c=black:s=16x16 -t 600 out.mp4", "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shell timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10), "the cutoff releases the read promptly: {:?}", started.elapsed());
+        // The output file, if the encoder got that far, is inside the workspace and is
+        // not a handle the next call trips over.
+        let _ = std::fs::remove_file(root.0.join("out.mp4"));
+        // Recovery: the next heavy command with a longer explicit timeout completes,
+        // the short default still applies to a probe, and the heavy default to a build.
+        let probe: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "echo recovered"})).await.unwrap()).unwrap();
+        assert_eq!(probe["status"], 0, "{probe}");
+        assert!(probe["stdout"].as_str().unwrap().contains("recovered"), "{probe}");
+        assert_eq!(shell_timeout_for("cargo build", None), HEAVY_SHELL_TIMEOUT);
+        assert_eq!(shell_timeout_for("dir", None), SHELL_TIMEOUT);
+        // A second cut, right after the first, is handled the same way: no residue.
+        let again = call(&tools, "shell", json!({"command": "ffmpeg -f lavfi -i color=c=black:s=16x16 -t 600 out2.mp4", "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(again.contains("shell timed out"), "{again}");
+        let after: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "echo still-here"})).await.unwrap()).unwrap();
+        assert!(after["stdout"].as_str().unwrap().contains("still-here"), "{after}");
+    }
+
+    const LEAF: &str = "tools::windows_tests::windows_process_tree_leaf";
+    const LEAF_STARTED: &str = "grandchild.started";
+    const LEAF_PID: &str = "grandchild.pid";
+    const LEAF_ESCAPED: &str = "escaped.txt";
+    /// Comfortably later than the timeout the command is given.
+    const LEAF_DELAY: Duration = Duration::from_secs(20);
+    /// Extra wait past the leaf's own delay when checking for its marker.
+    const LEAF_CHECK: Duration = Duration::from_secs(1);
+
+    /// The grandchild the tree scripts start through the shell. An ordinary suite run has
+    /// no `tree.flag` in its working directory, so it returns at once.
+    #[test]
+    fn windows_process_tree_leaf() {
+        if !std::path::Path::new("tree.flag").exists() {
+            return;
+        }
+        std::fs::write(LEAF_PID, std::process::id().to_string()).unwrap();
+        std::fs::write(LEAF_STARTED, "").unwrap();
+        std::thread::sleep(LEAF_DELAY);
+        let _ = std::fs::write(LEAF_ESCAPED, "leaked");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// A handle on the process behind `pid`. A handle stays valid across the process's
+    /// death, so waiting on it proves termination where an absent marker only suggests it.
+    struct Process(*mut std::ffi::c_void);
+
+    impl Process {
+        fn open(pid: u32) -> Option<Self> {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            }
+            // SYNCHRONIZE: wait for the process to end without any right to alter it.
+            let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+            (!handle.is_null()).then_some(Self(handle))
+        }
+
+        /// Whether the process ended within `within`.
+        fn wait(&self, within: Duration) -> bool {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+            }
+            unsafe { WaitForSingleObject(self.0, within.as_millis() as u32) == 0 }
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// An unrelated process containment must never touch; killed on drop so an assertion
+    /// that fails still cleans it up.
+    struct Sentinel(std::process::Child);
+
+    impl Sentinel {
+        fn spawn() -> Self {
+            let child = std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+
+        fn alive(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Writes the cmd tree into `root`: `parent.cmd` starts `child.cmd`, which starts the
+    /// leaf, so the command the shell runs has a grandchild below it.
+    fn tree(root: &Root) {
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(root.0.join("tree.flag"), "").unwrap();
+        std::fs::write(
+            root.0.join("child.cmd"),
+            format!(
+                "@echo off\r\nstart \"\" /B \"{}\" --exact {LEAF}\r\nping -n 30 127.0.0.1 >nul\r\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("parent.cmd"),
+            "@echo off\r\nstart \"\" /B cmd /D /S /C child.cmd\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+    }
+
+    async fn wait_for(root: &Root, name: &str, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if root.0.join(name).exists() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits for the leaf's readiness marker, then opens a handle on the process it names:
+    /// both prove the tree really started before the test ends it.
+    async fn ready_leaf(root: &Root) -> Process {
+        assert!(
+            wait_for(root, LEAF_STARTED, Duration::from_secs(10)).await,
+            "the grandchild never started"
+        );
+        let pid: u32 = std::fs::read_to_string(root.0.join(LEAF_PID))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let leaf = Process::open(pid).expect("a handle on the running grandchild");
+        assert!(!leaf.wait(Duration::ZERO), "the grandchild had already ended");
+        leaf
+    }
+
+    async fn shell_recovers(tools: &Tools) {
+        let recovered: Value = serde_json::from_str(
+            &call(tools, "shell", json!({"command": "echo recovered"})).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recovered["status"], 0, "{recovered}");
+        assert!(recovered["stdout"].as_str().unwrap().contains("recovered"), "{recovered}");
+    }
+
+    /// A self-contained cmd process tree (no optional external encoder): allowed completion
+    /// works, and the timeout kills child and grandchild by job containment. Readiness is
+    /// proven by the grandchild's marker and process handle, the marker it would write well
+    /// after the timeout never appears, and an unrelated sentinel is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_process_tree_timeout_kills_descendants_by_handle() {
+        let root = Root::new();
+        let tools = root.permitted(true, true);
+        std::fs::write(root.0.join("ok.cmd"), "@echo off\r\necho done> allowed.txt\r\n").unwrap();
+        let ok: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "ok.cmd"})).await.unwrap()).unwrap();
+        assert_eq!(ok["status"], 0, "{ok}");
+        assert!(root.0.join("allowed.txt").exists());
+
+        tree(&root);
+        let mut sentinel = Sentinel::spawn();
+        let running = tools.clone();
+        let task = tokio::spawn(async move {
+            // The timeout clock starts before readiness, so it must outlast the
+            // ten-second readiness wait and still leave startup margin.
+            call(&running, "shell", json!({"command": "parent.cmd", "timeout_secs": 15})).await
+        });
+        let leaf = ready_leaf(&root).await;
+        let ready = tokio::time::Instant::now();
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("shell timed out"), "{error}");
+        assert!(leaf.wait(Duration::from_secs(5)), "the timeout did not end the grandchild");
+        assert!(sentinel.alive(), "unrelated sentinel was killed");
+        tokio::time::sleep_until(ready + LEAF_DELAY + LEAF_CHECK).await;
+        assert!(!root.0.join(LEAF_ESCAPED).exists(), "grandchild outlived the timeout");
+        shell_recovers(&tools).await;
+    }
+
+    /// Cancelling the call ends the same tree: the grandchild's handle is signalled, its
+    /// later marker never appears, and the sentinel survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_process_tree_cancellation_kills_descendants_by_handle() {
+        let root = Root::new();
+        let tools = root.permitted(true, true);
+        tree(&root);
+        let mut sentinel = Sentinel::spawn();
+        let running = tools.clone();
+        let task = tokio::spawn(async move {
+            call(&running, "shell", json!({"command": "parent.cmd", "timeout_secs": 30})).await
+        });
+        let leaf = ready_leaf(&root).await;
+        let ready = tokio::time::Instant::now();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(leaf.wait(Duration::from_secs(5)), "cancellation did not end the grandchild");
+        assert!(sentinel.alive(), "unrelated sentinel was killed");
+        tokio::time::sleep_until(ready + LEAF_DELAY + LEAF_CHECK).await;
+        assert!(!root.0.join(LEAF_ESCAPED).exists(), "grandchild outlived cancellation");
+        shell_recovers(&tools).await;
+    }
+}
+
 fn ambiguous_bom(index: usize, target: &str) -> String {
     let snippet: String = crate::store::redact_output(target).chars().take(60).collect();
     format!(

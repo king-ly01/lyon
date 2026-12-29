@@ -322,29 +322,19 @@ fn voice_staging(root: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-fn voice_archive(root: &Path, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
-    let work = root.join(format!("archive-{}", crate::platform::serial()));
-    let src = work.join("src");
-    std::fs::create_dir_all(&src)?;
+fn voice_archive(_root: &Path, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    // In-process fixture: no external tar (or Git Bash tar) on PATH is needed.
+    let encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
     for (name, bytes) in files {
-        let path = src.join(name);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(&path, bytes)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, name, *bytes)?;
     }
-    let archive = work.join("fixture.tar.bz2");
-    let made = std::process::Command::new("tar")
-        .arg("-cjf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&src)
-        .arg(".")
-        .output()?;
-    assert!(
-        made.status.success(),
-        "tar -cjf: {}",
-        String::from_utf8_lossy(&made.stderr)
-    );
-    Ok(std::fs::read(&archive)?)
+    let encoder = builder.into_inner()?;
+    Ok(encoder.finish()?)
 }
 
 fn voice_runtime_archive_parts() -> (&'static str, &'static str) {
@@ -2604,8 +2594,8 @@ fn terminal53_voice_auto_prefers_ready_native_then_http_without_mirror() -> Resu
 }
 
 #[test]
-fn terminal53_voice_audio_path_provisions_native_while_microphone_stays_download_free() -> Result<()> {
-    let marker = "LYON_TEST_VOICE_AUDIO_PROVISION25";
+fn terminal53_voice_audio_path_requires_explicit_setup_like_microphone() -> Result<()> {
+    let marker = "LYON_TEST_VOICE_AUDIO_NO_PROVISION25";
     if std::env::var_os(marker).is_none() {
         let root = std::env::temp_dir().join(format!("lyon-voice-audio-provision-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2613,7 +2603,7 @@ fn terminal53_voice_audio_path_provisions_native_while_microphone_stays_download
         let (mirror, stop, server) = voice_loopback_mirror(&root, false)?;
         let status = {
             let mut command = voice_child_command(
-                "terminal53_voice_audio_path_provisions_native_while_microphone_stays_download_free",
+                "terminal53_voice_audio_path_requires_explicit_setup_like_microphone",
                 marker,
                 &root,
                 false,
@@ -2663,7 +2653,7 @@ fn terminal53_voice_audio_path_provisions_native_while_microphone_stays_download
     assert!(crate::voice::sherpa_bin_path().is_none(), "microphone path downloaded the runtime");
     let saved = std::fs::read(&config)?;
 
-    // Explicit /voice <audio-path> keeps legacy auto provisioning.
+    // Explicit /voice <audio-path> requires /voice setup too: no implicit provisioning.
     std::fs::write(root.join("speech.wav"), crate::voice::encode_wav(&speech(), sr as u32))?;
     let mut out = Screen::new(Vec::new(), true);
     let mut state = State { live: true, ..Default::default() };
@@ -2688,20 +2678,23 @@ fn terminal53_voice_audio_path_provisions_native_while_microphone_stays_download
         true,
     )?;
     let task = stt.expect("explicit /voice <audio-path> starts a transcription task");
-    let _ = rt.block_on(task);
-    assert!(
-        voice_native_ready("sensevoice-small"),
-        "explicit /voice <audio-path> must provision the native model in auto"
-    );
+    let message = match rt.block_on(task) {
+        Ok(Err(error)) => error.to_string(),
+        Ok(Ok(_)) => panic!("missing model must fail without provisioning"),
+        Err(error) => panic!("transcription task failed: {error}"),
+    };
+    assert!(message.contains("setup"), "error points at explicit setup: {message}");
+    assert!(!voice_native_ready("sensevoice-small"), "audio path must not provision the model");
+    assert!(crate::voice::sherpa_bin_path().is_none(), "audio path must not provision the runtime");
     let after: VoiceConfig = serde_json::from_slice(&std::fs::read(&config)?)?;
     let before_cfg: VoiceConfig = serde_json::from_slice(&saved)?;
     assert_eq!(after.source, before_cfg.source);
-    assert_eq!(after.native_model, crate::voice::BUILTIN_MODEL_ID);
-    assert_eq!(after.local_engine, "native");
+    assert_eq!(after.native_model, before_cfg.native_model);
+    assert_eq!(after.local_engine, "native", "legacy auto normalizes to native without provisioning");
     let voice_dir = crate::voice::voice_data_dir();
     assert!(
         voice_staging(&voice_dir).is_empty(),
-        "audio provisioning leaves no staging: {:?}",
+        "audio path leaves no staging: {:?}",
         voice_staging(&voice_dir)
     );
     rt.shutdown_background();
@@ -3019,6 +3012,79 @@ fn terminal53_voice_completion_fills_draft_not_picker_query() -> Result<()> {
         preview.ephemeral_hint.as_ref().is_some_and(|(hint, _)| hint.contains("已填入输入框")),
         "preview completion still sets its hint"
     );
+    Ok(())
+}
+
+#[test]
+fn terminal_voice_capture_keys_precedence_and_cancelled_stt_no_dispatch() -> Result<()> {
+    use crate::voice::{TranscriptionResult, VoiceConfig};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let handle = rt.handle().clone();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let waiting = gate.clone();
+    let mut stt: Option<tokio::task::JoinHandle<Result<TranscriptionResult>>> = Some(handle.spawn(async move {
+        waiting.notified().await;
+        Ok(TranscriptionResult {
+            text: "cancelled-late".into(),
+            raw_text: "cancelled-late".into(),
+            detected_language: "en".into(),
+            backend_used: "test".into(),
+            audio_ms: 0,
+            stt_ms: 0,
+            polished: false,
+            notice: None,
+        })
+    }));
+    let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+    let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    // Active capture/STT consumes repeated recording shortcuts (Press, Repeat and
+    // Release) before any dialog or editor dispatch.
+    for key in [
+        f8.clone(),
+        KeyEvent::new_with_kind(KeyCode::F(8), KeyModifiers::NONE, KeyEventKind::Repeat),
+        alt_v.clone(),
+        KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::ALT, KeyEventKind::Repeat),
+        KeyEvent::new_with_kind(KeyCode::F(8), KeyModifiers::NONE, KeyEventKind::Release),
+    ] {
+        assert!(voice_record_shortcut(&key));
+    }
+    let mut state = State { live: true, draft: "kept draft".into(), cursor: 4, ..Default::default() };
+    // Without a modal, Enter finishes capture and Esc cancels capture/STT.
+    assert!(!voice_key_yields_to_dialog(&state, &enter));
+    assert!(!voice_key_yields_to_dialog(&state, &esc));
+    // An approval, question or update prompt owns Enter/Esc first.
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    let approval = State {
+        approval: Some(crate::engine::Approval {
+            rule: None,
+            once_only: false,
+            sandbox_choice: crate::engine::SandboxChoice::None,
+            name: "shell".into(),
+            summary: "test".into(),
+            reply: crate::engine::ApprovalReply::new(reply),
+        }),
+        ..Default::default()
+    };
+    assert!(voice_key_yields_to_dialog(&approval, &enter));
+    assert!(voice_key_yields_to_dialog(&approval, &esc));
+    // A picker is dismissed by Esc before STT cancellation and leaves STT pending.
+    let mut picker = voice_config_picker(&VoiceConfig::default(), None);
+    picker.query = "model".into();
+    state.picker = Some(picker);
+    state.selected = 1;
+    assert!(!voice_esc_cancels(&state, true, &esc));
+    assert!(matches!(state.key(esc.clone()), Action::None));
+    assert!(state.picker.is_none());
+    assert!(stt.is_some() && !stt.as_ref().unwrap().is_finished());
+    // Without a dialog, Esc aborts STT; the taken handle cannot dispatch a transcript.
+    assert!(voice_esc_cancels(&state, true, &esc));
+    let task = stt.take().unwrap();
+    task.abort();
+    assert!(rt.block_on(task).unwrap_err().is_cancelled());
+    assert!(stt.is_none(), "cancelled STT has no handle left for completion dispatch");
+    assert_eq!(state.draft, "kept draft");
     Ok(())
 }
 

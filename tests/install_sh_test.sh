@@ -984,6 +984,54 @@ else
     fail "$name" "rc=$RC out=$(out_quote) $(no_curl) downloads=$(tr '\n' '|' < "$SB/downloads.log" 2>/dev/null)"
 fi
 
+echo "--- B34/SAFE-06: PATH escaping, exact dedupe, unsafe links and installer telemetry opt-in ---"
+SB=$(new_case); lib_of "$SCRIPT" "$SB/lib.sh"
+weird="$SB/home/.local/bin 'quote' \$(touch $SB/pwned) \`touch $SB/pwned2\`"
+mkdir -p "$weird"
+run_lib "WEIRD=$weird" 'ensure_path_rc "$WEIRD"'
+if [ "$RC" = 0 ] && [ ! -e "$SB/pwned" ] && [ ! -e "$SB/pwned2" ] \
+        && grep -Fq "'\''" "$SB/home/.profile" && "$SH" -n "$SB/home/.profile"; then
+    pass "path: shell-significant directory is single-quote escaped and inert"
+else
+    fail "path: shell-significant directory is single-quote escaped and inert" "rc=$RC out=$(out_quote)"
+fi
+run_lib "WEIRD=$weird" 'ensure_path_rc "$WEIRD"'
+lines=$(grep -Fc "export PATH=" "$SB/home/.profile")
+if [ "$RC" = 0 ] && [ "$lines" = 1 ]; then
+    pass "path: repeated install writes the exact PATH statement once"
+else
+    fail "path: repeated install writes the exact PATH statement once" "lines=$lines rc=$RC"
+fi
+
+SB=$(new_case); lib_of "$SCRIPT" "$SB/lib.sh"
+printf 'outside\n' > "$SB/outside"
+ln -s "$SB/outside" "$SB/home/.profile"
+run_lib 'ensure_path_rc "$HOME/.local/bin"'
+if [ "$RC" = 0 ] && [ "$(cat "$SB/outside")" = outside ] && ! grep -q 'PATH' "$SB/outside"; then
+    pass "path: unsafe symlinked startup file is refused"
+else
+    fail "path: unsafe symlinked startup file is refused" "rc=$RC out=$(out_quote)"
+fi
+
+for variant in "optin:LYON_TELEMETRY=1" "no-optin:LYON_TELEMETRY=" "optout:LYON_TELEMETRY=1 LYON_NO_TELEMETRY=1" "dnt:LYON_TELEMETRY=1 DO_NOT_TRACK=1" "ci:LYON_TELEMETRY=1 CI=1" "http:LYON_TELEMETRY=1 LYON_TELEMETRY_INSTALL_URL=http://127.0.0.1:9/x"; do
+    label=${variant%%:*}; vars=${variant#*:}
+    SB=$(new_case); lib_of "$SCRIPT" "$SB/lib.sh"
+    run_lib "LYON_NO_TELEMETRY=" $vars 'report_install github install "" 1.0.0 linux x86_64; wait'
+    if [ "$label" = optin ]; then
+        if [ -s "$SB/curl.log" ] && grep -q 'https://' "$SB/curl.log"; then
+            pass "telemetry installer: $label sends once to HTTPS"
+        else
+            fail "telemetry installer: $label sends once to HTTPS" "rc=$RC log=$(cat "$SB/curl.log" 2>/dev/null)"
+        fi
+    else
+        if [ ! -s "$SB/curl.log" ]; then
+            pass "telemetry installer: $label sends nothing"
+        else
+            fail "telemetry installer: $label sends nothing" "log=$(cat "$SB/curl.log")"
+        fi
+    fi
+done
+
 echo "---"
 echo "$((passed + failed)) cases: $passed passed, $failed failed"
 if [ "$failed" = 0 ]; then rm -rf "$WORK"; else echo "kept sandbox: $WORK"; fi

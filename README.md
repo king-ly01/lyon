@@ -79,9 +79,11 @@ npm i -g ./lyon-npm-0.31.0-linux-x64.tgz      # 启动器 + 平台二进制，�
 ```
 
 ```powershell
-.\install.ps1 .\lyon-windows-x86_64.zip        # 或 $env:LYON_FILE = ... ；同目录有 SHA256SUMS 时自动核对
+.\install.ps1 .\lyon-windows-x86_64.zip        # 或 $env:LYON_FILE = ...；必须与 SHA256SUMS 同目录
 .\lyon.exe install                            # 安装到 %USERPROFILE%\.local\bin 并更新用户 PATH（--dir <path> 指定目录）
 ```
+
+Windows 离线 ZIP 安装强制校验同目录的 `SHA256SUMS`（Release 发布的整包校验表，每行 `<64 位十六进制 SHA-256>  <压缩包文件名>`，与 `.github/workflows/release.yml` 生成的归档级清单一致）；缺少该文件、清单格式错误、同一文件名重复或哈希不匹配都会在解压前拒绝安装。它校验的是 ZIP 压缩包本身，不是单独的 `lyon.exe` 清单。
 
 **HarmonyOS PC · Linux musl（Alpine 等纯静态环境）**
 

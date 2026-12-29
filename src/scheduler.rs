@@ -1,7 +1,7 @@
 use crate::{Result, platform};
 use std::{
     io::Read,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering as AtomicOrdering}},
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
@@ -45,6 +45,9 @@ pub struct Policy {
     pub tasks: usize,
     pub tokens: u64,
     pub requests: usize,
+    pub cost: u64,
+    pub price_in: u64,
+    pub price_out: u64,
 }
 
 impl Default for Policy {
@@ -55,11 +58,30 @@ impl Default for Policy {
             tasks: 64,
             tokens: 0,
             requests: 512,
+            cost: 0,
+            price_in: 0,
+            price_out: 0,
         }
     }
 }
 
+/// Bounded cooldown spread; never shortens the provider's requested wait.
+fn jittered_cooldown(duration: Duration) -> Duration {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: AtomicU64 = AtomicU64::new(0x517cc1b727220a95);
+    let bound = (duration / 8).min(Duration::from_millis(100)).as_millis() as u64;
+    if bound == 0 { return duration; }
+    let sample = SEED.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+    duration + Duration::from_millis((sample.wrapping_mul(6364136223846793005) >> 32) % (bound + 1))
+}
+
 impl Policy {
+    /// Provider admission starts at one in adaptive mode: each provider account is an
+    /// independent rate-limit domain, unlike the wider local agent pool.
+    pub fn provider_start(self) -> usize {
+        if self.mode == "auto" { 1 } else { self.ceiling }
+    }
+
     pub fn fixed(jobs: usize) -> Self {
         Self {
             mode: "manual",
@@ -128,6 +150,7 @@ impl Policy {
             tasks,
             tokens,
             requests,
+            ..
         } = policy;
         let mode = if matches!(mode, "auto" | "manual") {
             format!("{mode} {ceiling}")
@@ -162,11 +185,45 @@ pub struct Gate {
     policy: Policy,
     state: Mutex<State>,
     changed: Notify,
+    waiters: AtomicUsize,
+}
+
+struct Waiting(Arc<Gate>);
+
+impl Waiting {
+    fn new(gate: Arc<Gate>) -> Self {
+        gate.waiters.fetch_add(1, AtomicOrdering::SeqCst);
+        Self(gate)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
 }
 
 pub struct Slot(Arc<Gate>);
 
 impl Gate {
+    pub fn new_provider(policy: Policy) -> Arc<Self> {
+        let start = policy.provider_start();
+        Arc::new(Self {
+            state: Mutex::new(State {
+                active: 0,
+                limit: start,
+                successes: 0,
+                cooldown: None,
+                next_start: None,
+                contended: false,
+                blocked_until: None,
+            }),
+            changed: Notify::new(),
+            waiters: AtomicUsize::new(0),
+            policy,
+        })
+    }
+
     pub fn new(policy: Policy) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
@@ -179,12 +236,23 @@ impl Gate {
                 blocked_until: None,
             }),
             changed: Notify::new(),
+            waiters: AtomicUsize::new(0),
             policy,
         })
     }
 
     pub fn limit(&self) -> usize {
         self.state.lock().unwrap().limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiters(&self) -> usize {
+        self.waiters.load(AtomicOrdering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.state.lock().unwrap().active
     }
 
     pub fn check_pressure(&self) {
@@ -203,6 +271,7 @@ impl Gate {
     /// poll: a slot released while this task is between the check and the wait is not lost.
     /// Every path that frees or adds capacity ends in `notify_waiters()`.
     pub async fn acquire(self: &Arc<Self>) -> Slot {
+        let _waiting = Waiting::new(self.clone());
         loop {
             let wake = self.changed.notified();
             {
@@ -226,6 +295,7 @@ impl Gate {
         if self.policy.mode != "auto" {
             return self.acquire().await;
         }
+        let _waiting = Waiting::new(self.clone());
         loop {
             let wake = self.changed.notified();
             let look_again = {
@@ -273,7 +343,7 @@ impl Gate {
             return;
         }
         let now = Instant::now();
-        let until = now + duration;
+        let until = now + jittered_cooldown(duration);
         let mut state = self.state.lock().unwrap();
         state.limit = (state.limit / 2).max(1);
         state.blocked_until = Some(state.blocked_until.map_or(until, |current| current.max(until)));
@@ -326,12 +396,59 @@ pub struct Spend {
     pub tokens: u64,
     /// What the requests still in flight reserved against the token cap.
     pub in_flight: u64,
+    pub cost: u64,
+    pub denied: Option<&'static str>,
+    pub(crate) persist: Option<Arc<dyn Fn(usize, u64, u64, &'static str) -> crate::Result<()> + Send + Sync>>,
+    pub(crate) error: Option<String>,
 }
 
+impl Spend {
+    pub(crate) fn ledger_error(&self) -> Option<String> {
+        self.error.clone()
+    }
+
+    fn check(&self) -> Result<()> {
+        match &self.error {
+            Some(error) => Err(format!("turn budget ledger error: {error}").into()),
+            None => Ok(()),
+        }
+    }
+
+    fn save(&mut self, state: &'static str) -> Result<()> {
+        self.check()?;
+        if let Some(persist) = &self.persist {
+            if let Err(error) = persist(self.requests, self.tokens, self.in_flight, state) {
+                let text = format!("turn budget ledger error: {error}");
+                self.error = Some(error.to_string());
+                return Err(text.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_PRICE_PER_KTOK: u64 = 1_000_000;
+
 #[derive(Clone)]
-pub struct Budget(pub Policy, pub Arc<Mutex<Spend>>);
+pub struct Budget(
+    pub Policy,
+    pub Arc<Mutex<Spend>>,
+    pub Arc<tokio::sync::Mutex<()>>,
+    pub Option<Instant>,
+);
 
 impl Budget {
+    pub fn new(mut policy: Policy) -> Self {
+        policy.price_in = policy.price_in.min(MAX_PRICE_PER_KTOK);
+        policy.price_out = policy.price_out.min(MAX_PRICE_PER_KTOK);
+        Self(policy, Arc::default(), Arc::default(), None)
+    }
+
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.3 = deadline;
+        self
+    }
+
     /// Admits one request against the shared limits. The request is counted, and its
     /// `estimate` is reserved against the token cap together with everything spent and
     /// everything other requests still in flight reserved: requests that run at the
@@ -339,7 +456,49 @@ impl Budget {
     /// request that is never answered does not spend the cap. What the provider
     /// reports later replaces the estimate through [`Reservation::settle`].
     pub fn request(&self, estimate: u64) -> Result<Reservation> {
+        self.reserve(estimate, None)
+    }
+
+    /// Serializes requests under a monetary cap, matching the turn's single shared
+    /// spending window: concurrent callers wait their turn and later admissions see
+    /// the settled cost instead of all passing against the same stale total.
+    pub async fn admit(&self, estimate: u64) -> Result<Reservation> {
+        let gate = if self.0.cost > 0 {
+            Some(self.2.clone().lock_owned().await)
+        } else {
+            None
+        };
+        self.reserve(estimate, gate)
+    }
+
+    fn reserve(
+        &self,
+        estimate: u64,
+        gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Reservation> {
         let mut spend = self.1.lock().unwrap();
+        spend.check()?;
+        if let Some(deadline) = self.3 {
+            if spend.denied.is_none() && Instant::now() >= deadline {
+                spend.denied = Some("deadline");
+            }
+            if let Some(reason) = spend.denied {
+                return Err(format!("shared {reason} reached").into());
+            }
+        }
+        if self.0.cost > 0 {
+            let rate = self.0.price_in.max(self.0.price_out);
+            let prospective = estimate.saturating_mul(rate).saturating_add(999) / 1000;
+            if spend.denied.is_none()
+                && (spend.cost >= self.0.cost
+                    || spend.cost.saturating_add(prospective) > self.0.cost)
+            {
+                spend.denied = Some("cost_limit");
+            }
+            if let Some(reason) = spend.denied {
+                return Err(format!("shared {reason} reached").into());
+            }
+        }
         if spend.requests >= self.0.requests {
             return Err("shared request_limit reached".into());
         }
@@ -354,11 +513,33 @@ impl Budget {
         }
         spend.requests += 1;
         spend.in_flight += estimate;
+        if let Err(error) = spend.save("dispatched") {
+            spend.requests -= 1;
+            spend.in_flight = spend.in_flight.saturating_sub(estimate);
+            return Err(error);
+        }
         Ok(Reservation {
             budget: self.clone(),
             estimate,
             held: true,
+            deadline: self.3,
+            _gate: gate,
         })
+    }
+
+    pub fn mark_deadline(&self) {
+        let mut spend = self.1.lock().unwrap();
+        if spend.denied.is_none() {
+            spend.denied = Some("deadline");
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        self.1.lock().unwrap().denied
+    }
+
+    pub fn cost_spent(&self) -> u64 {
+        self.1.lock().unwrap().cost
     }
 }
 
@@ -369,35 +550,72 @@ pub struct Reservation {
     budget: Budget,
     estimate: u64,
     held: bool,
+    deadline: Option<Instant>,
+    _gate: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Reservation {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Records `usage` tokens as spent and releases the estimate.
-    pub fn settle(mut self, usage: u64) {
+    pub fn settle(self, usage: u64) -> Result<()> {
+        self.settle_usage(0, 0, usage)
+    }
+
+    pub fn settle_usage(mut self, prompt: u64, completion: u64, usage: u64) -> Result<()> {
         let mut spend = self.budget.1.lock().unwrap();
         if self.held {
             self.held = false;
             spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
         }
         spend.tokens = spend.tokens.saturating_add(usage);
+        if self.budget.0.cost > 0 {
+            let numerator = prompt
+                .saturating_mul(self.budget.0.price_in)
+                .saturating_add(completion.saturating_mul(self.budget.0.price_out));
+            let charge = numerator.saturating_add(999) / 1000;
+            spend.cost = spend.cost.saturating_add(charge);
+        }
+        spend.save("settled")
     }
 
-    fn release(&mut self) {
+    /// Refunds both token and request reservations for a request proven never dispatched.
+    pub fn unsent(mut self) -> Result<()> {
         if self.held {
             self.held = false;
-            let mut spend = self
-                .budget
-                .1
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut spend = self.budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
+            spend.requests = spend.requests.saturating_sub(1);
+            spend.save("refunded")?;
         }
+        Ok(())
+    }
+
+    /// Releases the token estimate of an attempted request, keeping the request count.
+    pub fn release(mut self) -> Result<()> {
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> Result<()> {
+        if !self.held {
+            return Ok(());
+        }
+        self.held = false;
+        let mut spend = self
+            .budget
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
+        spend.save("refunded")
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.release();
+        let _ = self.release_inner();
     }
 }
 
@@ -435,7 +653,7 @@ mod tests {
 
     #[test]
     fn in_flight_estimates_count_against_the_token_cap_until_settled() {
-        let budget = Budget(Policy { tokens: 1000, ..Policy::default() }, Arc::default());
+        let budget = Budget::new(Policy { tokens: 1000, ..Policy::default() });
         let admitted = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| scope.spawn(|| budget.request(400)))
@@ -459,8 +677,8 @@ mod tests {
         drop(held.pop());
         assert_eq!(budget.1.lock().unwrap().in_flight, 400);
         let last = budget.request(400).ok().unwrap();
-        last.settle(400);
-        held.remove(0).settle(400);
+        last.settle(400).unwrap();
+        held.remove(0).settle(400).unwrap();
         {
             let spend = budget.1.lock().unwrap();
             assert_eq!(spend.in_flight, 0);
@@ -848,7 +1066,7 @@ mod tests {
             let state = gate.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(state.active, 0, "a poisoned Slot::drop must still release the slot");
 
-            let budget = Budget(Policy { tokens: 100, ..Policy::default() }, Arc::default());
+            let budget = Budget::new(Policy { tokens: 100, ..Policy::default() });
             let reservation = budget.request(50).unwrap();
             let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _spend = budget.1.lock().unwrap();
@@ -889,9 +1107,182 @@ mod tests {
         drop(slot);
         assert_eq!(gate.state.lock().unwrap().active, 0);
 
-        let budget = Budget(Policy { tokens: 100, ..Policy::default() }, Arc::default());
+        let budget = Budget::new(Policy { tokens: 100, ..Policy::default() });
         let reservation = budget.request(50).unwrap();
         drop(reservation);
         assert_eq!(budget.1.lock().unwrap().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn run_06_cost_limit_boundary_matrix() {
+        for (steps, want_ok, want_deny) in [(999usize, 999, false), (1000, 1000, false), (1001, 1000, true)] {
+            let budget = Budget::new(Policy { cost: 1000, price_in: 1, price_out: 1, requests: 2000, ..Policy::default() });
+            let mut admitted = 0;
+            let mut denied = false;
+            for _ in 0..steps {
+                match budget.admit(10).await {
+                    Ok(reservation) => {
+                        admitted += 1;
+                        reservation.settle_usage(500, 500, 1000);
+                    }
+                    Err(error) => {
+                        assert!(error.to_string().contains("cost_limit"), "{error}");
+                        denied = true;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(admitted, want_ok, "steps={steps}");
+            assert_eq!(denied, want_deny, "steps={steps}");
+            assert!(budget.cost_spent() <= 1000);
+            if want_deny {
+                assert_eq!(budget.stop_reason(), Some("cost_limit"));
+                assert!(budget.admit(1).await.is_err(), "a denied cap stays closed");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_06_cost_limit_concurrent_reservations_share_one_cap() {
+        let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let budget = budget.clone();
+            tasks.spawn(async move {
+                match tokio::time::timeout(Duration::from_millis(80), budget.admit(1)).await {
+                    Ok(Ok(reservation)) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        reservation.settle_usage(1000, 0, 1000);
+                        true
+                    }
+                    Ok(Err(error)) => {
+                        assert!(error.to_string().contains("cost_limit"), "{error}");
+                        false
+                    }
+                    Err(_) => false,
+                }
+            });
+        }
+        let mut admitted = 0;
+        while let Some(result) = tasks.join_next().await {
+            admitted += usize::from(result.unwrap());
+        }
+        assert!(admitted <= 10, "admitted {admitted} reservations past a cap of 10");
+        assert_eq!(budget.cost_spent(), (admitted as u64) * 1);
+        assert_eq!(budget.stop_reason(), Some("cost_limit"));
+    }
+
+    #[tokio::test]
+    async fn run_06_deadline_stops_and_is_not_refunded() {
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let budget = Budget::new(Policy { cost: 100, price_in: 1, price_out: 1, ..Policy::default() })
+            .with_deadline(Some(deadline));
+        let reservation = budget.admit(1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        reservation.settle_usage(500, 500, 1000);
+        assert_eq!(budget.cost_spent(), 1, "work dispatched before the deadline is charged");
+        let error = budget.admit(1).await.err().unwrap().to_string();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(budget.admit(1).await.is_err(), "settling does not reopen an expired deadline");
+        assert_eq!(budget.stop_reason(), Some("deadline"));
+    }
+
+    #[tokio::test]
+    async fn run_06_cost_limit_prices_are_bounded_and_round_up() {
+        let budget = Budget::new(Policy {
+            cost: 100,
+            price_in: u64::MAX,
+            price_out: MAX_PRICE_PER_KTOK + 1,
+            ..Policy::default()
+        });
+        assert_eq!(budget.0.price_in, MAX_PRICE_PER_KTOK);
+        assert_eq!(budget.0.price_out, MAX_PRICE_PER_KTOK);
+        let rounded = Budget::new(Policy { cost: 100, price_in: 1, price_out: 0, ..Policy::default() });
+        rounded.admit(1).await.unwrap().settle_usage(1, 0, 1);
+        assert_eq!(rounded.cost_spent(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_06_single_request_cannot_admit_past_remaining_cost() {
+        let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        // 15k tokens at 1/k is prospective cost 15 against a hard limit of 10.
+        let error = budget.admit(15_000).await.err().unwrap().to_string();
+        assert!(error.contains("cost_limit"), "{error}");
+        assert_eq!(budget.stop_reason(), Some("cost_limit"));
+        assert_eq!(budget.cost_spent(), 0, "a refused request is never charged");
+
+        let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        budget.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
+        assert_eq!(budget.cost_spent(), 6);
+        let error = budget.admit(5_000).await.err().unwrap().to_string();
+        assert!(error.contains("cost_limit"), "{error}");
+        let exact = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        exact.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
+        exact.admit(4_000).await.unwrap().settle_usage(4_000, 0, 4_000);
+        assert_eq!(exact.cost_spent(), 10);
+    }
+}
+
+#[cfg(test)]
+mod w4_02_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn model03_provider_policy_starts_at_one_and_recovers_additively() {
+        assert_eq!(Policy::default().start(), 4, "local agent pool keeps its wider start");
+        assert_eq!(Policy::default().provider_start(), 1, "provider admission starts at one");
+        assert_eq!(Policy::fixed(7).provider_start(), 7, "manual limits are preserved");
+        let gate = Gate::new_provider(Policy::default());
+        assert_eq!(gate.limit(), 1);
+        let slot = gate.acquire().await;
+        assert_eq!(gate.limit(), 1);
+        gate.success();
+        assert_eq!(gate.limit(), 2, "a successful full-limit request grows additively");
+        drop(slot);
+        assert_eq!(gate.limit(), 2, "a complete uncontended request grows additively");
+    }
+
+    #[tokio::test]
+    async fn model06_unsent_refunds_token_and_request_while_dispatched_keeps_request() {
+        let budget = Budget(Policy { tokens: 100, requests: 10, ..Policy::default() }, Arc::default(), Arc::default(), None);
+        let unsent = budget.request(40).unwrap();
+        assert_eq!(budget.1.lock().unwrap().requests, 1);
+        assert_eq!(budget.1.lock().unwrap().in_flight, 40);
+        unsent.unsent().unwrap();
+        assert_eq!(budget.1.lock().unwrap().requests, 0);
+        assert_eq!(budget.1.lock().unwrap().in_flight, 0);
+
+        let dispatched = budget.request(40).unwrap();
+        drop(dispatched);
+        assert_eq!(budget.1.lock().unwrap().requests, 1, "uncertain dispatch retains request charge");
+        assert_eq!(budget.1.lock().unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn ledger_persistence_errors_propagate_from_settle_and_release() {
+        let budget = Budget(
+            Policy { tokens: 100, requests: 10, ..Policy::default() },
+            Arc::new(Mutex::new(Spend {
+                persist: Some(Arc::new(|_, _, _, state| if state == "dispatched" { Ok(()) } else { Err("disk full".into()) })),
+                ..Spend::default()
+            })),
+            Arc::default(),
+            None,
+        );
+        let error = budget.request(10).unwrap().settle(5).unwrap_err().to_string();
+        assert!(error.contains("turn budget ledger error: disk full"), "{error}");
+        assert!(budget.request(10).is_err(), "ledger failure blocks further budget admission");
+
+        let budget = Budget(
+            Policy { tokens: 100, requests: 10, ..Policy::default() },
+            Arc::new(Mutex::new(Spend {
+                persist: Some(Arc::new(|_, _, _, state| if state == "dispatched" { Ok(()) } else { Err("disk full".into()) })),
+                ..Spend::default()
+            })),
+            Arc::default(),
+            None,
+        );
+        let error = budget.request(10).unwrap().release().unwrap_err().to_string();
+        assert!(error.contains("turn budget ledger error: disk full"), "{error}");
     }
 }

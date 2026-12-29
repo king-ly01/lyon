@@ -36,6 +36,19 @@ fn plain_with_offsets(text: &str) -> (String, Vec<usize>) {
     (plain, offsets)
 }
 
+/// Width and byte length of the next display cell at `col`, using the same
+/// tab stops and grapheme clustering as [`measure_cells`].
+pub(super) fn cell_at(rest: &str, col: usize, width: usize) -> (usize, usize) {
+    match rest.as_bytes()[0] {
+        b'\t' => (1, (8 - col % 8).min(width.saturating_sub(col))),
+        b' '..=b'~' if rest.as_bytes().get(1).is_none_or(u8::is_ascii) => (1, 1),
+        _ => {
+            let g = rest.graphemes(true).next().unwrap();
+            (g.len(), g.width())
+        }
+    }
+}
+
 fn measure_cells(text: &str, width: usize, mut col: usize, mut wrap: impl FnMut(usize)) -> (usize, usize) {
     let (plain, offsets) = plain_with_offsets(text);
     let (mut height, mut offset) = (0, 0);
@@ -54,12 +67,7 @@ fn measure_cells(text: &str, width: usize, mut col: usize, mut wrap: impl FnMut(
                 offset += 2;
                 continue;
             }
-            b'\t' => (1, (8 - col % 8).min(width.saturating_sub(col))),
-            b' '..=b'~' if rest.as_bytes().get(1).is_none_or(u8::is_ascii) => (1, 1),
-            _ => {
-                let g = rest.graphemes(true).next().unwrap();
-                (g.len(), g.width())
-            }
+            _ => cell_at(rest, col, width),
         };
         if col != 0 && cells > 0 && col + cells > width {
             wrap(offsets[offset]);

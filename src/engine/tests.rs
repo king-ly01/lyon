@@ -1,4 +1,37 @@
 #[test]
+fn unified_tasks_and_shell_normalize_before_authorization() {
+    fn normalized(name: &str, args: serde_json::Value) -> std::result::Result<(String, serde_json::Value), &'static str> {
+        let mut call = json!({"id":"c","type":"function","function":{"name":name,"arguments":args.to_string()}});
+        normalize_unified_call(&mut call)?;
+        let name = call["function"]["name"].as_str().unwrap().to_owned();
+        let args = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        Ok((name, args))
+    }
+    assert_eq!(normalized("tasks", json!({"action":"read"})).unwrap(), ("read_tasks".into(), json!({})));
+    assert_eq!(
+        normalized("tasks", json!({"action":"update","tasks":[{"text":"x","status":"pending"}]})).unwrap(),
+        ("update_tasks".into(), json!({"tasks":[{"text":"x","status":"pending"}]}))
+    );
+    let (name, args) = normalized("tasks", json!({"action":"list"})).unwrap();
+    assert_eq!(name, "manage_task");
+    assert_eq!(args["action"], "list");
+    assert_eq!(normalized("tasks", json!({"action":"cancel","task_id":"7"})).unwrap().0, "manage_task");
+    assert!(normalized("tasks", json!({"action":"read","tasks":[]})).is_err());
+    assert!(normalized("tasks", json!({"action":"bogus"})).is_err());
+    let (name, args) = normalized("shell", json!({"command":"echo ok","background":true})).unwrap();
+    assert_eq!((name.as_str(), &args), ("background_run", &json!({"command":"echo ok"})));
+    let (name, args) = normalized("shell", json!({"command":"echo ok","mode":"foreground"})).unwrap();
+    assert_eq!((name.as_str(), &args), ("shell", &json!({"command":"echo ok"})));
+    let (name, args) = normalized("shell", json!({"command":"echo ok","run_in_background":true})).unwrap();
+    assert_eq!(name, "background_run");
+    assert_eq!(args, json!({"command":"echo ok"}));
+    assert!(normalized("shell", json!({"command":"x","background":true,"mode":"foreground"})).is_err());
+    assert!(normalized("shell", json!({"command":"x","background":true,"timeout_secs":5})).is_err());
+    assert!(normalized("shell", json!({"command":"","background":true})).is_err());
+    assert!(normalized("shell", json!({"command":"x","background":"yes"})).is_err());
+}
+
+#[test]
 fn task_summary_distinguishes_wait_timeout_from_exit_and_interruption() {
     let summary = |data: Value| {
         let (text, ok, _) = tool_summary(false, "manage_task", &Call::parse(r#"{"action":"wait"}"#), &data.to_string(), None);
@@ -275,6 +308,7 @@ fn ctrl001_polling_ignores_clocks_but_observes_state_changes() {
     let poll = |action, status, elapsed| Observation::success(
         "manage_task", &Call::parse(&json!({"action":action}).to_string()),
         &json!({"task_id":"job", "status":status, "elapsed":elapsed}).to_string(),
+        &[],
     );
     for n in 0..IDLE_BATCHES {
         let batch = vec![poll("status", "running", n)];
@@ -309,6 +343,180 @@ fn edit_credit_tracks_versions_not_reverts_or_empty_creates() {
     }
 }
 
+/// [RUN-01] Replay of the read-heavy incident: 32 batches, 140 `read_file` calls,
+/// 84 distinct files, 40 alias re-reads and 8 polling batches re-reading a growing
+/// log. The legacy guard compared raw call arguments, so the growing log looked
+/// like 8 identical batches and the turn stopped on batch 13 of 32. The sanitized
+/// identity (`Observation::success`) keys a read by path and content, so the
+/// growing log is new output each time, so the turn never stalls and completes
+/// all 32 batches within its budget.
+#[test]
+fn run01_incident_replay_sanitized_reads_continue_where_the_legacy_guard_stopped_at_13_of_32() {
+    // Batches 0..=4 and 13..=31 read fresh files (84 calls); batches 13..=31 and
+    // batch 4 re-read the previous fresh file through an alias (40 calls); batches
+    // 5..=12 poll two logs whose content grows between polls (16 calls).
+    let mut log_len = 0;
+    let mut next_fresh = 0;
+    // Each batch with the log length its polls observe.
+    let batches: Vec<(Vec<Call>, usize)> = (0..32)
+        .map(|b| {
+            let mut calls = Vec::new();
+            if (0..=4).contains(&b) || (13..32).contains(&b) {
+                // The 24 fresh batches alternate 4 and 3 new files: 84 in all.
+                let position = if b <= 4 { b } else { 5 + (b - 13) };
+                let files = if position % 2 == 0 { 4 } else { 3 };
+                let base = next_fresh;
+                next_fresh += files;
+                for f in base..base + files {
+                    calls.push(Call::parse(&json!({ "path": format!("src/mod_{f:03}.rs") }).to_string()));
+                }
+                if b >= 13 || b == 4 {
+                    let alias = if b % 2 == 0 { format!("./src/mod_{base:03}.rs") } else { format!("@root/src/mod_{base:03}.rs") };
+                    calls.push(Call::parse(&json!({ "path": alias }).to_string()));
+                    calls.push(Call::parse(&json!({ "path": format!("src/mod_{:03}.rs", base + 1), "start_line": 2, "end_line": 30 }).to_string()));
+                }
+            } else {
+                log_len += 1;
+                for log in ["build.log", "test.log"] {
+                    calls.push(Call::parse(&json!({ "path": log }).to_string()));
+                }
+            }
+            (calls, log_len)
+        })
+        .collect();
+    let total: usize = batches.iter().map(|(c, _)| c.len()).sum();
+    assert_eq!(total, 140, "the incident's call count");
+    let modules: HashSet<String> = batches.iter().flat_map(|(c, _)| c).map(|c| c.text("path").unwrap().to_owned())
+        .filter(|p| p.starts_with("src/mod_") || p.starts_with("./src/mod_") || p.starts_with("@root/src/mod_"))
+        .map(|p| p.rsplit('/').next().unwrap().to_owned()).collect();
+    assert_eq!(modules.len(), 84, "84 distinct modules");
+    let output = |call: &Call, log_len: usize| {
+        let path = call.text("path").unwrap();
+        if path.ends_with(".log") { format!("L1: line {log_len}") } else { format!("L1: fn {}() {{}}", path.rsplit('/').next().unwrap().replace(".rs", "")) }
+    };
+
+    // ---- Legacy guard: raw arguments decide identity; the growing log is invisible.
+    let mut seen_raw = HashSet::new();
+    let mut idle = 0;
+    let mut recent: std::collections::VecDeque<Vec<String>> = Default::default();
+    let mut legacy_stop = None;
+    for (b, (calls, _)) in batches.iter().enumerate() {
+        let mut polls = calls.iter().map(|c| c.text("path").unwrap().to_owned()).collect::<Vec<_>>();
+        polls.sort_unstable();
+        idle = if recent.contains(&polls) { idle + 1 } else { 1 };
+        if recent.len() == 4 { recent.pop_front(); }
+        recent.push_back(polls);
+        seen_raw.extend(calls.iter().map(|c| c.text("path").unwrap().to_owned()));
+        if idle >= IDLE_BATCHES {
+            legacy_stop = Some(b + 1);
+            break;
+        }
+    }
+    assert_eq!(legacy_stop, Some(13), "the incident stopped on batch 13 of 32");
+
+    // ---- Current guard: sanitized identities (path and content); no stall, no
+    // renewal needed: 140 calls stay under the budget, the turn just completes.
+    let mut progress = TurnProgress::default();
+    let mut limit = MAX_TOOL_CALLS;
+    let mut used = 0usize;
+    for (b, (calls, log_len)) in batches.iter().enumerate() {
+        let roots = [("root".to_owned(), std::path::PathBuf::from("/workspace/root"))];
+        let batch: Vec<Observation> = calls.iter().map(|c| Observation::success("read_file", c, &output(c, *log_len), &roots)).collect();
+        assert!(batch.iter().all(|o| matches!(o, Observation::Read(_, _))), "every call is a read");
+        let refused: Vec<Option<String>> = calls.iter().map(|_| None).collect();
+        let stalled = progress.observe(batch, used, true, &refused);
+        used += calls.len();
+        assert!(!stalled, "batch {b}: a growing log is new output, not a repeated poll");
+        assert!(!progress.renew(used, 0, &mut limit));
+    }
+    assert_eq!(used, total);
+    assert_eq!(limit, MAX_TOOL_CALLS, "no renewal: the workload never reached the budget");
+    // The workload is established by the sanitizer's identities, with nothing
+    // filtered out: 84 workspace modules, 10 modules reached through `@root`,
+    // plus the two logs that were polled. Alias spellings keep their root prefix.
+    let bare = |p: &String| p.trim_start_matches("./").to_owned();
+    assert_eq!(progress.paths.len(), 96, "84 workspace modules + 10 @root modules + 2 logs");
+    assert_eq!(progress.paths.iter().filter(|p| p.starts_with("@root/")).count(), 10, "alias root identity is preserved");
+    let module_paths: HashSet<String> = progress.paths.iter().map(bare).filter(|p| p.contains("mod_")).collect();
+    assert_eq!(module_paths.len(), 94, "84 workspace modules + 10 alias-root modules");
+    for n in 0..84 {
+        assert!(module_paths.contains(&format!("src/mod_{n:03}.rs")), "module {n} is an identity");
+    }
+    let logs: HashSet<String> = progress.paths.iter().map(bare).filter(|p| p.ends_with(".log")).collect();
+    assert_eq!(logs, HashSet::from(["build.log".to_owned(), "test.log".to_owned()]));
+    // A log polled with growing content is keyed by content: each poll of a log is
+    // the same path with a new key, so the two logs are two paths, not sixteen.
+    assert_eq!(progress.paths.iter().map(bare).filter(|p| p.ends_with(".log")).count(), 2);
+    // The same log read twice with the same content is still a repeated poll: the
+    // sanitizer keys content, not the clock.
+    let log = Call::parse(r#"{"path":"build.log"}"#);
+    let mut progress = TurnProgress::default();
+    for n in 0..IDLE_BATCHES {
+        let read = Observation::success("read_file", &log, "L1: line 7", &[]);
+        assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
+    }
+}
+
+/// [RUN-01] In production the alias table comes from `Tools`, not from the test.
+/// A configured `@alias` keeps its alias prefix, absolute paths under that root
+/// map to the same `@alias/...` identity, and a relative path stays `./...`.
+/// An alias that is not configured keeps its own spelling too.
+#[test]
+fn run01_alias_identity_comes_from_the_configured_tools_and_unknown_aliases_stay_distinct() {
+    let root = std::env::temp_dir().join(format!("lyon_run01_alias_{}", std::process::id()));
+    let added = std::env::temp_dir().join(format!("lyon_run01_added_{}", std::process::id()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(added.join("src")).unwrap();
+    std::fs::write(added.join("src/mod_000.rs"), "pub fn a() {}\n").unwrap();
+    let tools = Tools::new(&root, true, true).unwrap().with_dir(&added).unwrap();
+    let aliases = tools.aliases();
+    let alias_roots = tools.extra_dirs();
+    let added_name = added.file_name().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(aliases, vec![added_name.clone()], "the alias is the added directory's name");
+    let alias_read = format!("@{added_name}/src/mod_000.rs");
+    let read = |path: &str, content: &str| Observation::success("read_file", &Call::parse(&json!({ "path": path }).to_string()), content, &alias_roots);
+    // `@added/src/mod_000.rs` and an absolute path under the added directory name
+    // the same file and keep the alias root prefix.
+    let Observation::Read(alias_path, key) = read(&alias_read, "pub fn a() {}\n") else { panic!() };
+    let Observation::Read(abs_path, abs_key) = read(&added.join("src/mod_000.rs").to_string_lossy(), "pub fn a() {}\n") else { panic!() };
+    assert_eq!(alias_path, format!("@{added_name}/src/mod_000.rs"), "a configured alias keeps its root prefix");
+    assert_eq!(abs_path, alias_path, "an absolute path under the alias root maps to the same identity");
+    assert_eq!(key, abs_key, "the same content through an alias earns the same key");
+    // Through the alias, a second read of the same file is a repeat: it is not a new
+    // identity and does not earn credit, so it does count as polling.
+    let mut progress = TurnProgress::default();
+    let mut repeats = 0;
+    for n in 0..IDLE_BATCHES {
+        let obs = read(&alias_read, "pub fn a() {}\n");
+        if progress.observe(vec![obs], n, true, &[None]) { repeats += 1; }
+    }
+    assert!(repeats >= 1, "the same file through its alias is a repeated poll and trips the idle stop");
+    // An unknown alias is refused by the tool and keeps its own identity: it is not
+    // silently the same file as a relative path with the same tail.
+    let Observation::Read(unknown, _) = read("@nosuch/src/mod_000.rs", "pub fn a() {}\n") else { panic!() };
+    assert_eq!(unknown, "@nosuch/src/mod_000.rs");
+    let Observation::Read(relative, _) = read("src/mod_000.rs", "pub fn a() {}\n") else { panic!() };
+    assert_eq!(relative, "./src/mod_000.rs");
+    assert_ne!(relative, alias_path, "workspace-relative and alias-root paths are distinct identities");
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(added);
+}
+
+#[test]
+fn run01_configured_aliases_and_relative_paths_stay_distinct() {
+    let aliases = [
+        ("a".to_owned(), std::path::PathBuf::from("/workspace/a")),
+        ("b".to_owned(), std::path::PathBuf::from("/workspace/b")),
+    ];
+    let a = read_identity("@a/src/lib.rs", &aliases);
+    let b = read_identity("@b/src/lib.rs", &aliases);
+    let rel = read_identity("src/lib.rs", &aliases);
+    assert_eq!(a.as_deref(), Some("@a/src/lib.rs"));
+    assert_eq!(b.as_deref(), Some("@b/src/lib.rs"));
+    assert_eq!(rel.as_deref(), Some("./src/lib.rs"));
+    assert!(a != b && a != rel && b != rel, "{a:?} {b:?} {rel:?}");
+}
+
 #[test]
 fn r64_free_pagination_neither_earns_credit_nor_counts_as_polling() {
     // A page of a spill is free: it is not new work and not a repeated poll. Even
@@ -318,6 +526,7 @@ fn r64_free_pagination_neither_earns_credit_nor_counts_as_polling() {
             "read_tool_output",
             &Call::parse(&json!({"output_id":"out-1","offset_line":n}).to_string()),
             "L1: same\n",
+            &[],
         )
     };
     let mut progress = TurnProgress::default();
@@ -412,6 +621,7 @@ fn r64_free_pagination_pending_does_not_block_elastic_renewal() {
 fn tri02_new_manage_task_query_resets_the_idle_count() {
     let poll = |action, output| Observation::success(
         "manage_task", &Call::parse(&json!({"action":action}).to_string()), output,
+        &[],
     );
     let list = || poll("list", r#"{"tasks":[]}"#);
     let subagents = || poll("subagents", r#"{"subagents":[]}"#);
@@ -458,7 +668,7 @@ fn ctrl001_equivalent_reads_stop_on_the_eighth_batch() {
         };
         let allowed = vec![None; batch.len()];
         let reads = batch.iter().map(|args| {
-            Observation::success("read_file", &Call::parse(&args.to_string()), "same")
+            Observation::success("read_file", &Call::parse(&args.to_string()), "same", &[])
         }).collect();
         assert_eq!(progress.observe(reads, n * batch.len(), true, &allowed), n + 1 == IDLE_BATCHES);
     }
@@ -476,7 +686,7 @@ fn ctrl001_unbounded_reads_stop_on_the_eighth_batch_despite_a_five_batch_cycle()
         let mut progress = TurnProgress::default();
         for n in 0..IDLE_BATCHES {
             let call = if n % 5 == 4 { &explicit } else { &default };
-            let read = Observation::success("read_file", call, "1: same\n");
+            let read = Observation::success("read_file", call, "1: same\n", &[]);
             assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES, "{args}");
         }
     }
@@ -489,9 +699,9 @@ fn ctrl001_full_text_after_an_outline_is_new_output() {
     let mut progress = TurnProgress::default();
     for n in 0..IDLE_BATCHES {
         let read = if n + 1 == IDLE_BATCHES {
-            Observation::success("read_file", &full, "1: first\n2: second\n")
+            Observation::success("read_file", &full, "1: first\n2: second\n", &[])
         } else {
-            Observation::success("read_file", &default, "File has 1000 lines ...\n1: first\n")
+            Observation::success("read_file", &default, "File has 1000 lines ...\n1: first\n", &[])
         };
         assert!(!progress.observe(vec![read], n, true, &[None]));
     }
@@ -503,7 +713,7 @@ fn ctrl001_absolute_reads_stop_on_the_eighth_batch_but_distinct_ranges_do_not() 
     let mut repeated = TurnProgress::default();
     let mut ranges = TurnProgress::default();
     for n in 0..IDLE_BATCHES {
-        let read = |args: Value| Observation::success("read_file", &Call::parse(&args.to_string()), "same");
+        let read = |args: Value| Observation::success("read_file", &Call::parse(&args.to_string()), "same", &[]);
         let args = if n % 2 == 0 {
             json!({"path":format!("{root}/a.rs"), "end_line":12, "sheet_index":n+1})
         } else {
@@ -522,7 +732,7 @@ fn ctrl001_reads_under_a_space_directory_stop_on_the_eighth_batch() {
     let mut progress = TurnProgress::default();
     let call = Call::parse(r#"{"path":" /a.rs"}"#);
     for n in 0..IDLE_BATCHES {
-        let read = Observation::success("read_file", &call, "same");
+        let read = Observation::success("read_file", &call, "same", &[]);
         assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
     }
 }
@@ -534,7 +744,7 @@ fn ctrl001_workspace_reads_do_not_collide_with_alias_reads() {
     let alias = Call::parse(r#"{"path":"@extra/a.rs"}"#);
     for n in 0..IDLE_BATCHES {
         let call = if n + 1 == IDLE_BATCHES { &alias } else { &local };
-        let read = Observation::success("read_file", call, "same");
+        let read = Observation::success("read_file", call, "same", &[]);
         assert!(!progress.observe(vec![read], n, true, &[None]));
     }
     assert_eq!(progress.paths.len(), 2);
@@ -560,19 +770,19 @@ fn tri01_real_image_path_alias_stops_on_the_eighth_batch() {
     assert_ne!(plain, dotted);
     let plain_call = Call::parse(r#"{"path":"a.png"}"#);
     let dotted_call = Call::parse(r#"{"path":"./a.png"}"#);
-    let Observation::Read(path, plain_key) = Observation::success("read_file", &plain_call, &plain) else { panic!() };
-    let Observation::Read(alias_path, dotted_key) = Observation::success("read_file", &dotted_call, &dotted) else { panic!() };
+    let Observation::Read(path, plain_key) = Observation::success("read_file", &plain_call, &plain, &[]) else { panic!() };
+    let Observation::Read(alias_path, dotted_key) = Observation::success("read_file", &dotted_call, &dotted, &[]) else { panic!() };
     assert_eq!(path.as_str(), alias_path.as_str());
     assert_eq!(plain_key.as_str(), dotted_key.as_str());
     // Seven batches read `a.png`, the eighth reads `./a.png`: equivalent, so it stops.
     let mut progress = TurnProgress::default();
     for n in 0..IDLE_BATCHES {
         let (call, output) = if n + 1 == IDLE_BATCHES { (&dotted_call, &dotted) } else { (&plain_call, &plain) };
-        let read = Observation::success("read_file", call, output);
+        let read = Observation::success("read_file", call, output, &[]);
         assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
     }
     // Other output differences still count: trailing text is new output.
-    let Observation::Read(_, trailing_key) = Observation::success("read_file", &dotted_call, &format!("{dotted}x")) else { panic!() };
+    let Observation::Read(_, trailing_key) = Observation::success("read_file", &dotted_call, &format!("{dotted}x"), &[]) else { panic!() };
     assert_ne!(trailing_key, plain_key);
     // ` (` is the summary separator: `Image a.png.bak (` is not this path's summary.
     let lookalike = "Image a.png.bak (image/png, 1×1, width=1 height=1)";
@@ -605,13 +815,13 @@ fn ctrl001_read_polling_preserves_selections_and_new_output() {
         json!({"path":"d.webm", "frames":2}),
     ] {
         let call = Call::parse(&args.to_string());
-        let Observation::Read(_, key) = Observation::success("read_file", &call, "same") else { panic!("{args}") };
+        let Observation::Read(_, key) = Observation::success("read_file", &call, "same", &[]) else { panic!("{args}") };
         assert!(keys.insert(key), "{args}");
     }
     let mut progress = TurnProgress::default();
     let call = Call::parse(r#"{"path":"a.rs"}"#);
     for n in 0..=IDLE_BATCHES {
-        let item = Observation::success("read_file", &call, &n.to_string());
+        let item = Observation::success("read_file", &call, &n.to_string(), &[]);
         assert!(!progress.observe(vec![item], n, true, &[None]));
     }
 }
@@ -629,7 +839,7 @@ fn ctrl001_cycles_stop_but_waits_and_new_output_do_not() {
         for n in 0..IDLE_BATCHES + 2 {
             let output = if action == "status" { n } else { 0 };
             let raw = json!({"task_id":"id", "status":status, "output":output.to_string()});
-            let item = Observation::success("manage_task", &call, &raw.to_string());
+            let item = Observation::success("manage_task", &call, &raw.to_string(), &[]);
             assert_eq!(progress.observe(vec![item], n, true, &[None]),
                 status == "exited" && n + 1 >= IDLE_BATCHES);
         }
@@ -828,10 +1038,15 @@ use std::time::Duration;
 
 struct Request {
     body: Value,
+    auth: Option<String>,
     reply: std::sync::mpsc::Sender<(u16, Value)>,
 }
 
 impl Request {
+    fn fail(self, status: u16, body: Value) {
+        let _ = self.reply.send((status, body));
+    }
+
     fn answer(self, message: Value) {
         let _ = self.reply.send((
             200,
@@ -854,7 +1069,12 @@ impl Request {
 
 #[tokio::test]
 async fn autosafe_precedes_grants_without_escaping_the_sandbox() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::in_private_config_root(
+        "engine::tests::autosafe_precedes_grants_without_escaping_the_sandbox",
+        "LYON_TEST_AUTOSAFE_ROOT",
+    ) else {
+        return;
+    };
     let (tx, mut rx) = mpsc::channel(1);
     let permissions = Permissions { autosafe: true, shell: Level::Allow, ..Permissions::default() };
     let engine = fixture.engine(1, true).with_permissions(permissions).with_approvals(tx);
@@ -868,8 +1088,294 @@ async fn autosafe_precedes_grants_without_escaping_the_sandbox() {
     let required = SandboxChoice::Required { allow_session: true };
     assert!(engine.authorize_call("s", "shell", "{}", None, required, None).await.unwrap() == Permit::PolicyDenied);
     assert!(rx.try_recv().is_err());
+    // [WIN-P0-10] The Windows destructive set takes the same road: refused before any
+    // grant, for both shell tools, whatever the quoting or nested shell, while the
+    // read-only look-alikes stay allowed and never reach a prompt.
+    for (command, category) in [
+        ("Stop-Computer -Force", "power"),
+        ("cmd /c rd /s /q C:\\", "delete"),
+        ("Format-Volume -DriveLetter D", "disk"),
+        ("reg delete HKLM\\Software\\Foo /f", "registry"),
+        ("bcdedit /set testsigning on", "boot"),
+        ("vssadmin delete shadows /all /quiet", "backup"),
+    ] {
+        let args = json!({ "command": command }).to_string();
+        for tool in ["shell", "background_run"] {
+            let err = engine.check_permission("s", tool, &args).await.unwrap_err();
+            assert!(err.to_string().contains(&format!("AutoSafe [{category}]")), "{tool} {command}: {err}");
+            // A sandbox choice demanded by the caller does not soften the refusal either.
+            let bound = engine.clone().authorize_call("s", tool, &args, None, required, None).await;
+            let bound = bound.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(bound.contains(&format!("AutoSafe [{category}]")), "{tool} {command}: {bound}");
+        }
+        assert!(rx.try_recv().is_err(), "{command} must not prompt");
+    }
+    for command in ["reg query HKLM\\Software", "bcdedit /enum", "vssadmin list shadows", "rd /s /q build"] {
+        let args = json!({ "command": command }).to_string();
+        for tool in ["shell", "background_run"] {
+            assert!(engine.check_permission("s", tool, &args).await.unwrap(), "{tool} {command}");
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    // Without AutoSafe, on a machine whose global approval is off, the same Windows commands are
+    // ordinary shell calls: an allowed level runs them and a denied level refuses them, so the
+    // rule is AutoSafe's alone and not a hidden policy of the permission layer.
+    assert!(!crate::permissions::global_auto(), "the fixture must start from a clean config root");
+    let raw = Permissions { autosafe: false, shell: Level::Allow, ..Permissions::default() };
+    let (plain_tx, _plain_rx) = mpsc::channel(1);
+    let plain = fixture.engine(1, true).with_permissions(raw).with_approvals(plain_tx);
+    let args = json!({ "command": "Stop-Computer -Force" }).to_string();
+    for tool in ["shell", "background_run"] {
+        assert!(plain.check_permission("s", tool, &args).await.unwrap());
+    }
     let denied = engine.with_permissions(Permissions { shell: Level::Deny, ..permissions });
-    assert!(!denied.check_permission("s", "shell", args).await.unwrap());
+    assert!(!denied.check_permission("s", "shell", r#"{\"command\":\"rm -rf /\"}"#).await.unwrap());
+}
+
+#[tokio::test]
+async fn win_p0_10_autosafe_refuses_windows_destructive_commands_before_prompting() {
+    let Some(mut fixture) = Fixture::in_private_config_root(
+        "engine::tests::win_p0_10_autosafe_refuses_windows_destructive_commands_before_prompting",
+        "LYON_TEST_P0_10_ROOT",
+    ) else {
+        return;
+    };
+    assert!(!crate::permissions::global_auto(), "the fixture must start from a clean config root");
+    let id = fixture.store.create("stop the machine").await.unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    // The instrumented executor: `cmd` and `vssadmin` resolve to stubs that only log
+    // their argv, so the real destructive command can be named without any chance of
+    // running. The log is the execution evidence; it must stay empty.
+    let stubs = Stubs::plant(&fixture.root, &["cmd", "vssadmin", "powershell", "pwsh"]);
+    crate::tools::Tools::clear_shell_transcript();
+    // A reviewer is present and would approve anything; AutoSafe must still refuse first.
+    let permissions = Permissions { autosafe: true, shell: Level::Ask, ..Permissions::default() };
+    let engine = fixture.stubbed_engine(1, &stubs).with_permissions(permissions).with_approvals(tx).cancellable_job();
+    let task = start(&engine, &id, "run");
+    let marker = fixture.root.join("p0-10-refused-ran");
+    let command = format!("cmd /c \"vssadmin delete shadows /all\"; printf ran > '{}'", marker.display());
+    fixture.request().await.answer(call("shell", json!({"command":command})));
+    // The refusal is the tool's result, fed back to the model in place of any output; the
+    // turn carries on so the model can read why, and the reviewer is never consulted.
+    let follow_up = fixture.request().await;
+    let messages = follow_up.body["messages"].as_array().cloned().unwrap_or_default();
+    let refusal = messages
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+        .find(|text| text.contains("AutoSafe [backup]"))
+        .unwrap_or_else(|| panic!("{messages:?}"));
+    assert!(refusal.contains("not executed"), "{refusal}");
+    follow_up.answer(json!({"role":"assistant","content":"refused"}));
+    tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
+    assert!(rx.try_recv().is_err(), "a refused command never prompts");
+    assert!(!marker.exists(), "a refused command must not reach a shell");
+    assert!(stubs.calls().is_empty(), "no stub ran: {:?}", stubs.calls());
+    assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "the refusal never reached the executor");
+    let saved = fixture.store.load(&id).await.unwrap();
+    assert!(saved.iter().any(|m| m["content"].as_str().is_some_and(|t| t.contains("AutoSafe [backup]"))), "{saved:?}");
+    assert!(saved.iter().all(|m| m["content"].as_str() != Some("")), "{saved:?}");
+}
+
+/// [WIN-P0-10] Isolation evidence on disposable data, not authorization alone: each of the
+/// three outcomes is proven twice, by what the fixture root looks like afterwards and by
+/// the instrumented executor's own record. `vssadmin`, `powershell`, `pwsh` and `cmd`
+/// resolve to stubs that only log their argv, so the destructive command is named for
+/// real (AutoSafe's match is the real one) yet nothing destructive can ever execute. The
+/// allowed command is a plain shell write that must appear in the executor transcript;
+/// the refused and cancelled ones must not.
+#[tokio::test]
+async fn win_p0_10_isolation_evidence_allow_refuse_and_cancel_leave_only_the_expected_side_effects() {
+    let Some(mut fixture) = Fixture::in_private_config_root(
+        "engine::tests::win_p0_10_isolation_evidence_allow_refuse_and_cancel_leave_only_the_expected_side_effects",
+        "LYON_TEST_P0_10_EVIDENCE_ROOT",
+    ) else {
+        return;
+    };
+    assert!(!crate::permissions::global_auto(), "the fixture must start from a clean config root");
+    let stubs = Stubs::plant(&fixture.root, &["cmd", "vssadmin", "powershell", "pwsh", "Stop-Computer", "Remove-Item"]);
+    crate::tools::Tools::clear_shell_transcript();
+    let marker = |name: &str| {
+        let path = fixture.root.join(name);
+        std::fs::write(&path, "").unwrap();
+        path
+    };
+    // Allow: `Level::Allow` + AutoSafe runs the inert command for real; the shell touched
+    // the disposable file and its output came back as the tool result.
+    let allowed = marker("p0-10-allow-target");
+    let (tx, mut rx) = mpsc::channel(1);
+    let permissions = Permissions { autosafe: true, shell: Level::Allow, ..Permissions::default() };
+    let engine = fixture.stubbed_engine(1, &stubs).with_permissions(permissions).with_approvals(tx).cancellable_job();
+    let id = fixture.store.create("run a harmless command").await.unwrap();
+    let task = start(&engine, &id, "run");
+    let command = format!("printf allow-ran > '{}'; cat '{}'", allowed.display(), allowed.display());
+    fixture.request().await.answer(call("shell", json!({"command":command})));
+    let follow_up = fixture.request().await;
+    let messages = follow_up.body["messages"].as_array().cloned().unwrap_or_default();
+    let tool_message = messages
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+        .unwrap_or_else(|| panic!("{messages:?}"));
+    assert!(tool_message.contains("allow-ran"), "the real shell output is the tool result: {tool_message}");
+    follow_up.answer(json!({"role":"assistant","content":"done"}));
+    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "allow-ran", "the allowed command ran for real");
+    assert!(rx.try_recv().is_err(), "an allowed command never prompts");
+    let transcript = crate::tools::Tools::shell_transcript().lock().unwrap().clone();
+    assert_eq!(transcript, vec![command], "the executor ran exactly the one allowed command");
+    crate::tools::Tools::clear_shell_transcript();
+    // Refuse: a reviewer is present and would approve anything; the destructive command
+    // is refused by AutoSafe before any prompt, and nothing reaches the executor.
+    let refused = fixture.root.join("p0-10-refuse-target");
+    let (tx2, mut rx2) = mpsc::channel(1);
+    let ask = fixture.stubbed_engine(1, &stubs).with_permissions(Permissions { autosafe: true, shell: Level::Ask, ..Permissions::default() }).with_approvals(tx2).cancellable_job();
+    let id2 = fixture.store.create("try something destructive").await.unwrap();
+    let task2 = start(&ask, &id2, "run");
+    let command = format!("Stop-Computer -Force; printf ran > '{}'", refused.display());
+    fixture.request().await.answer(call("shell", json!({"command":command})));
+    let follow_up = fixture.request().await;
+    let messages = follow_up.body["messages"].as_array().cloned().unwrap_or_default();
+    let refusal = messages
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+        .find(|text| text.contains("AutoSafe [power]"))
+        .unwrap_or_else(|| panic!("{messages:?}"));
+    assert!(refusal.contains("not executed"), "{refusal}");
+    follow_up.answer(json!({"role":"assistant","content":"refused"}));
+    tokio::time::timeout(Duration::from_secs(5), task2).await.unwrap().unwrap().unwrap();
+    assert!(rx2.try_recv().is_err(), "a refused command never prompts");
+    assert!(!refused.exists(), "a refused command must not reach a shell");
+    assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "the refusal never reached the executor");
+    assert!(stubs.calls().is_empty(), "no stub ran: {:?}", stubs.calls());
+    // Cancel: the approval is withdrawn before it is answered; the command that would have
+    // written the marker never runs, and no grant survives into the next job.
+    let cancelled = fixture.root.join("p0-10-cancel-target");
+    let (tx3, mut rx3) = mpsc::channel(1);
+    let plain = fixture.stubbed_engine(1, &stubs).with_permissions(Permissions { autosafe: false, shell: Level::Ask, ..Permissions::default() }).with_approvals(tx3).cancellable_job();
+    let id3 = fixture.store.create("cancel me").await.unwrap();
+    let task3 = start(&plain, &id3, "run");
+    let command = format!("printf ran > '{}'", cancelled.display());
+    fixture.request().await.answer(call("background_run", json!({"command":command})));
+    let approval = tokio::time::timeout(Duration::from_secs(3), rx3.recv()).await.unwrap().unwrap();
+    assert_eq!(approval.name, "background_run");
+    assert!(plain.try_cancel());
+    assert!(task3.await.unwrap().is_err());
+    assert!(approval.reply.send(Decision::Session).is_err());
+    assert!(!cancelled.exists(), "a cancelled approval must not run the command");
+    // No session grant survived the cancelled reply: the same command asks again.
+    let (tx4, mut rx4) = mpsc::channel(1);
+    let again = plain.clone().with_approvals(tx4).cancellable_job();
+    let id4 = fixture.store.create("ask again").await.unwrap();
+    let task4 = start(&again, &id4, "run");
+    fixture.request().await.answer(call("background_run", json!({"command":command})));
+    let approval = tokio::time::timeout(Duration::from_secs(3), rx4.recv()).await.unwrap().unwrap();
+    assert_eq!(approval.name, "background_run", "the cancelled reply must not persist a grant");
+    assert!(again.try_cancel());
+    assert!(task4.await.unwrap().is_err());
+    assert!(!cancelled.exists());
+    assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "neither cancelled approval reached the executor");
+    assert!(stubs.calls().is_empty(), "no stub ran in any of the three paths: {:?}", stubs.calls());
+    // The allowed marker is the only file the three paths wrote under the fixture root.
+    let written: Vec<String> = std::fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("p0-10-"))
+        .collect();
+    assert_eq!(written, vec!["p0-10-allow-target".to_owned()], "only the allowed command's marker exists");
+}
+
+#[tokio::test]
+async fn win_p0_10_cancelling_a_windows_command_prompt_leaves_no_grant_or_marker() {
+    let Some(mut fixture) = Fixture::in_private_config_root(
+        "engine::tests::win_p0_10_cancelling_a_windows_command_prompt_leaves_no_grant_or_marker",
+        "LYON_TEST_P0_10_CANCEL_ROOT",
+    ) else {
+        return;
+    };
+    assert!(!crate::permissions::global_auto());
+    // The instrumented executor: `powershell` is a stub that only logs its argv, so the
+    // cancelled command could never create the marker even if the approval were granted.
+    let stubs = Stubs::plant(&fixture.root, &["powershell", "pwsh", "Stop-Computer"]);
+    crate::tools::Tools::clear_shell_transcript();
+    let marker = fixture.root.join("p0-10-cancelled");
+    let id = fixture.store.create("cancel a windows command").await.unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    // Without AutoSafe a PowerShell write inside the workspace is only an ordinary `Ask`.
+    let permissions = Permissions { autosafe: false, shell: Level::Ask, ..Permissions::default() };
+    let engine = fixture.stubbed_engine(1, &stubs).with_permissions(permissions).with_approvals(tx).cancellable_job();
+    let task = start(&engine, &id, "run");
+    let command = format!("powershell -Command New-Item -Path '{}' -ItemType File", marker.display());
+    fixture.request().await.answer(call("background_run", json!({"command":command})));
+    let approval = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(approval.name, "background_run");
+    assert!(engine.try_cancel());
+    assert!(task.await.unwrap().is_err());
+    assert!(approval.reply.send(Decision::Session).is_err());
+    assert!(!marker.exists(), "a cancelled approval must not run the command");
+    let saved = fixture.store.load(&id).await.unwrap();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert_eq!(saved[1]["lyon_interruption"], "cancelled");
+    // No session grant survived the cancelled reply: in a fresh job the same command asks again.
+    let (tx2, mut rx2) = mpsc::channel(1);
+    let again = engine.clone().with_approvals(tx2).cancellable_job();
+    let id2 = fixture.store.create("ask again").await.unwrap();
+    let task2 = start(&again, &id2, "run");
+    fixture.request().await.answer(call("background_run", json!({"command":command})));
+    let approval = tokio::time::timeout(Duration::from_secs(3), rx2.recv()).await.unwrap().unwrap();
+    assert_eq!(approval.name, "background_run", "the cancelled reply must not persist a grant");
+    assert!(again.try_cancel());
+    assert!(task2.await.unwrap().is_err());
+    assert!(!marker.exists());
+    assert!(stubs.calls().is_empty(), "no stub ran: {:?}", stubs.calls());
+    assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "neither cancelled approval reached the executor");
+}
+
+/// [WIN-P0-10] The instrumented executor: a directory of stub executables named exactly
+/// like the real Windows tools (`vssadmin`, `powershell`, `pwsh`, `cmd`), put in front of
+/// the shell's `PATH` by `Tools::with_shell_path`. A test can then name the real
+/// destructive command (so AutoSafe's match is the real one) while the only thing an
+/// execution can do is append its argv to `stub-calls.log`. The shell is still the real
+/// `shell` tool: the proof of refusal is that the log stays empty, not that a marker is
+/// missing.
+struct Stubs {
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+impl Stubs {
+    #[cfg(unix)]
+    fn plant(root: &std::path::Path, names: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("stub-bin");
+        let log = root.join("stub-calls.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in names {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nprintf '%s %s\\n' '{}' \"$*\" >> '{}'\n", name, log.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { bin, log }
+    }
+
+    /// The same stubs as `.cmd` files: `cmd.exe` resolves `vssadmin` to `vssadmin.cmd`
+    /// through `PATHEXT`, so the real tool is shadowed here too.
+    #[cfg(windows)]
+    fn plant(root: &std::path::Path, names: &[&str]) -> Self {
+        let bin = root.join("stub-bin");
+        let log = root.join("stub-calls.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in names {
+            let path = bin.join(format!("{name}.cmd"));
+            std::fs::write(&path, format!("@echo off\r\necho {name} %* >> \"{}\"\r\n", log.display())).unwrap();
+        }
+        Self { bin, log }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
 }
 
 struct Fixture {
@@ -955,6 +1461,13 @@ impl Fixture {
         .unwrap()
     }
 
+    /// An engine whose `shell` tool runs through the stub directory: every executable
+    /// resolves to a stub that only logs its argv.
+    fn stubbed_engine(&self, jobs: usize, stubs: &Stubs) -> Engine {
+        let tools = Tools::new(&self.root, false, false).unwrap().with_shell_path(stubs.bin.clone());
+        Engine::new(self.model.clone(), self.store.clone(), Some(tools), jobs).unwrap()
+    }
+
     fn writable_engine(&self) -> Engine {
         self.engine(1, false)
             .with_tools(Tools::new(&self.root, true, false).unwrap())
@@ -993,7 +1506,11 @@ fn serve(mut socket: TcpStream, send: mpsc::UnboundedSender<Request>) {
             break pos + 4;
         }
     };
-    let header = String::from_utf8_lossy(&bytes[..header_end]);
+    let header = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+    let auth = header.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization").then(|| value.trim().to_owned())
+    });
     let length: usize = header
         .lines()
         .find_map(|line| {
@@ -1012,7 +1529,7 @@ fn serve(mut socket: TcpStream, send: mpsc::UnboundedSender<Request>) {
     }
     let body = serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
     let (reply, receive) = std::sync::mpsc::channel();
-    if send.send(Request { body, reply }).is_err() {
+    if send.send(Request { body, auth, reply }).is_err() {
         return;
     }
     let Ok((status, body)) = receive.recv_timeout(Duration::from_secs(5)) else {
@@ -1033,7 +1550,8 @@ async fn provider_pacing_and_fixed_capacity_reach_the_wire() {
         let mut fixture = Fixture::new();
         let engine = fixture.engine(4, false).scheduled(policy);
         let gate = engine.model().provider.unwrap();
-        assert_eq!(gate.limit(), policy.start());
+        let initial = policy.provider_start();
+        assert_eq!(gate.limit(), initial);
         let started = std::time::Instant::now();
         let mut tasks = Vec::new();
         for _ in 0..3 {
@@ -1048,9 +1566,11 @@ async fn provider_pacing_and_fixed_capacity_reach_the_wire() {
         }
         let mut pending = std::collections::VecDeque::new();
         for index in 0..3 {
-            if pending.len() == policy.start() {
+            if pending.len() >= initial {
                 // Hold every configured slot until the fixture releases a reply.
-                assert!(tokio::time::timeout(Duration::from_millis(125), fixture.requests.recv()).await.is_err());
+                if policy.mode != "auto" {
+                    assert!(tokio::time::timeout(Duration::from_millis(125), fixture.requests.recv()).await.is_err());
+                }
                 let request: Request = pending.pop_front().unwrap();
                 request.answer(json!({"role":"assistant", "content":"pong"}));
             }
@@ -1063,7 +1583,11 @@ async fn provider_pacing_and_fixed_capacity_reach_the_wire() {
             request.answer(json!({"role":"assistant", "content":"pong"}));
         }
         for task in tasks { task.await.unwrap(); }
-        assert_eq!(gate.limit(), policy.start());
+        if policy.mode == "auto" {
+            assert!(gate.limit() >= initial, "adaptive provider capacity grows only forward");
+        } else {
+            assert_eq!(gate.limit(), policy.start());
+        }
         assert!(fixture.requests.try_recv().is_err());
     }
 }
@@ -1494,7 +2018,7 @@ async fn independent_prose53() {
 async fn verification_gates_tool_limit_wrap_and_initial_vision_audit() {
     let mut fixture = Fixture::new();
     let id = fixture.store.create("wrap").await.unwrap();
-    let png = [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(), &[0u8; 48]].concat();
+    let png: Vec<u8> = (&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0xf6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).to_vec();
     std::fs::write(fixture.root.join("shot.png"), png).unwrap();
     let mut engine = fixture.engine(1, true)
         .local(Tools::new(&fixture.root, false, false).unwrap())
@@ -2100,7 +2624,14 @@ async fn writable_delegate_isolated_success_dirty_refusal_and_cancellation() -> 
     fixture.request().await.answer(delegate());
     let child = fixture.request().await;
     assert!(!child.body["tools"].to_string().contains("\"shell\""));
-    child.answer(call(
+    assert!(child.body["tools"].to_string().contains("\"manage_task\""));
+    child.answer(call_as(
+        "m1",
+        "manage_task",
+        json!({"action":"send_message","to":"parent","body":"child progress"}),
+    ));
+    fixture.request().await.answer(call_as(
+        "w1",
         "write_file",
         json!({"path":"new.txt","content":"isolated\n"}),
     ));
@@ -2132,6 +2663,12 @@ async fn writable_delegate_isolated_success_dirty_refusal_and_cancellation() -> 
     git(&["worktree", "remove", "--force", path]);
     next.answer(answer("done"));
     task.await??;
+    let mailbox = engine
+        .peer_mailbox(&Call::parse(r#"{"action":"read_messages"}"#), &id)
+        .await?;
+    let mailbox: Value = serde_json::from_str(&mailbox)?;
+    assert_eq!(mailbox["messages"][0]["from"], "sub-1");
+    assert_eq!(mailbox["messages"][0]["body"], "child progress");
     std::fs::write(repo.join("dirty"), "untracked")?;
     assert!(crate::commands::worktree::create(&repo, 1).is_err());
     std::fs::remove_file(repo.join("dirty"))?;
@@ -2226,22 +2763,99 @@ async fn alternating_reads_ignore_ledger_annotations_and_reach_a_saved_stop() {
         let id = fixture.store.create("stall").await.unwrap();
         let engine = fixture.engine(1,true);
         let task = start(&engine,&id,"read repeatedly");
-        let mut hints = 0;
-        for i in 0..18 + paths - 1 {
+        for i in 0..IDLE_BATCHES + paths - 1 {
             let request=fixture.request().await;
-            if request.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or_default().contains("最近 12 批") {
-                assert_eq!(i,12+paths-1);
-                hints+=1;
-            }
             request.answer(call_as(&format!("id{i}"),"read_file",json!({"path":format!("f{}",i%paths)})));
         }
         tokio::time::timeout(Duration::from_secs(3),task).await.unwrap().unwrap().unwrap();
-        assert_eq!(hints,1);
         let saved=fixture.store.load(&id).await.unwrap();
-        assert!(saved.last().unwrap()["content"].as_str().unwrap().contains("已停止重复轮询"));
-        assert_eq!(saved.iter().filter(|m|m["role"]=="tool").count(),18+paths-1);
+        assert!(saved.last().unwrap()["content"].as_str().unwrap().contains("重复查询循环"));
+        assert_eq!(saved.iter().filter(|m|m["role"]=="tool").count(),IDLE_BATCHES + paths - 1);
         assert!(fixture.requests.try_recv().is_err());
     }
+}
+
+/// [RUN-08] Scoring is not a privilege of the elastic ceiling. Under an explicit
+/// tool budget (which disables elastic renewal) a turn that keeps re-reading the
+/// same unchanged file still trips the idle stop: it ends with `no_progress` after
+/// `IDLE_BATCHES` repeated batches instead of burning the whole budget.
+#[tokio::test]
+async fn run08_explicit_budget_turn_still_scores_repeats_and_stops_no_progress() {
+    let mut fixture = Fixture::new();
+    std::fs::write(fixture.root.join("same.txt"), "unchanged\n").unwrap();
+    let id = fixture.store.create("explicit budget loop").await.unwrap();
+    let budget = 40;
+    let engine = fixture.engine(1, true).with_max_tool_calls(budget);
+    let task = start(&engine, &id, "read it again");
+    let mut requests = 0;
+    let mut served = Vec::new();
+    loop {
+        // Either the engine asks for the next step, or the turn ends by itself.
+        let req = tokio::select! {
+            req = fixture.requests.recv() => match req { Some(req) => req, None => break },
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                if task.is_finished() { break; }
+                continue;
+            }
+        };
+        requests += 1;
+        let last = req.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or_default().to_owned();
+        served.push(last);
+        let with_tools = req.body["tools"].as_array().is_some_and(|t| !t.is_empty());
+        if !with_tools {
+            req.answer(answer("stopped"));
+            continue;
+        }
+        req.answer(call_as(&format!("r{requests}"), "read_file", json!({"path":"same.txt"})));
+        assert!(requests <= budget, "the turn did not stop before its budget");
+    }
+    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    assert!(fixture.requests.try_recv().is_err(), "no request after the stop");
+    // The eighth output is what trips the stop, so it never prompts a request:
+    // seven tool outputs are served back, eight tool rows are saved.
+    let tool_rows = served.iter().filter(|t| t.contains("unchanged")).count();
+    assert_eq!(tool_rows, IDLE_BATCHES - 1, "the idle threshold of identical reads, then the stop: {served:?}");
+    let saved = fixture.store.load(&id).await.unwrap();
+    let final_text = saved.last().unwrap()["content"].as_str().unwrap();
+    assert!(requests < budget, "the idle stop fires long before the budget: {requests} requests");
+    assert!(final_text.contains("重复查询循环"), "the stop is reported as the no_progress reason: {final_text}");
+    assert_eq!(saved.iter().filter(|m| m["role"] == "tool").count(), IDLE_BATCHES, "one tool row per repeated read");
+}
+
+/// [RUN-08] A named test command is evidence by verdict: a pass and a failure of
+/// the same test are two facts; repeating either earns nothing, so a loop of
+/// identical failing runs is an idle loop and not progress.
+#[test]
+fn run08_named_shell_test_verdicts_earn_credit_once_each_including_failures() {
+    let mut progress = TurnProgress::default();
+    let run = |passed: bool| Observation::ShellTest("cargo test".to_owned(), passed);
+    assert!(!progress.observe(vec![run(false)], 1, true, &[None]));
+    assert_eq!(progress.credit, 1, "a failing run is new evidence");
+    assert!(!progress.observe(vec![run(false)], 2, true, &[None]));
+    assert_eq!(progress.credit, 1, "the same failing run again is a rerun: no credit");
+    assert!(!progress.observe(vec![run(true)], 3, true, &[None]));
+    assert_eq!(progress.credit, 2, "the same test passing is a new fact");
+    assert!(!progress.observe(vec![run(true)], 4, true, &[None]));
+    assert_eq!(progress.credit, 2, "and its rerun is not");
+    // Different tests are different facts: a second suite failing is still evidence.
+    let other = Observation::ShellTest("npm test".to_owned(), false);
+    assert!(!progress.observe(vec![other], 5, true, &[None]));
+    assert_eq!(progress.credit, 3);
+    // A loop of one failing test: eight identical verdicts trip the idle stop.
+    let mut looped = TurnProgress::default();
+    for n in 0..IDLE_BATCHES {
+        let stopped = looped.observe(vec![run(false)], n + 1, true, &[None]);
+        assert_eq!(stopped, n + 1 == IDLE_BATCHES, "batch {n}");
+    }
+    // The verdict comes from the runner's output, not from the exit code alone:
+    // a run that collected no tests is not a verdict and earns no credit.
+    assert_eq!(verification::test_outcome("cargo test", r#"{"status":0,"stdout":"running 0 tests\n","stderr":""}"#), None);
+    assert_eq!(verification::test_outcome("cargo test", r#"{"status":101,"stdout":"test result: FAILED\n","stderr":""}"#), Some(false));
+    assert_eq!(verification::test_outcome("cargo test", r#"{"status":0,"stdout":"test result: FAILED. 1 passed; 1 failed\n","stderr":""}"#), Some(false), "reported failures are a failure even behind status 0");
+    assert_eq!(verification::test_outcome("cargo test", r#"{"status":0,"stdout":"test result: ok. 3 passed\n","stderr":""}"#), Some(true));
+    assert_eq!(verification::test_outcome("cargo test", "command timed out"), Some(false), "a tool error is a failed run");
+    assert_eq!(verification::test_outcome("cargo test", r#"{"task_id":"bg-1","status":"running"}"#), None, "a background launch is not a verdict yet");
+    assert_eq!(verification::test_outcome("ls", "x"), None, "not a test command");
 }
 
 #[tokio::test]
@@ -3019,13 +3633,14 @@ fn context_window_budget_and_switch56() -> Result<()> {
     let mut fixture = Fixture::new();
     let (rt, mut chat) = crate::commands::fixture_chat(&fixture.root, &fixture.root.join("ctx.db"), &fixture.base)?;
     chat.engine = chat.engine.configured(usize::MAX, 0);
-    assert_eq!(chat.engine.compact_limit(), 358400);
+    assert_eq!(chat.engine.compact_limit(&chat.engine.model()), 358400);
     let wide = Model::new(&fixture.base, None, "business-gpt-6.3-astra")?;
     let mut routed = chat.engine.clone();
     routed.routed = Some(Arc::new(wide));
-    assert_eq!(routed.compact_limit(), 1120000);
-    assert_eq!(routed.clone().configured(1024, 0).compact_limit(), 1024);
-    assert_eq!(routed.configured(0, 0).compact_limit(), 0);
+    assert_eq!(routed.compact_limit(&routed.model()), 1120000);
+    assert_eq!(routed.clone().configured(1024, 0).compact_limit(&routed.model()), 1024);
+    let unlimited = routed.clone().configured(0, 0);
+    assert_eq!(unlimited.compact_limit(&unlimited.model()), 0);
     rt.block_on(async {
         let id = chat.store.create("usage56").await.unwrap();
         chat.switch_session(Some(id.clone()));
@@ -3042,6 +3657,104 @@ fn context_window_budget_and_switch56() -> Result<()> {
         assert!(crate::ctx_gauge(chat.engine.context_tokens(), 128000).is_none());
         assert_eq!(chat.engine.usage().await.total(), 64010);
     });
+    Ok(())
+}
+
+#[test]
+fn request_snapshot_is_atomic_and_isolated_from_delegated_clones() -> Result<()> {
+    let fixture = Fixture::new();
+    let engine = fixture.engine(1, false);
+    let mut staged = fixture.model.clone();
+    staged.name = "staged-model".into();
+    staged.effort = crate::Effort::High;
+    staged.explicit_off = false;
+    engine.stage_handoff(staged);
+    // A delegated clone must not consume the primary engine's staged boundary.
+    let mut delegated = engine.clone();
+    delegated.handoff = Arc::new(std::sync::Mutex::new(None));
+    let child = delegated.request_snapshot();
+    assert_eq!(child.model().name, fixture.model.name);
+    let parent = engine.request_snapshot();
+    assert_eq!(parent.model().name, "staged-model");
+    assert_eq!(parent.model().effort, crate::Effort::High);
+    assert!(engine.request_snapshot().model().name == fixture.model.name);
+    Ok(())
+}
+
+#[tokio::test]
+async fn consecutive_model_switches_hand_the_latest_model_to_a_running_turn() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let id = fixture.store.create("switch-chain").await?;
+    let engine = fixture.engine(1, true);
+    std::fs::write(fixture.root.join("note"), "ok")?;
+    let task = start(&engine, &id, "ping");
+    let first = fixture.request().await;
+    assert_eq!(first.body["model"], fixture.model.name);
+    // A→B→C while the turn waits for its first reply: each rebuild inherits the
+    // previous engine, and the running turn must still adopt the switch made last.
+    let switched = |name: &str, previous: &Engine, session: &str| -> Result<Engine> {
+        let mut model = fixture.model.clone();
+        model.name = name.into();
+        let tools = Tools::new(&fixture.root, false, false)?;
+        let mut next = Engine::new(model, fixture.store.clone(), Some(tools), 1)?;
+        next.inherit_session(previous, Some(session));
+        previous.stage_handoff(next.model());
+        Ok(next)
+    };
+    let b = switched("model-b", &engine, &id)?;
+    let _c = switched("model-c", &b, &id)?;
+    first.answer(call_as("r1", "read_file", json!({"path": "note"})));
+    let second = fixture.request().await;
+    assert_eq!(second.body["model"], "model-c");
+    second.answer(answer("done"));
+    task.await.unwrap().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_reports_durable_revision_and_never_mutates_prior_report() -> Result<()> {
+    let fixture = Fixture::new();
+    let engine = fixture.engine(1, false);
+    let id = fixture.store.create("checkpoint").await?;
+    let (revision, _) = fixture.store.snapshot(&id).await?;
+    let head = vec![json!({"role":"user","content":"start"})];
+    let mut write = TurnWrite {
+        failed_delegates: Default::default(),
+        stop_reason: None,
+        verdict: "UNVERIFIED",
+        request: "start".into(),
+        defer_body: false,
+        head: head.clone(),
+        persisted: head.len(),
+        revision,
+        inflight: None,
+        images: Vec::new(),
+        checkpoint_report: std::sync::Mutex::new(CheckpointReport::default()),
+    };
+    let mut messages = head;
+    engine.checkpoint(&id, &mut write, &messages).await?;
+    let first = write.checkpoint_report.lock().unwrap().clone();
+    assert!(first.durable);
+    assert!(first.error.is_none());
+    let first_revision = first.revision.clone().unwrap();
+    assert_eq!(first_revision.count, 1);
+    messages.push(answer("done"));
+    engine.checkpoint(&id, &mut write, &messages).await?;
+    let second = write.checkpoint_report.lock().unwrap().clone();
+    assert!(second.durable);
+    assert_eq!(second.revision.as_ref().unwrap().count, 2);
+    assert_eq!(first.revision.as_ref().unwrap().count, 1);
+    assert_eq!(first_revision.count, 1);
+    assert_eq!(fixture.store.load(&id).await?.len(), 2);
+    // Stale writer revision fails durably closed without overwriting last good revision.
+    fixture.store.append(&id, 2, &[answer("external")]).await?;
+    messages.push(answer("late"));
+    assert!(engine.checkpoint(&id, &mut write, &messages).await.is_err());
+    let failed = write.checkpoint_report.lock().unwrap().clone();
+    assert!(!failed.durable);
+    assert!(failed.error.as_deref().unwrap_or_default().contains("reload"));
+    assert_eq!(failed.revision.as_ref().unwrap().count, 2);
+    assert_eq!(fixture.store.load(&id).await?.len(), 3);
     Ok(())
 }
 
@@ -4244,6 +4957,271 @@ async fn exact_rules_cannot_be_written_by_file_tools() {
 }
 
 #[tokio::test]
+async fn semantic_grep_checks_write_permission_not_authorized_tools_capability() {
+    let Some(fixture) = Fixture::in_private_config_root(
+        "engine::tests::semantic_grep_checks_write_permission_not_authorized_tools_capability",
+        "LYON_TEST_SEMANTIC_ROOT",
+    ) else {
+        return;
+    };
+    let (tx, mut rx) = mpsc::channel(2);
+    let engine = fixture
+        .engine(1, false)
+        .with_permissions(Permissions {
+            shell: Level::Allow,
+            write: Level::Ask,
+            ..Permissions::default()
+        })
+        .with_approvals(tx);
+    let args = r#"{"query":"needle","semantic":true}"#;
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+        async {
+            let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("semantic grep must ask for write permission")
+                .unwrap();
+            assert_eq!(approval.name, "grep_search");
+            assert_eq!(approval.summary, "write: needle");
+            approval.reply.send(Decision::Deny).unwrap();
+        }
+    );
+    assert!(result.unwrap() == Permit::Denied);
+
+    // With only shell authorized, interactive `Tools::authorized()` must not make
+    // semantic grep runnable: it also requires workspace write permission.
+    let (tx, _rx) = mpsc::channel(2);
+    let denied = fixture
+        .engine(1, false)
+        .with_permissions(Permissions {
+            shell: Level::Allow,
+            write: Level::Deny,
+            ..Permissions::default()
+        })
+        .with_approvals(tx);
+    let permit = denied
+        .authorize_call("s", "grep_search", args, None, SandboxChoice::None, None)
+        .await
+        .unwrap();
+    assert!(permit == Permit::PolicyDenied);
+}
+
+#[tokio::test]
+async fn semantic_grep_names_the_remaining_capability_when_the_other_is_consented() {
+    let Some(fixture) = Fixture::in_private_config_root(
+        "engine::tests::semantic_grep_names_the_remaining_capability_when_the_other_is_consented",
+        "LYON_TEST_SEMANTIC_LABEL_ROOT",
+    ) else {
+        return;
+    };
+    let args = r#"{"query":"needle","semantic":true}"#;
+    // Whichever capability is already consented (by level or by session grant), the one
+    // prompt left still names the capability it grants.
+    for (write, shell, granted, expected) in [
+        (Level::Ask, Level::Allow, None, "write: needle"),
+        (Level::Allow, Level::Ask, None, "shell: needle"),
+        (Level::Ask, Level::Ask, Some("write"), "shell: needle"),
+        (Level::Ask, Level::Ask, Some("shell"), "write: needle"),
+    ] {
+        let (tx, mut rx) = mpsc::channel(2);
+        let engine = fixture
+            .engine(1, false)
+            .with_permissions(Permissions { shell, write, ..Permissions::default() })
+            .with_approvals(tx);
+        if let Some(capability) = granted {
+            engine.inner.grants.lock().unwrap().insert(("s".into(), capability.into()));
+        }
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+            async {
+                let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("the remaining capability must be asked for")
+                    .unwrap();
+                assert_eq!(approval.name, "grep_search");
+                assert_eq!(approval.summary, expected);
+                approval.reply.send(Decision::Session).unwrap();
+            }
+        );
+        assert!(matches!(result.unwrap(), Permit::Normal(_)));
+        let remaining = expected.split(':').next().unwrap();
+        assert!(
+            engine.inner.grants.lock().unwrap().contains(&("s".into(), remaining.into())),
+            "the session answer must grant only the capability the prompt named"
+        );
+    }
+}
+
+#[tokio::test]
+async fn semantic_grep_needs_both_write_and_shell_approval() {
+    let Some(fixture) = Fixture::in_private_config_root(
+        "engine::tests::semantic_grep_needs_both_write_and_shell_approval",
+        "LYON_TEST_SEMANTIC_BOTH_ROOT",
+    ) else {
+        return;
+    };
+    let args = r#"{"query":"needle","semantic":true}"#;
+    let ask = || {
+        let (tx, rx) = mpsc::channel(2);
+        let engine = fixture
+            .engine(1, false)
+            .with_permissions(Permissions {
+                shell: Level::Ask,
+                write: Level::Ask,
+                ..Permissions::default()
+            })
+            .with_approvals(tx);
+        (engine, rx)
+    };
+    // A write-only session grant (from an approved edit) must not bypass the shell
+    // approval semantic search also needs, even when both levels are `Ask`.
+    let (engine, mut rx) = ask();
+    engine.inner.grants.lock().unwrap().insert(("s".into(), "write".into()));
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+        async {
+            let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a write-only grant must not bypass the shell approval")
+                .unwrap();
+            assert_eq!(approval.name, "grep_search");
+            approval.reply.send(Decision::Deny).unwrap();
+        }
+    );
+    assert!(result.unwrap() == Permit::Denied);
+    // Symmetrically, a shell-only grant must not bypass the write approval.
+    let (engine, mut rx) = ask();
+    engine.inner.grants.lock().unwrap().insert(("s".into(), "shell".into()));
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+        async {
+            let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a shell-only grant must not bypass the write approval")
+                .unwrap();
+            approval.reply.send(Decision::Deny).unwrap();
+        }
+    );
+    assert!(result.unwrap() == Permit::Denied);
+    // Both grants together let the call run without asking.
+    let (engine, _rx) = ask();
+    {
+        let mut grants = engine.inner.grants.lock().unwrap();
+        grants.insert(("s".into(), "write".into()));
+        grants.insert(("s".into(), "shell".into()));
+    }
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+    )
+    .await
+    .expect("no approval is needed once both capabilities are granted")
+    .unwrap();
+    assert!(permit == Permit::Normal("session_grant"));
+}
+
+#[tokio::test]
+async fn semantic_grep_session_consent_is_scoped_to_the_prompted_capability() {
+    let Some(fixture) = Fixture::in_private_config_root(
+        "engine::tests::semantic_grep_session_consent_is_scoped_to_the_prompted_capability",
+        "LYON_TEST_SEMANTIC_CONSENT_ROOT",
+    ) else {
+        return;
+    };
+    let args = r#"{"query":"needle","semantic":true}"#;
+    let ask = || {
+        let (tx, rx) = mpsc::channel(4);
+        let engine = fixture
+            .engine(1, false)
+            .with_permissions(Permissions {
+                shell: Level::Ask,
+                write: Level::Ask,
+                ..Permissions::default()
+            })
+            .with_approvals(tx);
+        (engine, rx)
+    };
+    // Both capabilities need consent, so each is asked for on its own named prompt, and a
+    // session answer covers only the capability that prompt was about.
+    let (engine, mut rx) = ask();
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+        async {
+            let write = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("semantic grep must ask for write")
+                .unwrap();
+            assert_eq!(write.name, "grep_search");
+            assert_eq!(write.summary, "write: needle");
+            write.reply.send(Decision::Session).unwrap();
+            let shell = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("semantic grep must ask for shell on its own prompt")
+                .unwrap();
+            assert_eq!(shell.name, "grep_search");
+            assert_eq!(shell.summary, "shell: needle");
+            shell.reply.send(Decision::Once).unwrap();
+        }
+    );
+    assert!(result.unwrap() == Permit::Normal("review_session"));
+    {
+        let grants = engine.inner.grants.lock().unwrap();
+        assert!(grants.contains(&("s".into(), "write".into())));
+        assert!(!grants.contains(&("s".into(), "shell".into())), "shell was approved once only");
+    }
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "shell", r#"{"command":"echo hi"}"#, None, SandboxChoice::None, None),
+        async {
+            let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a shell call must still ask after the semantic grep session answer")
+                .unwrap();
+            assert_eq!(approval.name, "shell");
+            approval.reply.send(Decision::Deny).unwrap();
+        }
+    );
+    assert!(result.unwrap() == Permit::Denied);
+    // Symmetrically, a session answer on the shell prompt must not grant write.
+    let (engine, mut rx) = ask();
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+        async {
+            let write = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("semantic grep must ask for write")
+                .unwrap();
+            assert_eq!(write.summary, "write: needle");
+            write.reply.send(Decision::Once).unwrap();
+            let shell = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("semantic grep must ask for shell on its own prompt")
+                .unwrap();
+            assert_eq!(shell.summary, "shell: needle");
+            shell.reply.send(Decision::Session).unwrap();
+        }
+    );
+    let permit = result.unwrap();
+    assert!(matches!(permit, Permit::Normal("review_once" | "review_session")));
+    {
+        let grants = engine.inner.grants.lock().unwrap();
+        assert!(grants.contains(&("s".into(), "shell".into())));
+        assert!(!grants.contains(&("s".into(), "write".into())), "write was approved once only");
+    }
+    let (result, ()) = tokio::join!(
+        engine.authorize_call("s", "write_file", r#"{"path":"a.txt"}"#, None, SandboxChoice::None, None),
+        async {
+            let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a write call must still ask after the semantic grep session answer")
+                .unwrap();
+            assert_eq!(approval.name, "write_file");
+            approval.reply.send(Decision::Deny).unwrap();
+        }
+    );
+    assert!(result.unwrap() == Permit::Denied);
+}
+
+#[tokio::test]
 async fn permissions_once_covers_the_next_call_whatever_the_tool() {
     // Global approval on, writes allowed by policy: the call the user meant to review is
     // still the first one that is not a plain read, and it is asked about once only.
@@ -4259,7 +5237,7 @@ async fn permissions_once_covers_the_next_call_whatever_the_tool() {
             .unwrap()
     }
     assert!(call(&engine, "write_file", write).await == Permit::Normal("effective_policy"));
-    engine.prompt_next_shell(true);
+    engine.prompt_next_shell("s", true);
     // A read is not what the user set the flag for, and leaves it in place.
     assert!(call(&engine, "read_file", read).await == Permit::Normal("effective_policy"));
     // Nor does a child agent's call take it: it has nobody to ask.
@@ -4318,7 +5296,7 @@ async fn exact_rules_approval_flow() {
     let engine = engine.with_approvals(tx);
     crate::permissions::set_global_auto(true).unwrap();
     let shell = || engine.authorize_call("s", "shell", args, None, SandboxChoice::Optional, None);
-    engine.prompt_next_shell(true);
+    engine.prompt_next_shell("s", true);
     let (single, ()) = tokio::join!(shell(), async {
         let approval = rx.recv().await.unwrap();
         assert_eq!(approval.sandbox_choice, SandboxChoice::Optional);
@@ -4513,7 +5491,7 @@ async fn unsandboxed_session_grant_is_local_rule_bound_and_per_session() {
     let denying = engine.clone().with_permissions(Permissions { shell: Level::Deny, ..Permissions::default() });
     assert!(escalate(&planning, "a", required, None).await.unwrap() == Permit::PolicyDenied);
     assert!(escalate(&denying, "a", required, None).await.unwrap() == Permit::PolicyDenied);
-    engine.prompt_next_shell(true);
+    engine.prompt_next_shell("a", true);
     let (result, ()) = tokio::join!(escalate(&engine, "a", required, None), async {
         let approval = asked(&mut rx).await;
         assert_eq!(approval.sandbox_choice, single);
@@ -4604,7 +5582,7 @@ async fn global_auto_skips_only_the_unavailable_sandbox_prompt_and_keeps_every_g
     assert!(rows.iter().all(|row| row["attempt"] != attempt), "the switch alone left no review row: {rows:?}");
     rules::change(root, Level::Ask, rule, None).unwrap();
     assert!(engine.authorize_call("a", "shell", plain, None, required, None).await.unwrap() == Permit::UnsandboxedSession("global_auto_unsandboxed"));
-    engine.prompt_next_shell(true);
+    engine.prompt_next_shell("a", true);
     let (result, ()) = tokio::join!(engine.authorize_call("a", "shell", plain, None, required, None), async {
         let approval = rx.recv().await.unwrap();
         assert_eq!(approval.sandbox_choice, single);
@@ -4695,6 +5673,111 @@ async fn global_auto_turn_runs_outside_an_unavailable_sandbox_and_still_denies_t
     assert_eq!(allowed["unsandboxed_session"], true);
     assert!(rows.iter().all(|row| row["stage"] != "review"), "{rows:?}");
     crate::permissions::set_global_auto(false).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn readonly_execution_audits_effective_network_denial() {
+    let mut fixture = Fixture::new();
+    let Some(config) = std::env::var_os("LYON_TEST_READONLY_NETWORK_AUDIT") else {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::tests::readonly_execution_audits_effective_network_denial",
+            ])
+            .env("LYON_TEST_READONLY_NETWORK_AUDIT", &fixture.root)
+            .env("XDG_CONFIG_HOME", &fixture.root)
+            .env("APPDATA", &fixture.root)
+            .env("LYON_SHELL_NETWORK", "allow")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    assert_eq!(crate::platform::config_root().unwrap(), PathBuf::from(config).join("lyon-rust"));
+    assert_eq!(crate::sandbox::SandboxPolicy::network_policy(), "allow");
+    let engine = fixture
+        .engine(1, false)
+        .with_workspace(Tools::new(&fixture.root, false, true).unwrap())
+        .with_permissions(Permissions {
+            shell: Level::Allow,
+            sandbox: crate::sandbox::SandboxPolicy::ReadOnly,
+            ..Permissions::default()
+        });
+    let id = fixture.store.create("readonly").await.unwrap();
+    let task = start(&engine, &id, "readonly");
+    fixture
+        .request()
+        .await
+        .answer(call("shell", json!({"command": "true"})));
+    let parent = fixture.request().await;
+    parent.answer(answer("done"));
+    task.await.unwrap().unwrap();
+    let rows = r39_audit_rows(&fixture.store);
+    let network_rows: Vec<_> = rows.iter().filter(|row| row.get("network").is_some()).collect();
+    assert!(!network_rows.is_empty(), "{rows:?}");
+    assert!(network_rows.iter().all(|row| row["network"] == "deny"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn restrictive_and_ambiguous_shell_rules_need_review_despite_grants() {
+    let Some(fixture) = Fixture::in_private_config_root(
+        "engine::tests::restrictive_and_ambiguous_shell_rules_need_review_despite_grants",
+        "LYON_TEST_RESTRICTIVE_RULES_ROOT",
+    ) else {
+        return;
+    };
+    let root = Some(fixture.root.as_path());
+    rules::change(root, Level::Ask, None, Some("command_prefix(mysql)")).unwrap();
+    rules::change(root, Level::Deny, None, Some("command_prefix(rm -rf)")).unwrap();
+    let engine = fixture
+        .engine(1, true)
+        .with_tools(Tools::new(&fixture.root, true, false).unwrap());
+    engine
+        .inner
+        .grants
+        .lock()
+        .unwrap()
+        .insert(("s".into(), "shell".into()));
+    let permit = |args: Value| {
+        let engine = &engine;
+        async move {
+            engine
+                .authorize_call("s", "shell", &args.to_string(), None, SandboxChoice::None, None)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(permit(json!({"command": "$LYON_CMD"})).await == Permit::NoReviewer);
+    assert!(permit(json!({"command": "mysql -u root"})).await == Permit::NoReviewer);
+    assert!(permit(json!({"command": "rm -rf /"})).await == Permit::PolicyDenied);
+    engine.inner.grants.lock().unwrap().clear();
+    assert_eq!(Permissions::default().shell, Level::Ask);
+    assert!(permit(json!({"command": "mysql -u root"})).await == Permit::NoReviewer);
+    assert!(permit(json!({"command": "rm -rf /"})).await == Permit::PolicyDenied);
+    assert!(permit(json!({"command": "$LYON_CMD"})).await == Permit::NoReviewer);
+    let allowing = fixture
+        .engine(1, true)
+        .with_tools(Tools::new(&fixture.root, true, false).unwrap())
+        .with_permissions(Permissions {
+            shell: Level::Allow,
+            ..Permissions::default()
+        });
+    for (command, permit) in [
+        ("mysql -u root", Permit::NoReviewer),
+        ("rm -rf /", Permit::PolicyDenied),
+        ("$LYON_CMD", Permit::NoReviewer),
+        ("echo safe", Permit::Normal("effective_policy")),
+    ] {
+        assert!(
+            allowing
+                .authorize_call("s", "shell", &json!({ "command": command }).to_string(), None, SandboxChoice::None, None)
+                .await
+                .unwrap()
+                == permit,
+            "{command}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4860,8 +5943,8 @@ fn inspected_images_ring_keeps_four_labelled_pictures_deduplicated_by_path() {
 async fn inspected_images_reach_every_later_step_with_their_names_and_never_the_store() {
     let mut fixture = Fixture::new();
     let id = fixture.store.create("inspect").await.unwrap();
-    let png = |byte: u8| {
-        [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(), &[byte; 48]].concat()
+    let png = |byte: u8| -> Vec<u8> {
+        if byte == 1 { (&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x64, 0x64, 0x04, 0x00, 0x00, 0x0a, 0x00, 0x04, 0x67, 0x77, 0x89, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).to_vec() } else { (&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x62, 0x62, 0x02, 0x00, 0x00, 0x10, 0x00, 0x07, 0x9c, 0x29, 0x21, 0x93, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).to_vec() }
     };
     std::fs::write(fixture.root.join("a.png"), png(1)).unwrap();
     std::fs::write(fixture.root.join("b.png"), png(2)).unwrap();
@@ -4920,14 +6003,10 @@ async fn image_attachments_reach_the_model_but_never_the_store() {
     let id = fixture.store.create("images").await.unwrap();
     std::fs::write(
         fixture.root.join("shot.png"),
-        [
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(),
-            &[0u8; 48],
-        ]
-        .concat(),
+        &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0xf6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82],
     )
     .unwrap();
-    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
     let local = Tools::new(&fixture.root, false, false).unwrap();
     let last_user = |request: &Request| {
         request.body["messages"]
@@ -6012,8 +7091,25 @@ async fn delegate_is_parallel_isolated_and_read_only() {
                 "list_dir",
                 "find_files",
                 "grep_search",
-                "load_skill"
+                "load_skill",
+                "manage_task"
             ]
+        );
+        let manage = request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["function"]["name"] == "manage_task")
+            .unwrap();
+        let actions: Vec<&str> = manage["function"]["parameters"]["properties"]["action"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|v| v["enum"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            actions,
+            ["send_message", "read_messages", "schedule_wakeup", "cancel_wakeup"]
         );
     }
     a.answer(answer("research A"));
@@ -6713,16 +7809,59 @@ async fn task_updates_are_validated_and_only_status_gets_checklist() {
     assert!(text.contains("◐ Read files"));
 }
 
+/// A command that creates `path` with the platform shell the hooks and tools share.
+#[cfg(unix)]
+fn shell_touch(path: &std::path::Path) -> String {
+    format!("touch '{}'", path.display())
+}
+
+#[cfg(windows)]
+fn shell_touch(path: &std::path::Path) -> String {
+    format!("type nul > \"{}\"", path.display())
+}
+
+#[cfg(unix)]
+fn shell_blocked_hook() -> String {
+    "echo 'shell blocked by policy' >&2; exit 2".to_owned()
+}
+
+#[cfg(windows)]
+fn shell_blocked_hook() -> String {
+    "echo shell blocked by policy 1>&2 & exit /b 2".to_owned()
+}
+
+#[cfg(unix)]
+fn hook_success() -> String {
+    "exit 0".to_owned()
+}
+
+#[cfg(windows)]
+fn hook_success() -> String {
+    "exit /b 0".to_owned()
+}
+
 #[tokio::test]
 async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() {
     let mut fixture = Fixture::new();
     std::fs::write(fixture.root.join("input.txt"), "fixture text").unwrap();
-    let (marker, posted) = (fixture.root.join("marker"), fixture.root.join("posted"));
+    let (marker, posted, shell_posted) = (
+        fixture.root.join("marker"),
+        fixture.root.join("posted"),
+        fixture.root.join("shell-posted"),
+    );
+    let shell_call = shell_touch(&marker);
     let hooks = crate::hooks::Hooks::parse(
-        format!(
-            r#"{{"pre_tool":[{{"tool":"shell","command":"echo 'shell blocked by policy' >&2; exit 2"}},{{"tool":"read_file","command":"exit 0"}}],"post_tool":[{{"tool":"read_file","command":"touch '{}'"}}]}}"#,
-            posted.display()
-        )
+        json!({
+            "pre_tool": [
+                {"tool": "shell", "command": shell_blocked_hook()},
+                {"tool": "read_file", "command": hook_success()},
+            ],
+            "post_tool": [
+                {"tool": "read_file", "command": shell_touch(&posted)},
+                {"tool": "shell", "command": shell_touch(&shell_posted)},
+            ],
+        })
+        .to_string()
         .as_bytes(),
     )
     .unwrap();
@@ -6747,7 +7886,7 @@ async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() 
     fixture.request().await.answer(call_as(
         "shell-1",
         "shell",
-        json!({"command": format!("touch '{}'", marker.display())}),
+        json!({"command": shell_call}),
     ));
     assert!(!marker.exists(), "a blocked shell never runs");
     let request = fixture.request().await;
@@ -6759,6 +7898,10 @@ async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() 
         !posted.exists(),
         "post_tool hooks only follow tools that ran"
     );
+    assert!(
+        !shell_posted.exists(),
+        "the denied shell's own post_tool hook is suppressed too"
+    );
     // The exit-0 pre_tool hook lets the read through, and its post_tool hook follows it.
     request.answer(call_as("read-1", "read_file", json!({"path":"input.txt"})));
     let request = fixture.request().await;
@@ -6767,6 +7910,10 @@ async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() 
         "1: fixture text\n"
     );
     assert!(posted.exists(), "the post_tool hook ran after the read");
+    assert!(
+        !shell_posted.exists(),
+        "no shell post_tool hook runs when no shell completed"
+    );
     request.answer(answer("done"));
     task.await.unwrap().unwrap();
     assert!(!marker.exists());
@@ -6786,8 +7933,7 @@ async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() 
         (
             "shell".to_owned(),
             format!(
-                "Shell touch '{}' · blocked by pre_tool hook: shell blocked by policy",
-                marker.display()
+                "Shell {shell_call} · blocked by pre_tool hook: shell blocked by policy"
             ),
             false
         )

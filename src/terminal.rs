@@ -22,6 +22,8 @@ mod connect;
 mod rule_book;
 #[cfg(any(windows, test))]
 mod windows_input;
+#[cfg(not(windows))]
+mod unix_input;
 
 use crate::engine::SandboxChoice;
 use crate::commands_catalog::{Catalog, CustomCommand};
@@ -30,8 +32,6 @@ use crate::progress::Event as Update;
 use crate::render::{ColorTier, Density, Markdown, clip, styled};
 use crate::{Result, clean as safe, history};
 use connect::{Connect, Outcome, Polled};
-#[cfg(not(windows))]
-use crossterm::event;
 use crossterm::{
     cursor,
     event::{
@@ -2289,6 +2289,9 @@ fn goal_prompt(task: &str) -> String {
 enum Notice {
     Line(String),
     Status(String),
+    /// The engine's completion notice: released through the gate at once, so the
+    /// last pending fact never outlives the turn.
+    Finished,
     Ignore,
 }
 
@@ -2297,7 +2300,9 @@ fn classify(notice: &str) -> Notice {
     let notice = safe(notice).replace(['\n', '\t'], " ");
     if notice.starts_with(['☐', '◐', '☑']) {
         Notice::Line(notice.trim_end().to_owned())
-    } else if notice.starts_with("Working ·") || notice.starts_with("Finished after") {
+    } else if notice.starts_with("Finished after") {
+        Notice::Finished
+    } else if notice.starts_with("Working ·") {
         Notice::Ignore
     } else { Notice::Status(notice) }
 }
@@ -2317,6 +2322,11 @@ struct Running {
     questions: tokio::sync::mpsc::Receiver<crate::engine::Question>,
     started: std::time::Instant,
     status: String,
+    /// Per-turn identity and ordering for every event this host publishes.
+    envelope: crate::progress::Envelope,
+    task_id: String,
+    /// Transcript announcements fire only on a changed fact; the timer redraws alone.
+    gate: crate::progress::StatusGate,
 }
 
 struct BackgroundRun {
@@ -2677,6 +2687,7 @@ fn get_or_create_session(chat: &mut crate::Chat, schedule: &mut BoundSchedule, t
     // Only a first turn materializes an anonymous session; explicit switches never inherit timers.
     schedule.materialize(&ScheduleScope::of(chat), &id);
     chat.id = Some(id.clone());
+    chat.start_wakeups();
     Ok(id)
 }
 
@@ -3050,10 +3061,17 @@ fn enqueue(
         return Ok(());
     }
     let prompt_copy = text.clone();
+    // The prompt row opens the task (seq 1) under the session's envelope; the job
+    // that runs it continues the same envelope, so its first event is seq 2.
+    let head = chat.open_turn(&prompt_copy);
     queue_job(out, chat, schedule, queue, text, |id, prompt| Job::Turn { id, prompt })?;
     sync_session_peer(peer, chat.id.as_deref(), &chat.runtime, out)?;
     if let SessionPeer::Host { broker, .. } = peer {
-        broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+        if let Some(task_id) = head.task_id {
+            broker.publish_stamped(crate::broker::WireEvent::Prompt { text: prompt_copy }, &task_id, head.task_seq);
+        } else {
+            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+        }
     }
     Ok(())
 }
@@ -3919,7 +3937,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
 
 fn open_effort_picker(state: &mut State, chat: &crate::Chat) -> bool {
     let model = &chat.settings.model;
-    let spec = crate::model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.origin()));
+    let spec = crate::model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.endpoint_scope()), &model.account_scope());
     if !spec.is_configurable() {
         return false;
     }
@@ -4089,16 +4107,26 @@ impl BoundSchedule {
 
     fn run(&mut self, runtime: &tokio::runtime::Handle, argument: &str, scope: ScheduleScope) -> String {
         let trimmed = argument.trim();
-        let text = crate::commands::schedule(&mut self.inner, runtime, trimmed);
-        if let Some(id) = trimmed.strip_prefix("cancel ").and_then(|rest| rest.trim().parse::<u64>().ok()) {
-            self.scopes.remove(&id);
-            self.pending.retain(|(pending_id, _, _)| *pending_id != id);
-        } else if trimmed != "list"
-            && let Some(id) = extract_scheduled_id(&text)
-        {
-            self.scopes.insert(id, scope);
+        let outcome = crate::commands::schedule(&mut self.inner, runtime, trimmed);
+        match &outcome {
+            crate::commands::ScheduleOutcome::Added { id, .. } => {
+                self.scopes.insert(*id, scope);
+            }
+            crate::commands::ScheduleOutcome::Cancelled { id, .. } => {
+                self.scopes.remove(id);
+            }
+            crate::commands::ScheduleOutcome::Missing { id, .. } => {
+                let before = self.pending.len();
+                self.pending.retain(|(pending_id, _, pending_scope)| {
+                    pending_id != id || pending_scope != &scope
+                });
+                if self.pending.len() < before {
+                    return crate::commands::cancelled_text(*id);
+                }
+            }
+            crate::commands::ScheduleOutcome::Listed(_) | crate::commands::ScheduleOutcome::Usage(_) => {}
         }
-        text
+        outcome.text().to_owned()
     }
 
     fn materialize(&mut self, previous: &ScheduleScope, id: &str) {
@@ -4142,12 +4170,6 @@ impl BoundSchedule {
     fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
     fn next_deadline(&self) -> Option<std::time::Instant> { self.inner.next_deadline() }
-}
-
-fn extract_scheduled_id(text: &str) -> Option<u64> {
-    let hash = text.find('#')?;
-    let digits: String = text[hash + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() { None } else { digits.parse().ok() }
 }
 
 const LOADING_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -4201,9 +4223,8 @@ async fn manual_update_check() -> Result<String> {
 }
 
 /// Connects `model`, remembers it for its profile and shows the notice. While a turn is
-/// running, the notice also says the running turn finishes on the model it started with
-/// and the new one applies from the next message: the job holds its own engine, and the
-/// replacement is what the next send uses.
+/// running, the new model is handed off to apply at the next request boundary rather
+/// than splitting an in-flight response.
 fn connect_and_remember(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
@@ -4223,7 +4244,7 @@ fn connect_and_remember(
     } else {
         line(out, &crate::t!("已选择 {}，下次发送时使用。", selected))?;
     }
-    if running { line(out, &crate::t!("已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。"))?; }
+    if running { line(out, &crate::t!("已切换模型。新模型将在当前请求结束后的下一个请求边界生效，当前请求不会中途截断。按 Ctrl+C 可取消当前任务。"))?; }
     Ok(())
 }
 
@@ -4269,6 +4290,8 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat, pick_effort: boo
 fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool) -> Result<()> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
+    #[cfg(not(windows))]
+    let mut input = unix_input::Input::default();
     let terminate = chat.runtime.block_on(async { crate::platform::terminate() })?;
     let shutdown = chat.runtime.spawn(terminate);
     #[cfg(unix)]
@@ -4311,9 +4334,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut voice_rec_tts_epoch: u64 = crate::voice_daemon::tts_epoch();
     let mut voice_stt_tts_epoch: u64 = voice_rec_tts_epoch;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
-    let mut voice_preview: Option<tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>> = None;
+    let mut voice_preview: Option<PendingVoiceTick> = None;
     let mut voice_partial = String::new();
     let mut voice_draft_base: Option<String> = None;
+    let mut voice_gate = VoiceTranscriptGate::default();
+    let mut voice_stt_token: u64 = 0;
     let mut voice_last_preview = std::time::Instant::now();
     // Streaming session: clauses frozen on VAD pauses + live tail preview.
     let mut voice_stream = crate::voice::StreamSession::default();
@@ -4357,10 +4382,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         reply.finish(&mut out)?;
                         if queue.len() < 8 {
                             let prompt_copy = prompt.clone();
+                            let head = chat.open_turn(&prompt_copy);
                             queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
                                 Job::Turn { id, prompt }
                             })?;
-                            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                            if let Some(task_id) = head.task_id {
+                                broker.publish_stamped(
+                                    crate::broker::WireEvent::Prompt { text: prompt_copy },
+                                    &task_id,
+                                    head.task_seq,
+                                );
+                            } else {
+                                broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                            }
                             redraw = true;
                         }
                     }
@@ -4445,7 +4479,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let spec = crate::model::detect_effort_spec(
                             chat.settings.model.effective_api(),
                             &chat.settings.model.name,
-                            Some(&chat.settings.model.origin()),
+                            Some(&chat.settings.model.endpoint_scope()),
+                            &chat.settings.model.account_scope(),
                         );
                         if spec.is_configurable() {
                             chat.settings.effort = spec.clamp(effort);
@@ -4685,8 +4720,36 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             notes.push(text);
                         }
                     }
-                    Notice::Status(status) => active.status = status,
-                    _ => (),
+                    Notice::Status(status) => {
+                        // Status text is the local timer/status label: always kept for the
+                        // redraw, never broadcast as a semantic event on its own. The
+                        // transcript announcement goes through the gate below, which sees
+                        // the full label (status, tool, queue) on every loop pass.
+                        active.status = status.clone();
+                    }
+                    Notice::Finished => {
+                        // Completion is a fact of its own and never waits for the
+                        // interval; whatever was pending is dropped with the turn.
+                        if let Some(fact) = active.gate.poll(std::time::Instant::now(), &notice, true)
+                            && notes.last() != Some(&fact)
+                        {
+                            notes.push(fact);
+                        }
+                    }
+                    Notice::Ignore => (),
+                }
+            }
+            // The gate is the only path from status text to the transcript. It is
+            // polled on every pass with the label currently on screen (status, tool
+            // and queue, without the timer or spinner): a changed fact inside the
+            // quiet interval is held and the tick on a later pass releases it, so a
+            // pending fact can never stay silent. An unchanged fact is silent.
+            if !finished {
+                let label = active.status_label(queue.len());
+                if let Some(fact) = active.gate.poll(std::time::Instant::now(), &label, false)
+                    && notes.last() != Some(&fact)
+                {
+                    notes.push(fact);
                 }
             }
             if !notes.is_empty() || !active.events.is_empty() || finished {
@@ -4699,7 +4762,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         break;
                     };
                     if let SessionPeer::Host { broker, .. } = &peer {
-                        broker.publish(crate::broker::WireEvent::Progress(event.clone()));
+                        let stamp = active.envelope.stamp();
+                        broker.publish_stamped(crate::broker::WireEvent::Progress(event.clone()), &active.task_id, stamp.task_seq);
                     }
                     redraw |= state.task_progress(&event);
                     redraw |= state.record_activity(&event);
@@ -4967,6 +5031,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
+                voice_gate.cancel();
                 cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                 restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 voice_live = false;
@@ -4988,6 +5053,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let pending = voice_preview.take();
                         let session = std::mem::take(&mut voice_stream);
                         voice_stt_tts_epoch = voice_rec_tts_epoch;
+                        voice_stt_token = voice_gate.issue();
                         voice_stt = Some(chat.runtime.spawn(async move {
                             voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
                         }));
@@ -4996,11 +5062,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         state.status = format!("◌ 正在极速识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                         cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                         voice_stt_tts_epoch = voice_rec_tts_epoch;
+                        voice_stt_token = voice_gate.issue();
                         voice_stt = Some(chat.runtime.spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                         }));
                     }
                     Err(e) => {
+                        voice_gate.cancel();
                         cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                         restore_voice_draft_base(&mut state, &mut voice_draft_base);
                         if running.is_none() { state.status.clear(); }
@@ -5013,8 +5081,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 // Harvest a completed streaming tick (~100-350ms warm daemon): the
                 // session comes back with the step, a frozen clause starts its
                 // Layer 2 polish task, and the live preview feeds barge-in.
-                if voice_preview.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                    let task = voice_preview.take().unwrap();
+                if voice_preview.as_ref().is_some_and(|(task, _)| task.is_finished()) {
+                    let (task, _guard) = voice_preview.take().unwrap();
                     if let Ok((session, step)) = chat.runtime.block_on(task) {
                         voice_stream = session;
                         if let Some(step) = step {
@@ -5029,15 +5097,20 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                 voice_partial = voice_stream.committed_text();
                                 apply_voice_live_draft(&mut state, voice_draft_base.as_deref(), &voice_partial);
                                 let cfg = crate::voice::VoiceConfig::load();
-                                if cfg.polish
-                                    && let Ok(client) = reqwest::Client::builder()
-                                        .timeout(std::time::Duration::from_secs(30))
+                                let active_model = chat.engine.model();
+                                if crate::voice::polish_allowed(&cfg, &active_model)
+                                    && let Ok(client) = active_model
+                                        .configure_client(
+                                            reqwest::Client::builder()
+                                                .timeout(std::time::Duration::from_secs(30)),
+                                        )
                                         .build()
                                 {
-                                    let model = chat.engine.model();
+                                    let model = active_model;
                                     let ws = chat.settings.root.clone();
+                                    let epoch = crate::voice::current_policy_epoch();
                                     let h = chat.runtime.spawn(async move {
-                                        crate::voice::polish_clause_async(&client, &model, &clause, &cfg, Some(&ws)).await
+                                        crate::voice::polish_clause_async_at(&client, &model, &clause, &cfg, Some(&ws), epoch).await
                                     });
                                     voice_stream.attach_polish(Some(h));
                                 }
@@ -5085,7 +5158,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let mut session = std::mem::take(&mut voice_stream);
                     // `voice_stream` is a fresh default until the task is harvested;
                     // nothing reads it in between (the stop paths wait for the task).
-                    voice_preview = Some(chat.runtime.spawn(async move {
+                    voice_preview = Some(spawn_voice_preview(&chat.runtime, async move {
                         let step = session.tick(&tail, |pcm| async move {
                             crate::voice_daemon::preview_partial_warm(&pcm, crate::voice::SAMPLE_RATE, &pcfg).await
                         }).await;
@@ -5112,6 +5185,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         }
         if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
             let task = voice_stt.take().unwrap();
+            if !voice_gate.accepts(voice_stt_token) {
+                if running.is_none() { state.status.clear(); }
+            } else {
             restore_voice_draft_base(&mut state, &mut voice_draft_base);
             if running.is_none() { state.status.clear(); }
             let cfg = crate::voice::VoiceConfig::load();
@@ -5276,6 +5352,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 input_changed = true;
                 continue;
             }
+            }
         }
         // Continuous `/voice live` auto-rearm (both busy mid-turn steering and idle) once TTS
         // finishes and the acoustic echo-guard window clears.
@@ -5392,16 +5469,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             )
             .max(1)
         });
-        #[cfg(windows)]
         input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
-        #[cfg(windows)]
         let Some(event) = input.next(wait)? else {
             continue;
         };
-        #[cfg(not(windows))]
-        if !event::poll(std::time::Duration::from_millis(wait))? { continue; }
-        #[cfg(not(windows))]
-        let event = event::read()?;
         input_changed = !match &event {
             Event::FocusGained | Event::FocusLost => true,
             Event::Key(KeyEvent { kind: KeyEventKind::Release, .. }) => true,
@@ -5433,80 +5504,72 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         let action = match event {
             // While recording or transcribing, Alt+V / F8 (including OS key-repeat when
             // held or pressed repeatedly) ONLY keeps the active capture and never
-            // stops/restarts it or opens another recording.
+            // stops/restarts it or opens another recording. Enter finishes, Esc cancels
+            // the recording or a pending transcription, unless a dialog owns the key.
             Event::Key(key)
-                if (voice_rec.is_some() || voice_stt.is_some())
-                    && voice_record_shortcut(&key) =>
+                if voice_capture_key_action(&state, &key, voice_rec.is_some(), voice_stt.is_some()).is_some() =>
             {
-                Action::None
-            }
-            // Explicit manual finish is Enter; Esc cancels recording. An open
-            // approval, question or update prompt owns Enter/Esc instead.
-            Event::Key(key)
-                if voice_rec.is_some()
-                    && key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-                    && !voice_key_yields_to_dialog(&state, &key) =>
-            {
-                let rec = voice_rec.take().unwrap();
-                crate::voice_daemon::stop_speaking();
-                if key.code == KeyCode::Esc {
-                    // Only Esc abandons the stream: Enter must reach the frozen
-                    // clauses and the pending preview below.
-                    cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
-                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
-                    rec.cancel();
-                    voice_live = false;
-                    if running.is_none() { state.status.clear(); }
-                    out.restore()?;
-                    line(&mut out, "已取消语音录音（已退出连续语音模式）。")?;
-                } else {
-                    let cfg = crate::voice::VoiceConfig::load();
-                    let model = chat.engine.model();
-                    let ws = chat.settings.root.clone();
-                    match rec.finish() {
-                        Ok(samples) if voice_stop_action(voice_stream.committed_count(), voice_preview.is_some()) == VoiceStopAction::FinalizeStream => {
+                let outcome = handle_voice_key_event(
+                    &mut state,
+                    &key,
+                    &mut voice_rec,
+                    voice_stt.is_some(),
+                    &mut voice_draft_base,
+                    &mut voice_gate,
+                );
+                match outcome {
+                    VoiceKeyOutcome::Consumed | VoiceKeyOutcome::NotHandled => {}
+                    VoiceKeyOutcome::CancelledRecording => {
+                        crate::voice_daemon::stop_speaking();
+                        cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                        voice_live = false;
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        line(&mut out, "已取消语音录音（已退出连续语音模式）。")?;
+                        input_changed = true;
+                    }
+                    VoiceKeyOutcome::CancelledTranscription => {
+                        if let Some(t) = voice_stt.take() { t.abort(); }
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        line(&mut out, "已取消语音识别。")?;
+                        input_changed = true;
+                    }
+                    VoiceKeyOutcome::FinishFailed(e) => {
+                        crate::voice_daemon::stop_speaking();
+                        cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        failure(&mut out, &e)?;
+                        input_changed = true;
+                    }
+                    VoiceKeyOutcome::Finished { samples, token } => {
+                        crate::voice_daemon::stop_speaking();
+                        let cfg = crate::voice::VoiceConfig::load();
+                        let model = chat.engine.model();
+                        let ws = chat.settings.root.clone();
+                        if voice_stop_action(voice_stream.committed_count(), voice_preview.is_some()) == VoiceStopAction::FinalizeStream {
                             state.status = format!("◌ 正在收尾语音识别 [{}]… (Esc 取消)", cfg.lang_badge());
                             let cfg2 = cfg.clone();
                             let pending = voice_preview.take();
                             let session = std::mem::take(&mut voice_stream);
                             voice_stt_tts_epoch = voice_rec_tts_epoch;
+                            voice_stt_token = token;
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
                             }));
-                        }
-                        Ok(samples) => {
+                        } else {
                             state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                             voice_stt_tts_epoch = voice_rec_tts_epoch;
+                            voice_stt_token = token;
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                             }));
                         }
-                        Err(e) => {
-                            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
-                            restore_voice_draft_base(&mut state, &mut voice_draft_base);
-                            if running.is_none() { state.status.clear(); }
-                            out.restore()?;
-                            failure(&mut out, &e.to_string())?;
-                        }
+                        input_changed = true;
                     }
                 }
-                input_changed = true;
-                Action::None
-            }
-            Event::Key(key)
-                if voice_stt.is_some()
-                    && key.kind == KeyEventKind::Press
-                    && !voice_key_yields_to_dialog(&state, &key)
-                    && voice_esc_cancels(&state, true, &key) =>
-            {
-                if let Some(t) = voice_stt.take() { t.abort(); }
-                restore_voice_draft_base(&mut state, &mut voice_draft_base);
-                if running.is_none() { state.status.clear(); }
-                out.restore()?;
-                line(&mut out, "已取消语音识别。")?;
-                input_changed = true;
                 Action::None
             }
             Event::Key(key)
@@ -5518,11 +5581,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 Action::Preview("/voice live".into())
             }
             Event::Key(key)
-                if key.kind == KeyEventKind::Press
-                    && voice_rec.is_none()
-                    && voice_stt.is_none()
-                    && !state.has_modal_or_menu()
-                    && voice_record_shortcut(&key) =>
+                if matches!(
+                    voice_key_route(voice_rec.is_some(), voice_stt.is_some(), &state, &key),
+                    Some(VoiceKeyRoute::StartRecording)
+                ) =>
             {
                 Action::Preview("/voice record".into())
             }
@@ -5544,6 +5606,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(rec) = voice_rec.take() {
                     rec.cancel();
+                    voice_gate.cancel();
                     cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                     restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     voice_live = false;
@@ -5559,6 +5622,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(task) = voice_stt.take() {
                     task.abort();
+                    voice_gate.cancel();
                     restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     if running.is_none() { state.status.clear(); }
                     out.restore()?;
@@ -7105,40 +7169,329 @@ fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
 
 static MOUSE_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn mouse_enabled() -> bool { std::env::var_os("LYON_RUST_MOUSE").is_some_and(|v| v != "0") }
+fn mouse_enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v != std::ffi::OsStr::new("0"))
+}
+
+fn mouse_enabled() -> bool { mouse_enabled_for(std::env::var_os("LYON_RUST_MOUSE").as_deref()) }
 
 /// Alternate full-screen mode supports autonomous mouse drag selection, auto-copy,
 /// and wheel scroll, so mouse capture stays enabled unless `LYON_RUST_MOUSE=0`.
-fn alt_mouse_enabled() -> bool { std::env::var_os("LYON_RUST_MOUSE").is_none_or(|v| v != "0") }
+fn alt_mouse_enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != std::ffi::OsStr::new("0"))
+}
+
+fn alt_mouse_enabled() -> bool { alt_mouse_enabled_for(std::env::var_os("LYON_RUST_MOUSE").as_deref()) }
 
 /// On Windows, `crossterm::event::DisableMouseCapture` fails with
 /// `"Initial console modes not set"` if `EnableMouseCapture` was never called
 /// in this process. Tracking activation keeps startup, `/copy-mode`, suspend,
 /// and exit safe across Windows consoles while preserving Unix behavior.
-fn enable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
-    execute!(out, EnableMouseCapture)?;
-    MOUSE_CAPTURE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+///
+/// Disabling while inactive is a successful no-op. A failed operation leaves the
+/// recorded state untouched so callers observe the error and can retry: a failed
+/// enable never authorizes a later disable, and a failed disable keeps ownership.
+/// Repeated enables still issue the command, resetting the terminal's mouse modes.
+/// Queued command acceptance is not proof of a successful subsequent flush.
+fn mouse_capture_transition(
+    active: &std::sync::atomic::AtomicBool,
+    enable: bool,
+    operation: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    if !enable && !active.load(Ordering::Relaxed) { return Ok(()); }
+    operation()?;
+    active.store(enable, Ordering::Relaxed);
     Ok(())
+}
+
+fn enable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
+    mouse_capture_transition(&MOUSE_CAPTURE_ACTIVE, true, || execute!(out, EnableMouseCapture))
 }
 
 fn disable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
-    if MOUSE_CAPTURE_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        let _ = execute!(out, DisableMouseCapture);
-    }
-    Ok(())
+    mouse_capture_transition(&MOUSE_CAPTURE_ACTIVE, false, || execute!(out, DisableMouseCapture))
 }
 
 fn queue_enable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
-    queue!(out, EnableMouseCapture)?;
-    MOUSE_CAPTURE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
+    mouse_capture_transition(&MOUSE_CAPTURE_ACTIVE, true, || queue!(out, EnableMouseCapture))
 }
 
 fn queue_disable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
-    if MOUSE_CAPTURE_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        let _ = queue!(out, DisableMouseCapture);
+    mouse_capture_transition(&MOUSE_CAPTURE_ACTIVE, false, || queue!(out, DisableMouseCapture))
+}
+
+#[cfg(test)]
+mod mouse_capture_tests {
+    use super::*;
+    use std::{ffi::OsStr, io::{self, Write}, sync::atomic::{AtomicBool, Ordering}};
+
+    const ENABLE: &[u8] = b"<enable>";
+    const DISABLE: &[u8] = b"<disable>";
+
+    // State tests inject plain writes through the production transition helper:
+    // crossterm's mouse commands bypass the writer for console APIs on Windows, so
+    // ANSI writer coverage is gated to Unix instead of touching a real console here.
+    struct ScriptedWriter {
+        bytes: Vec<u8>,
+        fail_write: Option<io::ErrorKind>,
+        fail_flush: Option<io::ErrorKind>,
+        flushes: usize,
     }
-    Ok(())
+
+    impl ScriptedWriter {
+        fn new() -> Self {
+            Self { bytes: Vec::new(), fail_write: None, fail_flush: None, flushes: 0 }
+        }
+    }
+
+    impl Write for ScriptedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.fail_write.take() {
+                return Err(io::Error::new(kind, "injected write failure"));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if let Some(kind) = self.fail_flush.take() {
+                return Err(io::Error::new(kind, "injected flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    fn step(
+        active: &AtomicBool,
+        enable: bool,
+        queued: bool,
+        out: &mut ScriptedWriter,
+        trace: &mut Vec<&'static str>,
+    ) -> io::Result<()> {
+        mouse_capture_transition(active, enable, || {
+            trace.push(match (enable, queued) {
+                (true, false) => "enable",
+                (false, false) => "disable",
+                (true, true) => "queue-enable",
+                (false, true) => "queue-disable",
+            });
+            out.write_all(if enable { ENABLE } else { DISABLE })?;
+            if !queued { out.flush()?; }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn b31_mouse_capture_normal_enable_disable_disable_is_idempotent() {
+        let active = AtomicBool::new(false);
+        let mut out = ScriptedWriter::new();
+        let mut trace = Vec::new();
+
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        assert!(active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, ENABLE);
+        assert_eq!(out.flushes, 1);
+
+        step(&active, false, false, &mut out, &mut trace).unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, [ENABLE, DISABLE].concat());
+        assert_eq!(out.flushes, 2);
+
+        step(&active, false, false, &mut out, &mut trace).unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, [ENABLE, DISABLE].concat());
+        assert_eq!(out.flushes, 2);
+        assert_eq!(trace, ["enable", "disable"], "an inactive disable issues nothing");
+    }
+
+    #[test]
+    fn b31_mouse_capture_boundaries_cold_inactive_repeated_cleanup_and_combinations() {
+        let active = AtomicBool::new(false);
+        let mut out = ScriptedWriter::new();
+        let mut trace = Vec::new();
+
+        // Cold inactive cleanup: immediate and queued disables succeed as no-ops.
+        step(&active, false, false, &mut out, &mut trace).unwrap();
+        step(&active, false, true, &mut out, &mut trace).unwrap();
+        assert!(out.bytes.is_empty() && trace.is_empty() && out.flushes == 0 && !active.load(Ordering::Relaxed));
+
+        // Repeated enable keeps issuing the command; repeated cleanup disables once.
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        let first_enable = std::mem::take(&mut out.bytes);
+        step(&active, true, true, &mut out, &mut trace).unwrap();
+        assert_eq!(first_enable, ENABLE);
+        assert_eq!(out.bytes, first_enable, "repeated enable preserves the command");
+        assert_eq!(out.flushes, 1, "queued enable must not flush");
+        out.bytes.clear();
+        for queued in [false, true, false] {
+            step(&active, false, queued, &mut out, &mut trace).unwrap();
+        }
+        assert_eq!(trace, ["enable", "queue-enable", "disable"]);
+        assert_eq!(out.bytes, DISABLE, "only the first cleanup emits a command");
+        assert!(!active.load(Ordering::Relaxed));
+
+        // Immediate/queued combinations share the same transition state.
+        for (enable_queued, disable_queued) in [(false, true), (true, false), (true, true)] {
+            active.store(false, Ordering::Relaxed);
+            trace.clear();
+            let mut combo = ScriptedWriter::new();
+            step(&active, true, enable_queued, &mut combo, &mut trace).unwrap();
+            assert!(active.load(Ordering::Relaxed));
+            assert_eq!(combo.bytes, ENABLE);
+            assert_eq!(combo.flushes, usize::from(!enable_queued));
+            combo.bytes.clear();
+            step(&active, false, disable_queued, &mut combo, &mut trace).unwrap();
+            assert!(!active.load(Ordering::Relaxed));
+            assert_eq!(combo.bytes, DISABLE);
+            assert_eq!(combo.flushes, usize::from(!enable_queued) + usize::from(!disable_queued));
+            assert_eq!(trace.len(), 2);
+        }
+    }
+
+    #[test]
+    fn b31_mouse_capture_failed_enable_keeps_inactive_and_error_kind() {
+        let active = AtomicBool::new(false);
+        let mut out = ScriptedWriter::new();
+        let mut trace = Vec::new();
+
+        out.fail_write = Some(io::ErrorKind::PermissionDenied);
+        let error = step(&active, true, false, &mut out, &mut trace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!active.load(Ordering::Relaxed), "failed enable must not activate capture");
+        assert!(out.bytes.is_empty());
+        assert_eq!(out.flushes, 0);
+        assert_eq!(trace, ["enable"]);
+
+        // A failed enable must not authorize a later disable.
+        step(&active, false, false, &mut out, &mut trace).unwrap();
+        assert_eq!(trace, ["enable"]);
+        assert!(out.bytes.is_empty());
+
+        // Queued write failure leaves the same inactive state.
+        out.fail_write = Some(io::ErrorKind::BrokenPipe);
+        let error = step(&active, true, true, &mut out, &mut trace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!active.load(Ordering::Relaxed));
+        assert!(out.bytes.is_empty());
+        assert_eq!(trace, ["enable", "queue-enable"]);
+
+        // Flush failure after a successful write still leaves capture inactive.
+        out.fail_flush = Some(io::ErrorKind::WouldBlock);
+        let error = step(&active, true, false, &mut out, &mut trace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!active.load(Ordering::Relaxed), "unflushed enable must not activate capture");
+        assert_eq!(out.bytes, ENABLE, "the command was written before the flush failed");
+        assert_eq!(out.flushes, 1);
+        assert_eq!(trace, ["enable", "queue-enable", "enable"]);
+
+        out.bytes.clear();
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        assert!(active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, ENABLE);
+        assert_eq!(out.flushes, 2);
+    }
+
+    #[test]
+    fn b31_mouse_capture_immediate_disable_failures_retain_ownership_and_retry() {
+        let active = AtomicBool::new(false);
+        let mut out = ScriptedWriter::new();
+        let mut trace = Vec::new();
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        out.bytes.clear();
+
+        // Write failure on immediate disable: original error kind, ownership retained.
+        out.fail_write = Some(io::ErrorKind::PermissionDenied);
+        let error = step(&active, false, false, &mut out, &mut trace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(active.load(Ordering::Relaxed), "failed disable must retain ownership");
+        assert!(out.bytes.is_empty());
+        let flushes = out.flushes;
+        step(&active, false, false, &mut out, &mut trace).unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, DISABLE);
+        assert_eq!(out.flushes, flushes + 1);
+        assert_eq!(trace, ["enable", "disable", "disable"]);
+
+        // Flush failure on immediate disable: write accepted, ownership retained, retry works.
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        out.bytes.clear();
+        out.fail_flush = Some(io::ErrorKind::BrokenPipe);
+        let error = step(&active, false, false, &mut out, &mut trace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(active.load(Ordering::Relaxed), "unflushed disable must retain ownership");
+        assert_eq!(out.bytes, DISABLE);
+        step(&active, false, false, &mut out, &mut trace).unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, [DISABLE, DISABLE].concat());
+    }
+
+    #[test]
+    fn b31_mouse_capture_queued_disable_failure_retains_ownership_and_retry() {
+        let active = AtomicBool::new(false);
+        let mut out = ScriptedWriter::new();
+        let mut trace = Vec::new();
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        out.bytes.clear();
+
+        // Queued write failure: original error kind, ownership retained.
+        out.fail_write = Some(io::ErrorKind::BrokenPipe);
+        let error = step(&active, false, true, &mut out, &mut trace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(active.load(Ordering::Relaxed), "failed queued disable must retain ownership");
+        assert!(out.bytes.is_empty());
+        assert_eq!(out.flushes, 1, "queued disable must not flush");
+
+        // Retrying the queued disable succeeds and releases ownership.
+        step(&active, false, true, &mut out, &mut trace).unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+        assert_eq!(out.bytes, DISABLE);
+        assert_eq!(out.flushes, 1);
+        assert_eq!(trace, ["enable", "queue-disable", "queue-disable"]);
+    }
+
+    #[test]
+    fn b31_mouse_capture_queued_disable_acceptance_is_separate_from_flush_failure() {
+        let active = AtomicBool::new(false);
+        let mut out = ScriptedWriter::new();
+        let mut trace = Vec::new();
+        step(&active, true, false, &mut out, &mut trace).unwrap();
+        out.bytes.clear();
+        let flushes = out.flushes;
+
+        // Queued acceptance only proves the bytes were written; it never flushes.
+        out.fail_flush = Some(io::ErrorKind::BrokenPipe);
+        step(&active, false, true, &mut out, &mut trace).unwrap();
+        assert!(!active.load(Ordering::Relaxed), "accepted queued disable releases ownership");
+        assert_eq!(out.bytes, DISABLE);
+        assert_eq!(out.flushes, flushes, "queued disable must not flush");
+
+        // The deferred flush failure still surfaces afterwards with its original kind.
+        let error = out.flush().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(out.flushes, flushes + 1);
+        out.flush().unwrap();
+    }
+
+    #[test]
+    fn b31_mouse_capture_policy() {
+        let unset = None;
+        let zero = Some(OsStr::new("0"));
+        let one = Some(OsStr::new("1"));
+        // Inline menus capture the mouse only when explicitly enabled.
+        assert!(!mouse_enabled_for(unset));
+        assert!(!mouse_enabled_for(zero));
+        assert!(mouse_enabled_for(one));
+        // Alternate full-screen mode captures the mouse unless opted out.
+        assert!(alt_mouse_enabled_for(unset));
+        assert!(!alt_mouse_enabled_for(zero));
+        assert!(alt_mouse_enabled_for(one));
+        // Suspend/resume restores capture only for scrollable alternate screens.
+        assert!(!tty::resume_mouse_capture_for(false, alt_mouse_enabled_for(one)));
+        assert!(tty::resume_mouse_capture_for(true, alt_mouse_enabled_for(unset)));
+        assert!(!tty::resume_mouse_capture_for(true, alt_mouse_enabled_for(zero)));
+    }
 }
 
 fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
@@ -7287,39 +7640,58 @@ const INLINE_RESIZE_QUIET: std::time::Duration = std::time::Duration::from_milli
 fn resized(out: &mut Screen<impl Write>, state: &mut State, cols: u16, rows: u16, color: bool) -> io::Result<()> {
     let width = usize::from(cols.max(1));
     out.rows = rows.max(1);
-    if color && !out.inline && let Some(top) = state.scroll {
-        let mut remaining = top.saturating_sub(out.evicted_rows);
-        let mut index = 0;
-        while index < out.lines.len() && remaining >= out.row_count(index) {
-            remaining -= out.row_count(index);
-            index += 1;
-        }
-        let mut byte = 0;
-        if let Some(line) = out.lines.get(index) {
-            measure(line, out.width, 0, |offset| {
-                if remaining > 0 { byte = offset; remaining -= 1; }
-            });
-        }
-        // A reflowed banner can change length even when no history was evicted.
-        let old_len = out.lines.len();
-        let old_base = out.base;
-        let after_banner = out.banner.as_ref().is_some_and(|m| m.start + m.lines <= old_base + index);
+    if color && !out.inline && (state.scroll.is_some() || state.selection.is_some()) {
+        let scroll = state.scroll;
+        let mut anchor = scroll.and_then(|top| state.scroll_anchor
+            .or_else(|| viewport_top_anchor(out, top.saturating_sub(out.evicted_rows))));
+        let old_banner = out.banner.as_ref().map(|m| (m.start, m.lines));
         out.reflow_banner(width);
-        index = if after_banner { out.lines.len().saturating_sub(old_len - index) }
-            else { index.saturating_sub(out.base - old_base) };
+        if let Some((start, old_lines)) = old_banner {
+            let new_lines = out.banner.as_ref().map_or(old_lines, |m| m.lines);
+            if new_lines != old_lines {
+                let rebase = |a: &mut TextAnchor| {
+                    let end = start.saturating_add(old_lines);
+                    if a.line_abs >= end {
+                        a.line_abs = a.line_abs.saturating_sub(old_lines).saturating_add(new_lines);
+                    } else if a.line_abs > start {
+                        a.line_abs = start;
+                        a.byte = 0;
+                    }
+                };
+                if let Some(a) = anchor.as_mut() { rebase(a); }
+                if let Some(sel) = state.selection.as_mut() {
+                    rebase(&mut sel.start);
+                    rebase(&mut sel.end);
+                }
+            }
+        }
         out.width = width;
         out.evicted_rows = 0;
         out.dirty = false;
-        let mut top: usize = (0..index.min(out.lines.len())).map(|i| out.row_count(i)).sum();
-        if let Some(line) = out.lines.get(index) {
-            measure(line, width, 0, |offset| top += usize::from(offset <= byte));
-        }
         let avail = usize::from(rows.saturating_sub(FOOTER));
-        if let Some(next) = scrolled(transcript_rows(out), avail, Some(top), 0) {
-            state.scroll = Some(next);
-            out.held = true;
-            set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
-            return draw_scroll(out, next, rows);
+        if scroll.is_some() {
+            let new_top = anchor.and_then(|a| anchor_to_row(out, a)).unwrap_or(0);
+            if let Some(next) = scrolled(transcript_rows(out), avail, Some(new_top), 0) {
+                state.scroll = Some(next);
+                state.scroll_anchor = viewport_top_anchor(out, next);
+                out.held = true;
+                set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
+                return draw_scroll_with_selection(out, next, rows, state.selection);
+            }
+        }
+        state.selection = state.selection.filter(|s| s.start != s.end && selection_valid(out, *s));
+        if let Some(selection) = state.selection {
+            state.scroll = None;
+            state.scroll_anchor = None;
+            out.held = false;
+            if avail > 0 {
+                let top = transcript_rows(out).saturating_sub(avail);
+                set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
+                draw_scroll_with_selection(out, top, rows, Some(selection))?;
+                if !out.color { return plain_input(out, state); }
+                draw_title(out, state)?;
+                return draw_input_at(out, state, cols.max(1), rows.max(1));
+            }
         }
     }
     state.scroll = None;
@@ -8130,15 +8502,17 @@ fn plain_byte_at_visual_col(plain: &str, width: usize, target_subrow: usize, tar
     let w = width.max(1);
     let mut subrow = 0usize;
     let mut col = 0usize;
-    for (idx, cluster) in plain.grapheme_indices(true) {
-        let cw = cluster.width();
-        if col > 0 && col + cw > w {
+    let mut pos = 0usize;
+    while pos < plain.len() {
+        let (bytes, cells) = cell_at(&plain[pos..], col, w);
+        if col > 0 && cells > 0 && col + cells > w {
             subrow += 1;
             col = 0;
         }
-        if subrow == target_subrow && col >= target_col { return idx; }
-        if subrow > target_subrow { return idx; }
-        col += cw;
+        if subrow == target_subrow && col >= target_col { return pos; }
+        if subrow > target_subrow { return pos; }
+        col += cells;
+        pos += bytes;
     }
     plain.len()
 }
@@ -8178,16 +8552,27 @@ fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize>
     let w = out.width.max(1);
     let mut subrow = 0usize;
     let mut col = 0usize;
-    for (b, cluster) in plain.grapheme_indices(true) {
-        let cw = cluster.width();
-        if col > 0 && col + cw > w {
+    let mut pos = 0usize;
+    while pos < plain.len() {
+        let (bytes, cells) = cell_at(&plain[pos..], col, w);
+        if col > 0 && cells > 0 && col + cells > w {
             subrow += 1;
             col = 0;
         }
-        if b >= target { break; }
-        col += cw;
+        if pos >= target { break; }
+        col += cells;
+        pos += bytes;
     }
     Some(row + subrow)
+}
+
+fn selection_valid<W: Write>(out: &Screen<W>, sel: Selection) -> bool {
+    let valid = |anchor: &TextAnchor| {
+        anchor.line_abs.checked_sub(out.base).is_some_and(|idx| {
+            idx < out.lines.len() && anchor.byte <= plain_line(&out.lines[idx]).len()
+        })
+    };
+    valid(&sel.start) && valid(&sel.end)
 }
 
 /// Extracts selected plain text across logical lines, automatically restoring
@@ -8693,6 +9078,34 @@ impl VoiceInstall {
     fn pending(&self) -> Option<&str> { self.target.as_deref() }
 }
 
+impl Drop for VoiceInstall {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn new<T>(task: &tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(task.abort_handle()))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
+}
+
 fn local_voice_selection(previous: &crate::voice::VoiceConfig, id: &str) -> crate::voice::VoiceConfig {
     crate::voice::VoiceConfig {
         schema_version: crate::voice::VOICE_SCHEMA_VERSION,
@@ -8804,9 +9217,10 @@ fn cancel_voice_streaming(
     partial: &mut String,
     preview: &mut Option<PendingVoiceTick>,
 ) {
-    if let Some(p) = preview.take() {
+    if let Some((p, _guard)) = preview.take() {
         p.abort();
     }
+    stream.abort_all_tasks();
     partial.clear();
     *stream = crate::voice::StreamSession::default();
     *stream_on = false;
@@ -8840,7 +9254,21 @@ fn voice_stop_action(committed: usize, preview_pending: bool) -> VoiceStopAction
 /// Final text of a streaming session: the tail past the committed cursor is
 /// decoded once, then Layer 2 polish is awaited within budget. Falls back to
 /// the full-buffer transcription when streaming produced nothing usable.
-type PendingVoiceTick = tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>;
+type PendingVoiceTick = (
+    tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>,
+    AbortOnDrop,
+);
+
+fn spawn_voice_preview<F>(runtime: &tokio::runtime::Handle, future: F) -> PendingVoiceTick
+where
+    F: std::future::Future<Output = (crate::voice::StreamSession, Option<crate::voice::StreamStep>)>
+        + Send
+        + 'static,
+{
+    let task = runtime.spawn(future);
+    let guard = AbortOnDrop::new(&task);
+    (task, guard)
+}
 
 /// Upper bound on one full-engine decode during finalization. The streaming
 /// session and the retries are already bounded; without this a decoder that
@@ -8865,17 +9293,17 @@ async fn voice_stream_finish(
     ws: Option<std::path::PathBuf>,
 ) -> Result<crate::voice::TranscriptionResult> {
     let started = std::time::Instant::now();
-    if let Some(task) = pending
-        && let Ok((returned, step)) = task.await
-    {
-        session = returned;
-        if let Some(step) = step {
-            if let Some(failed) = step.fallback {
-                let index = failed.index;
-                session.attach_fallback_with_audio(index, spawn_clause_fallback(tokio::runtime::Handle::current(), failed.pcm.clone(), &cfg, model.as_ref(), ws.as_deref()), failed.pcm);
-            }
-            if let Some(clause) = step.committed_now {
-                session.attach_polish(spawn_clause_polish(model.as_ref(), &clause, &cfg, ws.as_deref()));
+    if let Some((task, _guard)) = pending {
+        if let Ok((returned, step)) = task.await {
+            session = returned;
+            if let Some(step) = step {
+                if let Some(failed) = step.fallback {
+                    let index = failed.index;
+                    session.attach_fallback_with_audio(index, spawn_clause_fallback(tokio::runtime::Handle::current(), failed.pcm.clone(), &cfg, model.as_ref(), ws.as_deref()), failed.pcm);
+                }
+                if let Some(clause) = step.committed_now {
+                    session.attach_polish(spawn_clause_polish(model.as_ref(), &clause, &cfg, ws.as_deref()));
+                }
             }
         }
     }
@@ -8964,10 +9392,12 @@ async fn voice_stream_finish(
                 let late = match session.take_fallback_task(*index) {
                     Some(task) if task.is_finished() => task.await.ok().flatten(),
                     Some(task) => {
+                        let mut abort = AbortOnDrop::new(&task);
                         let left = retry_by.saturating_duration_since(std::time::Instant::now());
                         if left.is_zero() {
                             // Nothing to wait with, but the task is not lost: it
                             // is parked back so a later retry or resolve can get it.
+                            abort.disarm();
                             session.park_fallback_task(*index, Some(task));
                             None
                         } else {
@@ -9058,16 +9488,20 @@ fn spawn_clause_polish(
     ws: Option<&std::path::Path>,
 ) -> Option<tokio::task::JoinHandle<Option<String>>> {
     let model = model?;
-    if !cfg.polish {
+    if !crate::voice::polish_allowed(cfg, model) {
         return None;
     }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
+    let client = model
+        .configure_client(reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)))
+        .build()
+        .ok()?;
     let model = model.clone();
     let cfg = cfg.clone();
     let ws = ws.map(std::path::Path::to_path_buf);
     let clause = clause.to_owned();
+    let epoch = crate::voice::current_policy_epoch();
     Some(tokio::spawn(async move {
-        crate::voice::polish_clause_async(&client, &model, &clause, &cfg, ws.as_deref()).await
+        crate::voice::polish_clause_async_at(&client, &model, &clause, &cfg, ws.as_deref(), epoch).await
     }))
 }
 
@@ -9081,7 +9515,7 @@ fn voice_config_ready_with(
 
 #[cfg(test)]
 mod voice_session_reset {
-    use super::{PendingVoiceTick, cancel_voice_streaming};
+    use super::{PendingVoiceTick, cancel_voice_streaming, spawn_voice_preview};
     use crate::voice::{SAMPLE_RATE, StreamSession};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -9117,17 +9551,33 @@ mod voice_session_reset {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        let in_flight = std::mem::take(&mut session);
+        let mut in_flight = std::mem::take(&mut session);
         assert_eq!(in_flight.committed_count(), 1);
+        let polish_guard = Arc::new(AtomicBool::new(false));
+        let polish_flag = polish_guard.clone();
+        let polish_started = Arc::new(AtomicBool::new(false));
+        let polish_started_flag = polish_started.clone();
+        let polish = tokio::spawn(async move {
+            let _guard = Dropped(polish_flag);
+            polish_started_flag.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            None
+        });
+        in_flight.attach_polish(Some(polish));
         let guard = Arc::new(AtomicBool::new(false));
         let task_guard = guard.clone();
-        preview = Some(tokio::spawn(async move {
+        let preview_started = Arc::new(AtomicBool::new(false));
+        let preview_started_flag = preview_started.clone();
+        preview = Some(spawn_voice_preview(&tokio::runtime::Handle::current(), async move {
             let _guard = Dropped(task_guard);
+            preview_started_flag.store(true, Ordering::SeqCst);
             let _session = in_flight;
             std::future::pending::<()>().await;
             (StreamSession::default(), None)
         }));
-        tokio::task::yield_now().await;
+        while !polish_started.load(Ordering::SeqCst) || !preview_started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
 
         cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
         assert!(!on, "voice_stream_on is cleared");
@@ -9136,12 +9586,14 @@ mod voice_session_reset {
         assert_eq!(session.committed_count(), 0, "no clause from the cancelled recording survives");
         assert_eq!(session.cursor(), 0);
         // The aborted task runs its drop path on the runtime before it is reaped.
-        let mut waited = 0;
-        while !guard.load(Ordering::SeqCst) && waited < 50 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            waited += 1;
+        for flag in [&guard, &polish_guard] {
+            let mut waited = 0;
+            while !flag.load(Ordering::SeqCst) && waited < 50 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                waited += 1;
+            }
+            assert!(flag.load(Ordering::SeqCst), "the aborted preview task released its session-owned polish task");
         }
-        assert!(guard.load(Ordering::SeqCst), "the aborted preview task released the session it owned");
         let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
         assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
     }
@@ -9193,7 +9645,7 @@ mod voice_session_reset {
         let pcm = [tone(60), vec![0i16; pause * frame]].concat();
         session.tick(&pcm, |_| async { Some("旧录音".to_owned()) }).await.expect("a clause commits");
         let in_flight = std::mem::take(&mut session);
-        preview = Some(tokio::spawn(async move {
+        preview = Some(spawn_voice_preview(&tokio::runtime::Handle::current(), async move {
             let _session = in_flight;
             std::future::pending::<()>().await;
             (StreamSession::default(), None)
@@ -9208,6 +9660,178 @@ mod voice_session_reset {
         assert_eq!(session.cursor(), 0);
         let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
         assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
+    }
+
+    #[tokio::test]
+    async fn cancelled_finalization_before_first_poll_aborts_captured_preview() {
+        use super::spawn_voice_preview;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task_dropped = dropped.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let task_started = started.clone();
+        let (task, guard) = spawn_voice_preview(&tokio::runtime::Handle::current(), async move {
+            let _guard = Dropped(task_dropped);
+            task_started.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            (StreamSession::default(), None)
+        });
+        while !started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let pending: Option<PendingVoiceTick> = Some((task, guard));
+        let finalization = async move {
+            let _captured = pending;
+            std::future::pending::<()>().await;
+        };
+        drop(finalization);
+        let mut waited = 0;
+        while !dropped.load(Ordering::SeqCst) && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert!(dropped.load(Ordering::SeqCst), "captured preview detached before finalization poll");
+    }
+
+    #[test]
+    fn voice_key_path_activates_stops_and_cancels_capture() {
+        use super::{
+            KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Picker, State, VoiceKeyRoute,
+            voice_key_route,
+        };
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+        let plain_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut release_enter = enter;
+        release_enter.kind = KeyEventKind::Release;
+        let idle = State::default();
+        assert_eq!(voice_key_route(false, false, &idle, &alt_v), Some(VoiceKeyRoute::StartRecording));
+        assert_eq!(voice_key_route(false, false, &idle, &f8), Some(VoiceKeyRoute::StartRecording));
+        assert_eq!(voice_key_route(false, false, &idle, &plain_v), None);
+        let modal = State {
+            picker: Some(Picker::sessions(vec![], None, &Default::default())),
+            ..State::default()
+        };
+        assert_eq!(voice_key_route(false, false, &modal, &alt_v), None);
+        // While capturing, shortcut repeats never restart or stop the active capture.
+        assert_eq!(voice_key_route(true, false, &idle, &alt_v), Some(VoiceKeyRoute::IgnoreShortcut));
+        assert_eq!(voice_key_route(true, false, &idle, &f8), Some(VoiceKeyRoute::IgnoreShortcut));
+        assert_eq!(voice_key_route(true, false, &idle, &enter), Some(VoiceKeyRoute::FinishRecording));
+        assert_eq!(voice_key_route(true, false, &idle, &esc), Some(VoiceKeyRoute::CancelRecording));
+        assert_eq!(voice_key_route(true, false, &idle, &release_enter), None);
+        // Finalization keeps frozen clauses / an in-flight preview; Esc never stops via this path.
+        assert_eq!(voice_key_route(false, true, &idle, &esc), Some(VoiceKeyRoute::CancelTranscription));
+        assert_eq!(voice_key_route(false, true, &idle, &enter), None);
+        assert_eq!(voice_key_route(false, true, &modal, &esc), None);
+    }
+
+    #[test]
+    fn voice_cancellation_and_delivery_guards_never_submit_unintended_prompt() {
+        use super::{
+            State, VoiceStopAction, apply_voice_live_draft, restore_voice_draft_base,
+            voice_idle_should_autosend, voice_stop_action,
+        };
+        let mut state = State::default();
+        state.fill_draft("已有草稿".into());
+        let mut base = Some(state.draft.clone());
+        apply_voice_live_draft(&mut state, base.as_deref(), "临时识别");
+        assert_eq!(state.draft, "已有草稿 临时识别");
+        restore_voice_draft_base(&mut state, &mut base);
+        assert_eq!(state.draft, "已有草稿");
+        assert_eq!(state.cursor, state.draft.len());
+        assert!(base.is_none());
+        assert_eq!(voice_stop_action(0, false), VoiceStopAction::FinalizePlain);
+        assert_eq!(voice_stop_action(1, false), VoiceStopAction::FinalizeStream);
+        assert_eq!(voice_stop_action(0, true), VoiceStopAction::FinalizeStream);
+        let mut cfg = crate::voice::VoiceConfig::default();
+        cfg.autosend = true;
+        assert!(voice_idle_should_autosend(&cfg, false, false, false, false, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, true, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, true, false, false, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, true, false, "识别完成", false, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, true, false, false, false, "识别完成", true, false, None));
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "好", false, false, Some(100)));
+        cfg.autosend = false;
+        assert!(!voice_idle_should_autosend(&cfg, false, false, false, false, "识别完成", false, false, None));
+    }
+
+    #[tokio::test]
+    async fn pause_boundary_commits_at_threshold_and_cancel_discards_the_clause() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause_frames = crate::voice::PAUSE_COMMIT_MS as usize / 20;
+        let speech = tone(60);
+        let mut session = StreamSession::default();
+        let below = [speech.clone(), vec![0i16; (pause_frames - 1) * frame]].concat();
+        let step = session
+            .tick(&below, |_| async { Some("不该提前提交".to_owned()) })
+            .await
+            .unwrap();
+        assert!(step.committed_now.is_none(), "just below the pause boundary must stay a preview: {step:?}");
+        assert_eq!(session.committed_count(), 0);
+        let at = [speech, vec![0i16; pause_frames * frame]].concat();
+        let step = session
+            .tick(&at, |_| async { Some("边界提交".to_owned()) })
+            .await
+            .unwrap();
+        assert_eq!(step.committed_now.as_deref(), Some("边界提交"));
+        assert_eq!(session.committed_count(), 1);
+        let mut on = true;
+        let mut partial = session.committed_text();
+        let mut preview = None;
+        cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
+        assert!(!on && partial.is_empty());
+        assert_eq!(session.committed_count(), 0);
+        assert_eq!(session.cursor(), 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_model_installation_is_aborted_by_cancel_and_drop() {
+        use super::VoiceInstall;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for drop_path in [false, true] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let task_flag = flag.clone();
+            let started = Arc::new(AtomicBool::new(false));
+            let started_flag = started.clone();
+            let task = tokio::spawn(async move {
+                let _guard = Dropped(task_flag);
+                started_flag.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!()
+            });
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            let mut install = VoiceInstall {
+                generation: 0,
+                target: Some("sensevoice-small".into()),
+                task: Some(task),
+            };
+            if drop_path {
+                drop(install);
+            } else {
+                install.cancel();
+            }
+            let mut waited = 0;
+            while !flag.load(Ordering::SeqCst) && waited < 50 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                waited += 1;
+            }
+            assert!(flag.load(Ordering::SeqCst), "stalled download task survived drop_path={drop_path}");
+        }
     }
 
     #[test]
@@ -9715,6 +10339,135 @@ fn restore_voice_draft_base(state: &mut State, base: &mut Option<String>) {
     }
 }
 
+/// Device-independent capture boundary used by the production key handler and
+/// by fake-backend tests (optionally implemented for `Option<LiveRecorder>`).
+trait VoiceCaptureSlot {
+    fn has_recording(&self) -> bool;
+    fn finish_recording(&mut self) -> std::result::Result<Vec<i16>, String>;
+    fn cancel_recording(&mut self);
+}
+
+impl VoiceCaptureSlot for Option<crate::voice::LiveRecorder> {
+    fn has_recording(&self) -> bool {
+        self.is_some()
+    }
+
+    fn finish_recording(&mut self) -> std::result::Result<Vec<i16>, String> {
+        let recorder = self.take().ok_or_else(|| "没有正在进行的录音".to_owned())?;
+        recorder.finish().map_err(|error| error.to_string())
+    }
+
+    fn cancel_recording(&mut self) {
+        if let Some(recorder) = self.take() {
+            recorder.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+struct VoiceTranscriptGate {
+    epoch: u64,
+}
+
+impl VoiceTranscriptGate {
+    fn issue(&mut self) -> u64 {
+        self.epoch
+    }
+
+    fn cancel(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn accepts(&self, token: u64) -> bool {
+        token == self.epoch
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceKeyAction {
+    IgnoreShortcut,
+    FinishCapture,
+    CancelCapture,
+    CancelTranscription,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VoiceKeyOutcome {
+    NotHandled,
+    Consumed,
+    Finished { samples: Vec<i16>, token: u64 },
+    FinishFailed(String),
+    CancelledRecording,
+    CancelledTranscription,
+}
+
+fn voice_capture_key_action(
+    state: &State,
+    key: &KeyEvent,
+    recording: bool,
+    transcribing: bool,
+) -> Option<VoiceKeyAction> {
+    if (recording || transcribing) && voice_record_shortcut(key) {
+        return Some(VoiceKeyAction::IgnoreShortcut);
+    }
+    if recording
+        && key.kind == KeyEventKind::Press
+        && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        && !voice_key_yields_to_dialog(state, key)
+    {
+        return Some(if key.code == KeyCode::Esc {
+            VoiceKeyAction::CancelCapture
+        } else {
+            VoiceKeyAction::FinishCapture
+        });
+    }
+    if transcribing
+        && key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Esc
+        && !voice_key_yields_to_dialog(state, key)
+        && voice_esc_cancels(state, true, key)
+    {
+        return Some(VoiceKeyAction::CancelTranscription);
+    }
+    None
+}
+
+fn handle_voice_key_event<S: VoiceCaptureSlot>(
+    state: &mut State,
+    key: &KeyEvent,
+    capture: &mut S,
+    stt_pending: bool,
+    draft_base: &mut Option<String>,
+    gate: &mut VoiceTranscriptGate,
+) -> VoiceKeyOutcome {
+    match voice_capture_key_action(state, key, capture.has_recording(), stt_pending) {
+        Some(VoiceKeyAction::IgnoreShortcut) => VoiceKeyOutcome::Consumed,
+        Some(VoiceKeyAction::FinishCapture) => match capture.finish_recording() {
+            Ok(samples) => VoiceKeyOutcome::Finished {
+                samples,
+                token: gate.issue(),
+            },
+            Err(error) => {
+                gate.cancel();
+                restore_voice_draft_base(state, draft_base);
+                VoiceKeyOutcome::FinishFailed(error.to_string())
+            }
+        },
+        Some(VoiceKeyAction::CancelCapture) => {
+            capture.cancel_recording();
+            gate.cancel();
+            restore_voice_draft_base(state, draft_base);
+            VoiceKeyOutcome::CancelledRecording
+        }
+        Some(VoiceKeyAction::CancelTranscription) => {
+            gate.cancel();
+            restore_voice_draft_base(state, draft_base);
+            VoiceKeyOutcome::CancelledTranscription
+        }
+        None => VoiceKeyOutcome::NotHandled,
+    }
+}
+
 /// `incomplete` marks a transcript with clauses that could not be recognized:
 /// it is inserted for the user to read and confirm, never sent on its own.
 const VOICE_ECHO_GUARD_MS: u64 = 450;
@@ -9872,6 +10625,54 @@ fn voice_esc_cancels(state: &State, pending_voice: bool, key: &KeyEvent) -> bool
 fn voice_key_yields_to_dialog(state: &State, key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Esc | KeyCode::Enter)
         && (state.approval.is_some() || state.question.is_some() || state.update.prompting())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceKeyRoute {
+    IgnoreShortcut,
+    CancelRecording,
+    FinishRecording,
+    CancelTranscription,
+    StartRecording,
+}
+
+fn voice_key_route(
+    has_recorder: bool,
+    has_transcription: bool,
+    state: &State,
+    key: &KeyEvent,
+) -> Option<VoiceKeyRoute> {
+    if (has_recorder || has_transcription) && voice_record_shortcut(key) {
+        return Some(VoiceKeyRoute::IgnoreShortcut);
+    }
+    let press = key.kind == KeyEventKind::Press;
+    if has_recorder
+        && press
+        && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        && !voice_key_yields_to_dialog(state, key)
+    {
+        return Some(if key.code == KeyCode::Esc {
+            VoiceKeyRoute::CancelRecording
+        } else {
+            VoiceKeyRoute::FinishRecording
+        });
+    }
+    if has_transcription
+        && press
+        && !voice_key_yields_to_dialog(state, key)
+        && voice_esc_cancels(state, true, key)
+    {
+        return Some(VoiceKeyRoute::CancelTranscription);
+    }
+    if press
+        && !has_recorder
+        && !has_transcription
+        && !state.has_modal_or_menu()
+        && voice_record_shortcut(key)
+    {
+        return Some(VoiceKeyRoute::StartRecording);
+    }
+    None
 }
 
 fn show_voice_config<W: Write>(
@@ -10219,6 +11020,11 @@ fn handle_voice_local<W: Write>(
                 ))?;
             } else if matches!(target.to_ascii_lowercase().as_str(), "off" | "none" | "0" | "false") {
                 cfg.translate_to.clear();
+                if !cfg.polish {
+                    cfg.consent_endpoint.clear();
+                    cfg.consent_model.clear();
+                }
+                crate::voice::revoke_polish_policy();
                 cfg.save()?;
                 line(out, "已关闭语音翻译（保持说话原语种输出）。")?;
             } else {
@@ -10227,8 +11033,10 @@ fn handle_voice_local<W: Write>(
                     failure(out, &format!("无效的目标语言：{target}"))?;
                 } else {
                     cfg.translate_to = norm;
+                    crate::voice::revoke_polish_policy();
                     cfg.save()?;
                     line(out, &format!("已开启语音翻译目标：{}", cfg.lang_badge()))?;
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                 }
             }
         }
@@ -10252,20 +11060,58 @@ fn handle_voice_local<W: Write>(
         }
         "polish" => {
             match rest.trim().to_ascii_lowercase().as_str() {
-                "" | "status" => line(out, &format!("语音二阶段代码术语精校：{}（用法：/voice polish on|off）",
-                    if cfg.polish { "开启" } else { "关闭" }
-                ))?,
+                "" | "status" => {
+                    line(out, &format!("语音二阶段代码术语精校：{}（用法：/voice polish on|off）",
+                        if cfg.polish { "开启" } else { "关闭" }
+                    ))?;
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
+                }
                 "on" | "1" | "true" => {
                     cfg.polish = true;
                     cfg.save()?;
-                    line(out, "已开启语音二阶段代码术语精校（注意：开启后识别文字将发送至当前聊天模型精校，严格保留原语种与原意）。")?;
+                    line(out, "已开启语音二阶段代码术语精校（严格保留原语种与原意）。")?;
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                 }
                 "off" | "0" | "false" => {
                     cfg.polish = false;
+                    if cfg.translate_to.trim().is_empty() {
+                        cfg.consent_endpoint.clear();
+                        cfg.consent_model.clear();
+                    }
+                    crate::voice::revoke_polish_policy();
                     cfg.save()?;
-                    line(out, "已关闭语音二阶段精校（直出 STT 原始转写）。")?;
+                    line(out, "已关闭语音二阶段精校（直出 STT 原始转写），并已撤销在途请求。")?;
                 }
                 _ => line(out, "用法：/voice polish on|off")?,
+            }
+        }
+        "consent" | "privacy" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => {
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
+                }
+                "on" | "1" | "true" | "confirm" => {
+                    if let Some(model) = active_model.as_ref() {
+                        line(out, &crate::voice::privacy_disclosure(&cfg, Some(model)))?;
+                        cfg.consent_endpoint = crate::voice::endpoint_identity(model);
+                        cfg.consent_model = model.name.clone();
+                        cfg.save()?;
+                        line(out, &format!(
+                            "已确认语音文本仅发送至 {}（模型 {}），用于精校/翻译；模型或端点变化后需重新确认。",
+                            cfg.consent_endpoint, cfg.consent_model
+                        ))?;
+                    } else {
+                        failure(out, "未配置当前聊天模型，无法确认语音文本外部发送。")?;
+                    }
+                }
+                "off" | "0" | "false" | "revoke" => {
+                    cfg.consent_endpoint.clear();
+                    cfg.consent_model.clear();
+                    crate::voice::revoke_polish_policy();
+                    cfg.save()?;
+                    line(out, "已撤销语音文本外部发送授权，并取消在途精校/翻译请求。")?;
+                }
+                _ => line(out, "用法：/voice consent [status|on|off]")?,
             }
         }
         "vad" => {
@@ -10319,6 +11165,7 @@ fn handle_voice_local<W: Write>(
                 if let Some(id) = voice_install.pending() {
                     line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
                 }
+                line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                 line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
                 line(out, voice_usage())?;
             }
@@ -10328,6 +11175,7 @@ fn handle_voice_local<W: Write>(
             if let Some(id) = voice_install.pending() {
                 line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
             }
+            line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
             line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
             line(out, voice_usage())?;
         }
@@ -10343,6 +11191,7 @@ fn handle_voice_local<W: Write>(
                 match crate::voice::load_audio_file(&full) {
                     Ok((bytes, fname, mime, audio_ms)) => {
                         let ws = root.to_path_buf();
+                        line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                         state.status = format!("◌ 正在高精度识别音频 [{}]… (Esc 取消)", cfg.lang_badge());
                         *voice_stt = Some(runtime.spawn(async move {
                             crate::voice::transcribe_audio_bytes(&bytes, fname, mime, audio_ms, &cfg, active_model.as_ref(), Some(&ws)).await
@@ -10359,6 +11208,8 @@ fn handle_voice_local<W: Write>(
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
+    #[cfg(not(windows))]
+    let mut input = unix_input::Input::default();
     // Register synchronously, before raw mode; poll the notification on the UI tick.
     #[cfg(unix)]
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -10390,7 +11241,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
     let mut voice_live = false;
-    let mut manual_finish = false;
+    let mut voice_draft_base: Option<String> = None;
+    let mut voice_gate = VoiceTranscriptGate::default();
+    let mut voice_stt_token: u64 = 0;
     let mut voice_tick: usize = 0;
     let mut voice_install = VoiceInstall::default();
     loop {
@@ -10416,10 +11269,12 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         if let Some(ref rec) = voice_rec {
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
+                voice_gate.cancel();
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 state.status.clear();
                 out.restore()?;
                 failure(&mut out, &err)?;
-            } else if manual_finish || rec.auto_stopped() {
+            } else if rec.auto_stopped() {
                 let r = voice_rec.take().unwrap();
                 let cfg = crate::voice::VoiceConfig::load();
                 let ws = std::env::current_dir()?;
@@ -10429,11 +11284,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 match r.finish() {
                     Ok(samples) => {
                         state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        voice_stt_token = voice_gate.issue();
                         voice_stt = Some(discovery_runtime.as_ref().unwrap().spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, None, Some(&ws)).await
                         }));
                     }
                     Err(e) => {
+                        voice_gate.cancel();
+                        restore_voice_draft_base(&mut state, &mut voice_draft_base);
                         state.status.clear();
                         out.restore()?;
                         failure(&mut out, &e.to_string())?;
@@ -10447,14 +11305,19 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 state.status = format!("🎙 录音中 [{}] {}  {secs:.1}s · Enter 结束 · Esc 取消", cfg.lang_badge(), vu);
             }
         }
-        manual_finish = false;
         if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
             && let Some(rt) = &discovery_runtime
         {
             let task = voice_stt.take().unwrap();
+            if !voice_gate.accepts(voice_stt_token) {
+                state.status.clear();
+            } else {
             state.status.clear();
             match rt.block_on(task) {
-                Ok(Ok(res)) => apply_preview_voice_transcription(&mut state, &res),
+                Ok(Ok(res)) => {
+                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
+                    apply_preview_voice_transcription(&mut state, &res);
+                }
                 Ok(Err(e)) => {
                     out.restore()?;
                     failure(&mut out, &e.to_string())?;
@@ -10463,6 +11326,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     out.restore()?;
                     failure(&mut out, &e.to_string())?;
                 }
+            }
             }
         }
         if let Some(rt) = &discovery_runtime {
@@ -10483,39 +11347,68 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         } else {
             200
         };
-        #[cfg(windows)]
         input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
-        #[cfg(windows)]
         let Some(event) = input.next(wait)? else {
             continue;
         };
-        #[cfg(not(windows))]
-        if !event::poll(std::time::Duration::from_millis(wait))? { continue; }
-        #[cfg(not(windows))]
-        let event = event::read()?;
         if let Event::Resize(cols, rows) = event {
             let (cols, rows) = terminal::size().unwrap_or((cols, rows));
             if grid_changed(&out, cols, rows) { resized(&mut out, &mut state, cols, rows, color)?; }
         }
         let action = match event {
-            // Reuse the automatic finish path before accepting another event.
-            // Never let an Enter intended for the recorder submit the draft.
-            Event::Key(key) if voice_rec.is_some()
-                && key.code == KeyCode::Enter
-                && !voice_key_yields_to_dialog(&state, &key) =>
+            // Production Enter/Esc/shortcut lifecycle. Keep key-release Enter
+            // out of draft submission while a capture is active.
+            Event::Key(key)
+                if voice_capture_key_action(&state, &key, voice_rec.is_some(), voice_stt.is_some()).is_some()
+                    || (voice_rec.is_some()
+                        && key.code == KeyCode::Enter
+                        && !voice_key_yields_to_dialog(&state, &key)) =>
             {
-                manual_finish = key.kind == KeyEventKind::Press;
+                let outcome = handle_voice_key_event(
+                    &mut state,
+                    &key,
+                    &mut voice_rec,
+                    voice_stt.is_some(),
+                    &mut voice_draft_base,
+                    &mut voice_gate,
+                );
+                match outcome {
+                    VoiceKeyOutcome::Consumed | VoiceKeyOutcome::NotHandled => {}
+                    VoiceKeyOutcome::Finished { samples, token } => {
+                        let cfg = crate::voice::VoiceConfig::load();
+                        let ws = std::env::current_dir()?;
+                        if discovery_runtime.is_none() {
+                            discovery_runtime = Some(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?);
+                        }
+                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        voice_stt_token = token;
+                        voice_stt = Some(discovery_runtime.as_ref().unwrap().spawn(async move {
+                            crate::voice::transcribe_pcm(samples, &cfg, None, Some(&ws)).await
+                        }));
+                    }
+                    VoiceKeyOutcome::FinishFailed(e) => {
+                        state.status.clear();
+                        out.restore()?;
+                        failure(&mut out, &e)?;
+                    }
+                    VoiceKeyOutcome::CancelledRecording | VoiceKeyOutcome::CancelledTranscription => {
+                        if let Some(task) = voice_stt.take() { task.abort(); }
+                        state.status.clear();
+                        out.restore()?;
+                        line(&mut out, "已取消语音录音/识别。")?;
+                    }
+                }
                 continue;
             }
             Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
-                && voice_record_shortcut(&key) => continue,
-            Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
                 && key.kind == KeyEventKind::Press
                 && !voice_key_yields_to_dialog(&state, &key)
-                && (voice_esc_cancels(&state, true, &key)
-                    || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) => {
+                && key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(rec) = voice_rec.take() { rec.cancel(); }
                 if let Some(task) = voice_stt.take() { task.abort(); }
+                voice_gate.cancel();
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 state.status.clear();
                 out.restore()?;
                 line(&mut out, "已取消语音录音/识别。")?;

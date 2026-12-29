@@ -105,6 +105,8 @@ struct Profile {
     /// Model ids on this profile's endpoint that a `-p` turn moves to, in order, when the
     /// main model runs out of quota or cannot be reached.
     fallback: Vec<String>,
+    /// Validated role-specific fallback chains (explore/core/audit) scoped to this profile.
+    role_fallbacks: BTreeMap<String, Vec<String>>,
     /// Environment every child process gets under this profile, over the global `env`.
     env: BTreeMap<String, String>,
     /// Where this profile's child processes find their temp directory.
@@ -116,7 +118,8 @@ struct Profile {
 
 impl Profile {
     fn probe_id(&self, name: &str) -> String {
-        crate::model::probe_id(name, &self.model, &self.base_url, self.api_for(&self.model))
+        let account = self.cache_key().unwrap_or_else(|| "unauth".to_owned());
+        crate::model::probe_id(name, &self.model, &self.base_url, self.api_for(&self.model), &account)
     }
 
     fn cache_key(&self) -> Option<String> {
@@ -447,6 +450,12 @@ impl Config {
 /// The models a profile names as its fallbacks, each on the profile's own endpoint and
 /// key, in order; none for a profile that is not configured.
 pub fn fallbacks(profile: &str) -> Result<Vec<Model>> { load()?.fallbacks(profile) }
+
+/// Role-specific fallbacks (`audit`/`reviewer` never inherit generic execution fallbacks).
+pub fn role_fallbacks(profile: &str, role: &str) -> Result<Vec<Model>> {
+    let normalized = match role { "review" | "reviewer" => "audit", other => other };
+    load()?.role_fallbacks(profile, normalized)
+}
 
 /// Resolves one `--fallback-model` entry for the model it backs up. A profile name or
 /// `<profile>/<model_id>` reads as `-m` reads it; a bare model id stays beside the main
@@ -1472,6 +1481,7 @@ impl Pending {
                 effort: None,
                 model_efforts: BTreeMap::new(),
                 fallback: Vec::new(),
+                role_fallbacks: BTreeMap::new(),
                 env: BTreeMap::new(),
                 tmpdir: None,
                 options: self.options.clone().retain(self.api.unwrap_or(Api::Chat))?,
@@ -1730,6 +1740,7 @@ impl Config {
                     "effort",
                     "model_efforts",
                     "fallback",
+                    "role_fallbacks",
                     "env",
                     "tmpdir",
                     "api_version",
@@ -1812,6 +1823,27 @@ impl Config {
                     .collect::<Result<Vec<_>>>()?,
                 Some(_) => return Err("profile fallback must be a list of model names".into()),
             };
+            let role_fallbacks = match fields.get("role_fallbacks") {
+                None => BTreeMap::new(),
+                Some(Value::Object(map)) => {
+                    let mut parsed = BTreeMap::new();
+                    for (role, value) in map {
+                        if !matches!(role.as_str(), "explore" | "core" | "audit") {
+                            return Err("role_fallbacks accepts only explore, core or audit".into());
+                        }
+                        let list = match value {
+                            Value::Array(list) => list.iter().map(|entry| entry.as_str().map(str::trim))
+                                .map(|entry| entry.filter(|entry| !entry.is_empty() && !entry.chars().any(char::is_control)).map(str::to_owned)
+                                    .ok_or_else(|| "profile role_fallbacks must be a list of model names".into()))
+                                .collect::<Result<Vec<_>>>()?,
+                            _ => return Err("profile role_fallbacks must be a list of model names".into()),
+                        };
+                        if !list.is_empty() { parsed.insert(role.clone(), list); }
+                    }
+                    parsed
+                }
+                Some(_) => return Err("profile role_fallbacks must be an object".into()),
+            };
             let profile_env = match fields.get("env") {
                 None => BTreeMap::new(),
                 Some(value) => parse_env(value, "profile env")?,
@@ -1851,6 +1883,7 @@ impl Config {
                     effort,
                     model_efforts,
                     fallback,
+                    role_fallbacks,
                     env: profile_env,
                     tmpdir: profile_tmpdir,
                     options,
@@ -1901,6 +1934,9 @@ impl Config {
             if profile.no_proxy { fields.insert("no_proxy".into(), json!(true)); }
             if !profile.fallback.is_empty() {
                 fields.insert("fallback".into(), json!(profile.fallback));
+            }
+            if !profile.role_fallbacks.is_empty() {
+                fields.insert("role_fallbacks".into(), json!(profile.role_fallbacks));
             }
             put_env_fields(&mut fields, &profile.env, profile.tmpdir.as_deref());
             profiles.insert(name.clone(), Value::Object(fields));
@@ -1970,6 +2006,13 @@ impl Config {
     fn fallbacks(&self, profile: &str) -> Result<Vec<Model>> {
         match self.profiles.get(profile) {
             Some(saved) => saved.fallback.iter().map(|spec| self.resolve_with_model(profile, spec, credential)).collect(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn role_fallbacks(&self, profile: &str, role: &str) -> Result<Vec<Model>> {
+        match self.profiles.get(profile).and_then(|saved| saved.role_fallbacks.get(role)) {
+            Some(list) => list.iter().map(|spec| self.resolve_with_model(profile, spec, credential)).collect(),
             None => Ok(Vec::new()),
         }
     }
@@ -2669,6 +2712,7 @@ mod tests {
                 effort: None,
                 model_efforts: BTreeMap::new(),
                 fallback: Vec::new(),
+                role_fallbacks: BTreeMap::new(),
                 env: BTreeMap::new(),
                 tmpdir: None,
                 options: Options::default(),
@@ -4775,4 +4819,36 @@ fn profile52_private_key() {
     assert!(can_reuse(preset, base, Api::Anthropic));
     assert!(!can_reuse(preset, base, Api::Gemini));
     assert!(!can_reuse(preset, "http://127.0.0.1:2/v1", Api::Anthropic));
+}
+
+#[cfg(test)]
+mod w4_02_role_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn model04_role_fallbacks_validate_and_round_trip() {
+        let raw = br#"{
+            "default":"main",
+            "profiles":{"main":{"base_url":"https://example.invalid/v1","model":"main","role_fallbacks":{
+                "explore":["explore-small"],"core":["core-large","core-backup"],"audit":["audit-check"]
+            }}}
+        }"#;
+        let config = Config::parse(raw).expect("valid role fallbacks");
+        let saved = config.profiles.get("main").unwrap();
+        assert_eq!(saved.role_fallbacks.get("audit").unwrap(), &vec!["audit-check".to_owned()]);
+        assert_eq!(config.role_fallbacks("main", "audit").unwrap().iter().map(|m| m.name.clone()).collect::<Vec<_>>(), ["audit-check"]);
+        assert_eq!(config.role_fallbacks("main", "explore").unwrap().iter().map(|m| m.name.clone()).collect::<Vec<_>>(), ["explore-small"]);
+        assert!(config.role_fallbacks("main", "vision").unwrap().is_empty(), "vision never inherits execution/role fallbacks");
+        assert!(config.fallbacks("main").unwrap().is_empty(), "audit fallback is not generic execution fallback");
+        let reparsed = Config::parse(&config.bytes().unwrap()).expect("round-trip parse");
+        assert_eq!(reparsed.profiles.get("main").unwrap().role_fallbacks, saved.role_fallbacks);
+        for bad in [
+            r#""role_fallbacks":{"vision":["x"]}"#,
+            r#""role_fallbacks":{"audit":"x"}"#,
+            r#""role_fallbacks":{"audit":[""]}"#,
+        ] {
+            let doc = format!(r#"{{"profiles":{{"main":{{"base_url":"https://example.invalid/v1","model":"m",{bad}}}}}}}"#);
+            assert!(Config::parse(doc.as_bytes()).is_err(), "must reject {bad}");
+        }
+    }
 }

@@ -122,9 +122,18 @@ impl Client {
             }
             headers.insert(AUTHORIZATION, sensitive(&format!("Bearer {token}"))?);
         }
-        let inner = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let builder = if config.url.scheme() == "https"
+            && !config
+                .url
+                .host_str()
+                .is_some_and(crate::platform::is_loopback_host)
+        {
+            crate::platform::with_system_proxy(builder)
+        } else {
+            builder.no_proxy()
+        };
+        let inner = builder
             .build()
             .map_err(|_| "could not be started")?;
         let query_values = config
@@ -202,6 +211,26 @@ impl Client {
         }
         Ok(response)
     }
+}
+
+/// Production MCP client probe for isolated child-process proxy tests.
+#[cfg(test)]
+pub(crate) async fn test_probe(url: &str, bearer_env: Option<&str>) -> Result<u16, &'static str> {
+    let mut entry = serde_json::Map::new();
+    entry.insert("url".into(), Value::String(url.into()));
+    if let Some(name) = bearer_env {
+        entry.insert("bearer_env".into(), Value::String(name.into()));
+    }
+    let config = Config::parse(&entry)?;
+    let client = Client::new(&config)?;
+    let response = client
+        .inner
+        .get(client.url.clone())
+        .headers(client.headers.clone())
+        .send()
+        .await
+        .map_err(|_| "could not be started")?;
+    Ok(response.status().as_u16())
 }
 
 pub(super) struct Messages {

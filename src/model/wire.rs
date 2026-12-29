@@ -937,12 +937,41 @@ pub(crate) fn normalized_root(root: &Url) -> String {
     out
 }
 
-/// The credential scope of a key: a hex digest, never the key; `anonymous` without one.
-pub(crate) fn credential_scope(key: Option<&str>) -> String {
+/// The credential scope of one resolved account: a SHA-256 digest over the actual
+/// secret material (explicit key, ambient Bedrock bearer token, or the AWS SigV4
+/// triple), never plaintext and never collapsing distinct credentials to one
+/// `anonymous` bucket. Missing material gets a fixed auth-specific tag.
+pub(crate) fn credential_scope_resolved(api: Api, auth: AuthMode, key: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
-    match key.filter(|k| !k.is_empty()) {
-        Some(key) => format!("{:x}", Sha256::digest(key.as_bytes())),
-        None => "anonymous".to_owned(),
+    let digest = |tag: &str, parts: &[&str]| -> String {
+        let mut hash = Sha256::new();
+        hash.update(tag.as_bytes());
+        for part in parts {
+            hash.update([0]);
+            hash.update(part.as_bytes());
+        }
+        format!("{}:{:x}", tag, hash.finalize())
+    };
+    match auth {
+        AuthMode::Sigv4 => match super::sigv4::Credentials::from_env() {
+            Ok(credentials) => {
+                let parts: Vec<&str> = credentials.secrets().collect();
+                digest("sigv4", &parts)
+            }
+            Err(_) => "sigv4-missing".to_owned(),
+        },
+        AuthMode::Bearer => {
+            let explicit = key.filter(|k| !k.is_empty());
+            let ambient = if explicit.is_none() && api == Api::Bedrock { bearer_token() } else { None };
+            match explicit.map(str::to_owned).or(ambient) {
+                Some(token) => digest("bearer", &[token.as_str()]),
+                None => "unauth:bearer".to_owned(),
+            }
+        }
+        _ => match key.filter(|k| !k.is_empty()) {
+            Some(key) => digest("key", &[key]),
+            None => "unauth:key".to_owned(),
+        },
     }
 }
 
@@ -958,7 +987,7 @@ pub(crate) fn native_source(api: Api, root: &Url, model: &str, route: &Route, pr
         route.region.clone().unwrap_or_default(),
         profile.to_owned(),
         route.auth.label().to_owned(),
-        credential_scope(key),
+        credential_scope_resolved(api, route.auth, key),
     ];
     let mut hash = Sha256::new();
     for (i, part) in parts.iter().enumerate() {
@@ -1280,7 +1309,7 @@ pub(super) async fn read_native(
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
-            Err(error) => return interrupted(state.emitted(), error.is_timeout()),
+            Err(error) => return interrupted(state.emitted(), state.usage(), error.is_timeout()),
         };
         total = total.checked_add(chunk.len()).ok_or("model response too large")?;
         if total > LIMIT { return Err("model response too large".into()); }
@@ -1290,19 +1319,27 @@ pub(super) async fn read_native(
         }
         match route.framing {
             Framing::Sse => {
-                for (name, data) in sse.push(&chunk)? {
-                    if let Some(reply) = state.event(name.as_deref(), &data, tx).await? {
-                        return Ok(reply);
+                let parsed = sse.push(&chunk).map_err(|e| precommit(state.emitted(), state.usage(), e))?;
+                for (name, data) in parsed {
+                    match state.event(name.as_deref(), &data, tx).await {
+                        Ok(Some(reply)) => return Ok(reply),
+                        Ok(None) => (),
+                        Err(error) => return Err(precommit(state.emitted(), state.usage(), error)),
                     }
                 }
             }
             Framing::Ndjson => {
-                for line in ndjson.push(&chunk)? {
-                    if let Some(reply) = state.record(&line, tx).await? { return Ok(reply); }
+                let lines = ndjson.push(&chunk).map_err(|e| precommit(state.emitted(), state.usage(), e))?;
+                for line in lines {
+                    match state.record(&line, tx).await {
+                        Ok(Some(reply)) => return Ok(reply),
+                        Ok(None) => (),
+                        Err(error) => return Err(precommit(state.emitted(), state.usage(), error)),
+                    }
                 }
             }
             Framing::EventStream => {
-                for frame in events.push(&chunk).map_err(|e| precommit(state.emitted(), e))? {
+                for frame in events.push(&chunk).map_err(|e| precommit(state.emitted(), state.usage(), e))? {
                     match state.frame(frame, tx).await {
                         Ok(reply) => {
                             if let Some(reply) = reply { return Ok(reply); }
@@ -1310,14 +1347,14 @@ pub(super) async fn read_native(
                         // A retryable exception before any output is a first-delta
                         // fault, so the retry loop may try the same route again;
                         // output from an earlier frame in this chunk forbids that.
-                        Err(error) => return Err(precommit(state.emitted(), error)),
+                        Err(error) => return Err(precommit(state.emitted(), state.usage(), error)),
                     }
                 }
             }
         }
     }
     if whole_json {
-        if body.is_empty() { return Err(truncated_before_output().into()); }
+        if body.is_empty() { return Err(truncated_before_output(Usage::default()).into()); }
         let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid model JSON response")?;
         return state.whole(&value, tx).await;
     }
@@ -1326,28 +1363,29 @@ pub(super) async fn read_native(
             Ok(Some((name, data))) => match state.event(name.as_deref(), &data, tx).await {
                 Ok(Some(reply)) => return Ok(reply),
                 Ok(None) => (),
-                Err(error) => return Err(precommit(state.emitted(), error)),
+                Err(error) => return Err(precommit(state.emitted(), state.usage(), error)),
             },
             Ok(None) => (),
-            Err(error) => return Err(precommit(state.emitted(), error)),
+            Err(error) => return Err(precommit(state.emitted(), state.usage(), error)),
         },
         Framing::Ndjson => {
             if let Some(line) = ndjson.finish() {
                 match state.record(&line, tx).await {
                     Ok(Some(reply)) => return Ok(reply),
                     Ok(None) => (),
-                    Err(error) => return Err(precommit(state.emitted(), error)),
+                    Err(error) => return Err(precommit(state.emitted(), state.usage(), error)),
                 }
             }
         }
-        Framing::EventStream => { events.finish().map_err(|e| precommit(state.emitted(), e))?; }
+        Framing::EventStream => { events.finish().map_err(|e| precommit(state.emitted(), state.usage(), e))?; }
     }
     let emitted = state.emitted();
-    state.finish(tx).await.map_err(|error| precommit(emitted, error))
+    let usage = state.usage();
+    state.finish(tx).await.map_err(|error| precommit(emitted, usage, error))
 }
 
-fn truncated_before_output() -> FirstDelta {
-    FirstDelta { text: "truncated model stream".to_owned(), timeout: false }
+fn truncated_before_output(usage: Usage) -> FirstDelta {
+    FirstDelta { text: "truncated model stream".to_owned(), timeout: false, usage }
 }
 
 /// A native SSE event or NDJSON record that did not parse; `truncated` records
@@ -1393,30 +1431,53 @@ fn stream_text(bytes: &[u8]) -> Result<&str> {
 /// A retryable in-stream exception or a truncated stream that arrived before any
 /// output is worth another attempt, so it becomes a [`FirstDelta`]; after output,
 /// and for every malformed framing fault, the error stays final.
-fn precommit(emitted: bool, error: Failure) -> Failure {
-    if emitted { return error; }
+fn precommit(emitted: bool, usage: Usage, error: Failure) -> Failure {
+    if emitted { return final_error(usage, error); }
     if let Some(fault) = error.downcast_ref::<super::eventstream::Fault>() {
         if fault.retryable || fault.text == "truncated model stream" {
-            return FirstDelta { text: fault.text.clone(), timeout: false }.into();
+            return FirstDelta { text: fault.text.clone(), timeout: false, usage }.into();
         }
-        return error;
+        return final_error(usage, error);
     }
     let truncated = error.downcast_ref::<InvalidStreamJson>().is_some_and(|error| error.truncated)
         || error.downcast_ref::<InvalidStreamUtf8>().is_some_and(|error| error.truncated)
         || error.to_string() == "truncated model stream";
     if truncated {
-        truncated_before_output().into()
+        truncated_before_output(usage).into()
     } else {
-        error
+        final_error(usage, error)
     }
 }
 
-fn interrupted(emitted: bool, timeout: bool) -> crate::Result<Reply> {
-    if emitted { return Err("model response interrupted".into()); }
+/// A fault that cannot be retried - before output, such as an error event after a
+/// `message_start` that already reported usage, as well as after it - stays final and
+/// carries the usage the provider already reported so those tokens are settled, not
+/// refunded. Only local faults (a closed receiver, the final failure marker) are left
+/// unwrapped.
+fn final_error(usage: Usage, error: Failure) -> Failure {
+    if error.downcast_ref::<super::StreamFailure>().is_some()
+        || error.downcast_ref::<super::FinalFailure>().is_some()
+        || error.to_string() == "model output receiver closed"
+    {
+        return error;
+    }
+    super::StreamFailure { text: error.to_string(), usage, remote: true }.into()
+}
+
+fn interrupted(emitted: bool, usage: Usage, timeout: bool) -> crate::Result<Reply> {
+    if emitted {
+        return Err(super::StreamFailure {
+            text: "model response interrupted".to_owned(),
+            usage,
+            remote: true,
+        }
+        .into());
+    }
     // Never formatted: the transport error can include the request URL.
     Err(FirstDelta {
         text: if timeout { super::STREAM_TIMEOUT.to_owned() } else { "model response interrupted".to_owned() },
         timeout,
+        usage,
     }
     .into())
 }
@@ -1456,6 +1517,15 @@ impl<'a> Native<'a> {
             Self::Gemini(state) => state.out.emitted,
             Self::Ollama(state) => state.out.emitted,
             Self::Bedrock(state) => state.out.emitted,
+        }
+    }
+
+    fn usage(&self) -> Usage {
+        match self {
+            Self::Anthropic(state) => state.usage(),
+            Self::Gemini(state) => state.usage(),
+            Self::Ollama(state) => state.usage(),
+            Self::Bedrock(state) => state.usage(),
         }
     }
 

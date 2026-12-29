@@ -4419,6 +4419,7 @@ fn thinking_notices_become_transcript_lines() {
     );
     assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
     assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
+    assert_eq!(classify("Finished after 9s"), Notice::Finished);
     assert_eq!(
         classify("Tool write_file completed"),
         Notice::Status("Tool write_file completed".into())
@@ -4427,6 +4428,72 @@ fn thinking_notices_become_transcript_lines() {
         classify("Compacting conversation"),
         Notice::Status("Compacting conversation".into())
     );
+}
+
+/// The running loop's gate integration: the status label is polled on every
+/// pass, the engine's completion notice is a forced release, and the timer
+/// never needs a notice to let a pending fact out. This is the exact
+/// classification and gate sequence the loop performs.
+#[test]
+fn w4_msg06_running_loop_releases_pending_facts_through_the_timer() {
+    use crate::progress::{StatusGate, fact_of};
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut gate = StatusGate::new(Duration::from_secs(60));
+    let at = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut transcript: Vec<String> = Vec::new();
+    let label = |elapsed: u64, status: &str, queued: usize| {
+        format!("⠋ {elapsed}s · {status} · 排队 {queued} · Ctrl+C 取消")
+    };
+    // One loop pass: exactly the classification and gate call the main loop makes.
+    let mut pass = |now: Instant, status: &str, queued: usize, notice: Option<&str>| -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(notice) = notice {
+            match classify(notice) {
+                Notice::Finished => {
+                    if let Some(fact) = gate.poll(now, notice, true) {
+                        notes.push(fact);
+                    }
+                }
+                Notice::Ignore => (),
+                _ => unreachable!("not part of this scenario"),
+            }
+        } else {
+            let label = label(now.duration_since(t0).as_secs(), status, queued);
+            if let Some(fact) = gate.poll(now, &label, false) {
+                notes.push(fact);
+            }
+        }
+        notes
+    };
+    transcript.extend(pass(at(0), "调用工具: read a.rs", 0, None));
+    assert_eq!(transcript, vec![fact_of(&label(0, "调用工具: read a.rs", 0))]);
+    // Passes with only the clock moving: silent, but the queue count is a fact
+    // that waits for the interval and is released by the tick, not by a notice.
+    transcript.extend(pass(at(30), "调用工具: read b.rs", 0, None));
+    transcript.extend(pass(at(45), "调用工具: read b.rs", 1, None));
+    assert_eq!(transcript.len(), 1, "inside the quiet window nothing is announced");
+    transcript.extend(pass(at(59), "调用工具: read b.rs", 1, Some("Working · 59s elapsed")));
+    assert_eq!(transcript.len(), 1, "Working is not a fact");
+    transcript.extend(pass(at(60), "调用工具: read b.rs", 1, None));
+    assert_eq!(
+        transcript.last().map(String::as_str),
+        Some(fact_of(&label(60, "调用工具: read b.rs", 1)).as_str()),
+        "the tick releases the newest pending fact at the interval"
+    );
+    // A completion inside the quiet window is forced and replaces what was pending.
+    transcript.extend(pass(at(70), "调用工具: shell", 0, None));
+    transcript.extend(pass(at(71), "调用工具: shell", 0, Some("Finished after 71s")));
+    assert_eq!(transcript.last().map(String::as_str), Some("Finished after"));
+    // The label's fact (changed at 70s while the completion was pending) waits
+    // for the interval after the completion and is released by the timer alone.
+    transcript.extend(pass(at(72), "调用工具: shell", 0, None));
+    assert_eq!(transcript.len(), 3, "{transcript:?}");
+    transcript.extend(pass(at(130), "调用工具: shell", 0, None));
+    assert_eq!(transcript.len(), 3, "not yet eligible");
+    transcript.extend(pass(at(131), "调用工具: shell", 0, None));
+    assert_eq!(transcript.len(), 4, "{transcript:?}");
+    assert_eq!(transcript.last().map(String::as_str), Some(fact_of(&label(131, "调用工具: shell", 0)).as_str()));
 }
 
 #[test]
@@ -5248,6 +5315,40 @@ fn boost_turn_asks_for_high_effort_and_the_session_engine_keeps_its_own() -> Res
         "Effort::None sends no effort: {body}"
     );
     assert_eq!(Recorder::last_user(&body), "普通消息");
+    drop(chat);
+    drop(rt);
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn boost_after_model_switch_keeps_boosted_effort() -> Result<()> {
+    let root = scratch("boost-after-switch");
+    let recorder = Recorder::new();
+    let (rt, mut chat) =
+        crate::commands::fixture_chat(&root, &root.join("sessions.db"), &recorder.url)?;
+    let mut model = crate::model::Model::new(&recorder.url, None, "fixture")?;
+    model.effort = crate::Effort::Low;
+    crate::connect(&mut chat, model)?;
+    assert_eq!(chat.settings.effort, crate::Effort::Low);
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut out = Screen::new(Vec::new(), false);
+    boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "--effort high 切换后推进")?;
+    let mut active = start_job(&chat, queue.pop_front().unwrap());
+    rt.block_on(async {
+        loop {
+            tokio::select! {
+                result = &mut active.task => break result,
+                _ = active.events.recv() => (),
+                _ = active.notices.recv() => (),
+            }
+        }
+    })??;
+
+    let body = recorder.body();
+    assert_eq!(body["reasoning_effort"], "high", "{body}");
+    assert_eq!(chat.settings.effort, crate::Effort::Low);
     drop(chat);
     drop(rt);
     std::fs::remove_dir_all(&root)?;
@@ -7955,6 +8056,38 @@ fn bound_schedule_cancels_tasks_when_session_or_workspace_changes() {
 }
 
 #[test]
+fn bound_schedule_cancel_covers_armed_and_harvested_prompts_after_real_deadline() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let scope = ScheduleScope { session_id: Some("deadline".into()), workspace_root: "/tmp/ws".into() };
+    let mut sched = BoundSchedule::new();
+    let fired = sched.run(rt.handle(), "1 due", scope.clone());
+    assert!(fired.contains("#1"), "{fired}");
+    let cancelled = sched.run(rt.handle(), "1 dropped", scope.clone());
+    assert!(cancelled.contains("#2"), "{cancelled}");
+    let armed_cancel = sched.run(rt.handle(), "cancel 2", scope.clone());
+    assert_eq!(armed_cancel, crate::commands::cancelled_text(2));
+    assert!(sched.next_deadline().is_some());
+    // The dropped timer's deadline is crossed; it must never fire or become pending.
+    rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(1200)).await; });
+    sched.harvest_fired(&scope);
+    assert_eq!(sched.pop_matching(&scope), Some((1, "due".into())));
+    assert!(sched.pop_matching(&scope).is_none(), "cancelled stale timer must not fire");
+    assert!(sched.inner.fired.try_recv().is_err());
+    assert!(sched.next_deadline().is_none());
+    // Now arm another and cancel it after its prompt was harvested (timer gone, prompt pending).
+    sched.run(rt.handle(), "1 second", scope.clone());
+    rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(1200)).await; });
+    sched.harvest_fired(&scope);
+    assert_eq!(sched.pending.len(), 1);
+    let pending_cancel = sched.run(rt.handle(), "cancel 3", scope.clone());
+    assert_eq!(pending_cancel, crate::commands::cancelled_text(3));
+    assert!(!sched.has_pending());
+    assert!(sched.next_deadline().is_none());
+    let missing = sched.run(rt.handle(), "cancel 3", scope);
+    assert!(missing.contains("没有定时任务"), "{missing}");
+}
+
+#[test]
 fn clear_question_resets_hidden_custom_input_so_paste_reaches_draft() {
     let (mut s, _rx) = question(false, &OPTIONS);
     // Select custom row and open custom input.
@@ -8219,6 +8352,7 @@ fn resume_while_busy_cancels_old_turn_clears_queue_and_does_not_leak_events() ->
         store,
         id: Some(session_a.clone()),
         runtime: rt.handle().clone(),
+        envelope: Default::default(),
     };
 
     let control = chat.engine.clone().cancellable_job();
@@ -8255,7 +8389,10 @@ fn resume_while_busy_cancels_old_turn_clears_queue_and_does_not_leak_events() ->
         questions,
         started: std::time::Instant::now(),
         status: "思考中".to_owned(),
-    });
+            envelope: Default::default(),
+            task_id: String::new(),
+            gate: crate::progress::StatusGate::new(std::time::Duration::from_secs(60)),
+        });
     let mut queue = std::collections::VecDeque::from([Job::Turn {
         id: session_a.clone(),
         prompt: "queued for A".to_owned(),
@@ -8427,6 +8564,7 @@ impl BusyFixture {
             store,
             id: Some(a.clone()),
             runtime: rt.handle().clone(),
+            envelope: Default::default(),
         };
         let control = chat.engine.clone().cancellable_job();
         let (event_tx, events) = tokio::sync::mpsc::channel(16);
@@ -8458,8 +8596,11 @@ impl BusyFixture {
             notices,
             approvals,
             questions,
-            started: std::time::Instant::now(),
-            status: "思考中".to_owned(),
+        started: std::time::Instant::now(),
+        status: "思考中".to_owned(),
+            envelope: Default::default(),
+            task_id: String::new(),
+            gate: crate::progress::StatusGate::new(std::time::Duration::from_secs(60)),
         });
         Ok(Self {
             rt,
@@ -8883,6 +9024,158 @@ fn inline_resize_counts_only_the_prompt_prefix_and_an_exact_divider() {
 }
 
 #[test]
+fn tab_and_grapheme_width_match_between_layout_and_hit_testing() {
+    let mut out = Screen::new(Vec::new(), true);
+    out.width = 8;
+    out.rows = 12;
+    out.held = true;
+    out.lines.push_back("a\tb\n".to_owned());
+    out.row_cache.push_back(Default::default());
+    assert_eq!(out.row_count(0), 2, "tab reaches the 8-column stop and wraps b");
+    let start = screen_pos_to_anchor(&out, 0, 0, 0).unwrap();
+    let end = screen_pos_to_anchor(&out, 0, 1, 1).unwrap();
+    assert_eq!(start, TextAnchor { line_abs: 0, byte: 0 });
+    assert_eq!(end, TextAnchor { line_abs: 0, byte: 3 });
+    let forward = extract_selection_text(&out, Selection { start, end, dragging: false });
+    let reverse = extract_selection_text(&out, Selection { start: end, end: start, dragging: false });
+    assert_eq!(forward, "a\tb");
+    assert_eq!(reverse, forward, "reverse drag lost tab-spanning selection");
+
+    let mut wide = Screen::new(Vec::new(), true);
+    wide.width = 3;
+    wide.rows = 12;
+    wide.held = true;
+    let cluster = "e\u{301}\u{200d}👩\u{200d}💻";
+    let line = format!("{cluster}x\n");
+    wide.lines.push_back(line.clone());
+    wide.row_cache.push_back(Default::default());
+    assert_eq!(wide.row_count(0), 2, "wide cluster wraps trailing x");
+    let pos = screen_pos_to_anchor(&wide, 0, 0, 1).unwrap();
+    assert_eq!(pos.byte, cluster.len(), "hit-test must not split the ZWJ cluster");
+}
+
+#[test]
+fn resize_preserves_logical_selection_and_redraws_highlight() {
+    let mut out = Screen::new(Vec::new(), true);
+    out.width = 40;
+    out.rows = 8;
+    out.held = true;
+    for i in 0..8 {
+        let line = if i == 2 { "alpha beta gamma delta\n".to_owned() } else { format!("row{i}\n") };
+        out.lines.push_back(line);
+        out.row_cache.push_back(Default::default());
+    }
+    let mut state = State { scrollable: true, ..State::default() };
+    state.scroll = Some(2);
+    state.scroll_anchor = Some(TextAnchor { line_abs: 2, byte: 0 });
+    let start = screen_pos_to_anchor(&out, 2, 0, 0).unwrap();
+    let end = screen_pos_to_anchor(&out, 2, 10, 0).unwrap();
+    let sel = Selection { start, end, dragging: false };
+    state.selection = Some(sel);
+    assert_eq!(extract_selection_text(&out, sel), "alpha beta");
+    out.writer.clear();
+    resized(&mut out, &mut state, 20, 8, true).unwrap();
+    assert_eq!(state.selection, Some(sel), "resize dropped or shifted the selection");
+    assert_eq!(state.scroll, Some(2));
+    assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 2, byte: 0 }));
+    assert_eq!(extract_selection_text(&out, sel), "alpha beta");
+    let frame = String::from_utf8(out.writer.clone()).unwrap();
+    assert!(frame.contains("\x1b[7malpha beta\x1b[27m"), "resize redraw lost selection highlight: {frame:?}");
+}
+
+#[test]
+fn resize_widening_preserves_selection_when_viewport_reaches_bottom() {
+    let mut out = Screen::new(Vec::new(), true);
+    out.width = 20;
+    out.rows = 8;
+    out.held = true;
+    for i in 0..8 {
+        let line = if i == 3 {
+            format!("{}\n", "wide words ".repeat(6))
+        } else {
+            format!("row{i} alpha beta\n")
+        };
+        out.lines.push_back(line);
+        out.row_cache.push_back(Default::default());
+    }
+    let mut state = State { scrollable: true, ..State::default() };
+    state.scroll = Some(4);
+    state.scroll_anchor = Some(TextAnchor { line_abs: 4, byte: 0 });
+    let start = TextAnchor { line_abs: 4, byte: 0 };
+    let end = TextAnchor { line_abs: 4, byte: 4 };
+    let sel = Selection { start, end, dragging: false };
+    state.selection = Some(sel);
+    out.writer.clear();
+    resized(&mut out, &mut state, 100, 8, true).unwrap();
+    assert_eq!(state.scroll, None, "widening should settle the anchored viewport at the bottom");
+    assert_eq!(state.selection, Some(sel), "widening dropped a valid selection at the bottom");
+    let frame = String::from_utf8(out.writer.clone()).unwrap();
+    assert!(frame.contains("\x1b[7m"), "bottom selection lost highlight: {frame:?}");
+    assert_eq!(extract_selection_text(&out, sel), "row4");
+}
+
+#[test]
+fn resize_height_growth_preserves_selection_when_viewport_reaches_bottom() {
+    let mut out = Screen::new(Vec::new(), true);
+    out.width = 40;
+    out.rows = 8;
+    out.held = true;
+    for i in 0..8 {
+        out.lines.push_back(format!("row{i} alpha beta\n"));
+        out.row_cache.push_back(Default::default());
+    }
+    let mut state = State { scrollable: true, ..State::default() };
+    state.scroll = Some(3);
+    state.scroll_anchor = Some(TextAnchor { line_abs: 3, byte: 0 });
+    let start = TextAnchor { line_abs: 3, byte: 0 };
+    let end = TextAnchor { line_abs: 3, byte: 7 };
+    let sel = Selection { start, end, dragging: false };
+    state.selection = Some(sel);
+    out.writer.clear();
+    resized(&mut out, &mut state, 40, 9, true).unwrap();
+    assert_eq!(state.scroll, None, "viewport should settle at the bottom");
+    assert_eq!(state.selection, Some(sel), "height growth dropped a valid selection at the bottom");
+    let frame = String::from_utf8(out.writer.clone()).unwrap();
+    assert!(frame.contains("\x1b[7m"), "bottom selection lost highlight: {frame:?}");
+    assert_eq!(extract_selection_text(&out, sel), "row3 al");
+}
+
+#[test]
+fn resize_rebases_scroll_anchor_and_selection_after_banner_reflow() {
+    let mut out = Screen::new(Vec::new(), true);
+    out.width = 40;
+    out.rows = 36;
+    out.held = true;
+    let wide = crate::render::banner(40, false, true, true, "/tmp/lyon", "gpt", "ask");
+    let narrow = crate::render::banner(12, false, true, true, "/tmp/lyon", "gpt", "ask");
+    let old_n = wide.split_inclusive('\n').count();
+    let new_n = narrow.split_inclusive('\n').count();
+    assert_ne!(old_n, new_n, "banner did not change height");
+    out.append(&wide).unwrap();
+    for i in 0..60 {
+        out.append(&format!("row{i}\n")).unwrap();
+    }
+    out.banner = Some(BannerMark {
+        start: 0, lines: old_n, width: 40, sigil: false, compact: true,
+        path: "/tmp/lyon".into(), model: "gpt".into(), mode: "ask".into(),
+    });
+    let mut state = State { scrollable: true, ..State::default() };
+    state.scroll = Some(old_n + 2);
+    state.scroll_anchor = Some(TextAnchor { line_abs: old_n + 2, byte: 0 });
+    state.selection = Some(Selection {
+        start: TextAnchor { line_abs: old_n + 4, byte: 0 },
+        end: TextAnchor { line_abs: old_n + 4, byte: 3 },
+        dragging: false,
+    });
+    resized(&mut out, &mut state, 12, 36, true).unwrap();
+    assert_eq!(out.banner.as_ref().map(|m| m.lines), Some(new_n));
+    assert_eq!(state.selection.unwrap().start.line_abs, new_n + 4, "selection not rebased past reflowed banner");
+    let top = state.scroll.expect("resize should stay in review mode");
+    let anchor = state.scroll_anchor.expect("viewport anchor");
+    assert_eq!(anchor_to_row(&out, anchor), Some(top), "viewport top anchor drifted");
+}
+
+#[test]
 fn resize_alternate_replays_once_and_dividers_stay_off_the_margin() {
     let mut out = Screen::new(Vec::new(), true);
     let mut state = State::default();
@@ -8985,9 +9278,15 @@ fn r46_banner_reflows_in_place_when_the_grid_changes() {
     assert!(String::from_utf8(colorless.writer).unwrap().lines().count() >= 9);
 }
 
+// crossterm writes these commands to the writer only where ANSI is supported;
+// on Windows mouse capture always goes through the console API, so this ANSI
+// byte check is Unix-only while the transition state is covered cross-platform
+// by `mouse_capture_tests`.
+#[cfg(unix)]
 #[test]
 fn disable_mouse_capture_is_noop_until_enabled() {
-    MOUSE_CAPTURE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering;
+    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
     let mut buf = Vec::new();
     disable_mouse_capture(&mut buf).unwrap();
     assert!(buf.is_empty(), "must not issue DisableMouseCapture before EnableMouseCapture");
@@ -8995,17 +9294,27 @@ fn disable_mouse_capture_is_noop_until_enabled() {
     assert!(buf.is_empty());
 
     enable_mouse_capture(&mut buf).unwrap();
-    assert!(MOUSE_CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(!buf.is_empty());
+    assert!(MOUSE_CAPTURE_ACTIVE.load(Ordering::Relaxed));
+    let enabled = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+    assert!(enabled.contains("\x1b[?1000h"), "{enabled:?}");
 
-    buf.clear();
     disable_mouse_capture(&mut buf).unwrap();
-    assert!(!MOUSE_CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(!buf.is_empty());
+    assert!(!MOUSE_CAPTURE_ACTIVE.load(Ordering::Relaxed));
+    let disabled = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+    assert!(disabled.contains("\x1b[?1000l"), "{disabled:?}");
 
-    buf.clear();
     disable_mouse_capture(&mut buf).unwrap();
     assert!(buf.is_empty(), "second disable must be a no-op");
+
+    queue_enable_mouse_capture(&mut buf).unwrap();
+    assert!(MOUSE_CAPTURE_ACTIVE.load(Ordering::Relaxed));
+    let queued_enable = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+    assert!(queued_enable.contains("\x1b[?1000h"), "{queued_enable:?}");
+
+    queue_disable_mouse_capture(&mut buf).unwrap();
+    assert!(!MOUSE_CAPTURE_ACTIVE.load(Ordering::Relaxed));
+    let queued_disable = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+    assert!(queued_disable.contains("\x1b[?1000l"), "{queued_disable:?}");
 }
 
 #[test]

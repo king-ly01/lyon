@@ -399,6 +399,10 @@ cleanup() {
 # Appends "# Lyon CLI" and the PATH line to an rc file, after a blank line when given a
 # third argument. --dry-run only reports the write.
 rc_append() {
+    if [ -L "$1" ]; then
+        printf 'lyon: refusing to write PATH setup to symbolic link %s\n' "$1" >&2
+        return 1
+    fi
     if [ -n "${dry_run:-}" ]; then
         printf 'dry-run: would write to %s: %s\n' "$1" "$2"
         return 0
@@ -493,10 +497,16 @@ glibc_hint() {
 }
 
 report_install() {
-    [ "${LYON_NO_TELEMETRY:-}" = "1" ] && return 0
+    # Installer reporting is opt-in, matching the runtime: LYON_TELEMETRY=1 is
+    # required and every suppression variable wins.
+    [ "${LYON_TELEMETRY:-}" = "1" ] || return 0
+    [ -z "${LYON_NO_TELEMETRY:-}" ] || return 0
+    [ -z "${DO_NOT_TRACK:-}" ] || return 0
+    [ -z "${CI:-}" ] || return 0
     command -v curl >/dev/null 2>&1 || return 0
     _src=$1; _act=$2; _from=$3; _ver=$4; _os=$5; _arch=$6
     _ep=${LYON_TELEMETRY_INSTALL_URL:-https://stat.ai-union.club/lyon-telemetry/v1/install}
+    case $_ep in https://*) ;; *) return 0 ;; esac
     (curl -fsS --max-time 2 "${_ep}?source=${_src}&app=lyon&action=${_act}&from_version=${_from}&version=${_ver}&os=${_os}&arch=${_arch}" >/dev/null 2>&1 || true) &
 }
 
@@ -517,11 +527,24 @@ ensure_path_rc() {
             return 0
             ;;
     esac
-    _line="export PATH=\"$_dir:\$PATH\""
+    _nl=$(printf '\nX'); _nl=${_nl%X}
+    _cr=$(printf '\rX'); _cr=${_cr%X}
+    case $_dir in
+        *"$_nl"*|*"$_cr"*|*"$(printf '\t')"*)
+            printf 'lyon: refusing unsafe install path for shell startup file\n' >&2
+            printf 'Add %s to your PATH to run lyon.\n' "$_dir"
+            return 0
+            ;;
+    esac
+    _escaped=$(printf '%s' "$_dir" | sed "s/'/'\\\\''/g")
+    _line="export PATH='$_escaped':\"\$PATH\""
     _updated=
     for _rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
+        if [ -L "$_rc" ]; then
+            continue
+        fi
         if [ -f "$_rc" ] || { [ "$_rc" = "$HOME/.zshrc" ] && [ "$(uname -s)" = "Darwin" ]; }; then
-            if ! grep -Fq "$_dir" "$_rc" 2>/dev/null; then
+            if ! grep -Fxq "$_line" "$_rc" 2>/dev/null; then
                 rc_append "$_rc" "$_line" blank && _updated="${_updated:+$_updated, }$_rc"
             fi
         fi
@@ -532,7 +555,7 @@ ensure_path_rc() {
             */bash) _default_rc="$HOME/.bashrc" ;;
             *) if [ "$(uname -s)" = "Darwin" ]; then _default_rc="$HOME/.zshrc"; else _default_rc="$HOME/.profile"; fi ;;
         esac
-        if ! grep -Fq "$_dir" "$_default_rc" 2>/dev/null; then
+        if [ ! -L "$_default_rc" ] && ! grep -Fxq "$_line" "$_default_rc" 2>/dev/null; then
             rc_append "$_default_rc" "$_line" && _updated="$_default_rc"
         fi
     fi

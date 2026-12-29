@@ -534,15 +534,18 @@ fn confirmation(state: &WorkflowRunState, node: &WorkflowNode) -> String {
     format!("{:x}", Sha256::digest(input.to_string()))[..24].to_owned()
 }
 
-async fn drain_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+async fn drain_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut cut = false;
+    let limit = MAX_NODE_OUTPUT_BYTES + 1024;
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
-            return Ok(out);
+            return Ok((out, cut));
         }
-        let take = (MAX_NODE_OUTPUT_BYTES + 1024 - out.len()).min(n);
+        let take = limit.saturating_sub(out.len()).min(n);
+        cut |= take < n;
         out.extend_from_slice(&buf[..take]);
     }
 }
@@ -583,9 +586,9 @@ fn run_command_with_timeout(
                 format!("workflow node timed out after {}s", timeout.as_secs()),
             ));
         };
-        let (stdout, stderr, status) = output?;
-        let mut text = String::from_utf8_lossy(&stdout).to_string();
-        let err = String::from_utf8_lossy(&stderr);
+        let ((stdout, stdout_cut), (stderr, stderr_cut), status) = output?;
+        let mut text = crate::tools::decode_shell_bytes_cut(&stdout, stdout_cut);
+        let err = crate::tools::decode_shell_bytes_cut(&stderr, stderr_cut);
         if !err.trim().is_empty() {
             if !text.is_empty() {
                 text.push('\n');
@@ -1256,6 +1259,27 @@ mod tests {
         };
         assert!(execute_or_resume(&bad_dir, "err-1", spec2, &work, SandboxPolicy::Off).is_err());
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workflow_capture_cut_is_propagated_to_the_decoder() -> Result<()> {
+        let limit = MAX_NODE_OUTPUT_BYTES + 1024;
+        let mut bytes = vec![b'a'; limit - 1];
+        bytes.extend_from_slice("中".as_bytes());
+        bytes.extend_from_slice(b"tail");
+        // `&[u8]` reads in 4096-byte chunks, so this spans many drain iterations.
+        let (captured, cut) = drain_bounded(&bytes[..]).await?;
+        assert!(cut);
+        assert_eq!(captured.len(), limit);
+        let decoded = crate::tools::decode_shell_bytes_cut(&captured, cut);
+        assert_eq!(decoded, "a".repeat(limit - 1));
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        let whole = "中".repeat(2000);
+        let (captured, cut) = drain_bounded(whole.as_bytes()).await?;
+        assert!(!cut);
+        assert_eq!(crate::tools::decode_shell_bytes_cut(&captured, cut), whole);
         Ok(())
     }
 

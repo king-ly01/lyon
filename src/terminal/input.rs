@@ -128,9 +128,10 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
                 queue!(out, cursor::MoveUp(grow), cursor::SavePosition)?;
                 set_scroll_bottom(out, rows.saturating_sub(FOOTER + reserved_above))?;
             } else {
-                // Reclaim rows freed by any overlay, including a wrapped draft.
-                // Only alternate-screen redraw is safe: replaying into native
-                // scrollback duplicates the transcript. Preserve manual scroll.
+                // Reclaim rows freed by any overlay, including a wrapped draft
+                // or closed menu. Bounded redraw stays inside the scroll region,
+                // so native scrollback and the saved cursor survive; manual
+                // review keeps its own viewport.
                 let old_top = rows.saturating_sub(FOOTER + old_reserved);
                 queue!(out, cursor::MoveTo(0, old_top), Clear(ClearType::FromCursorDown))?;
                 let dock_shrunk = !interactive_menu && state.last_dock_panel_rows > dock_panel.len() as u16;

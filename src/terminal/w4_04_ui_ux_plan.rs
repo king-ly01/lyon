@@ -218,6 +218,80 @@ fn ui02_turn_done_clears_checklist_and_reclaims_dock_rows() {
     }
 }
 
+#[test]
+fn pinned_overlay_shrink_replays_bounded_visible_region_and_keeps_review() {
+    let (columns, rows) = (80u16, 24u16);
+    // Inline native-scrollback mode must NOT replay transcript lines when an overlay
+    // closes (doing so duplicates history into scrollback and breaks /memory & /connect).
+    let mut inline_out: Screen<Vec<u8>> = Screen::new(Vec::new(), true);
+    inline_out.set_mode(Mode::Inline);
+    inline_out.width = usize::from(columns);
+    inline_out.rows = rows;
+    inline_out.append("history alpha\nhistory omega\n").unwrap();
+    let mut inline_state = State::default();
+    inline_state.draft = "word ".repeat(80);
+    draw_input_at(&mut inline_out, &mut inline_state, columns, rows).unwrap();
+    inline_state.draft = "short".into();
+    inline_out.writer.clear();
+    draw_input_at(&mut inline_out, &mut inline_state, columns, rows).unwrap();
+    let inline_raw = String::from_utf8(inline_out.writer).unwrap();
+    assert_eq!(inline_state.menu_rows, 0);
+    assert!(!inline_raw.contains("history alpha"), "inline shrink must not duplicate history: {inline_raw:?}");
+    assert!(inline_raw.contains("\x1b[J") && inline_raw.contains("short"), "inline shrink must clear and redraw prompt: {inline_raw:?}");
+
+    let mut out: Screen<Vec<u8>> = Screen::new(Vec::new(), true);
+    out.set_mode(Mode::Alternate);
+    out.pinned_dock = true;
+    out.width = usize::from(columns);
+    out.rows = rows;
+    out.append("history alpha\nhistory omega\n").unwrap();
+    let mut state = State::default();
+
+    // Wrapped draft growth followed by shrink reclaims the extra prompt rows.
+    state.draft = "word ".repeat(80);
+    draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+    assert!(state.menu_rows > 2, "long draft should wrap: {}", state.menu_rows);
+    state.draft = "short".into();
+    out.writer.clear();
+    draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+    let raw = String::from_utf8(out.writer.clone()).unwrap();
+    assert_eq!(state.menu_rows, 0);
+    assert!(raw.contains("history alpha") && raw.contains("history omega"), "shrink replay missing: {raw:?}");
+    assert_eq!(raw.matches("history alpha").count(), 1, "history replayed twice: {raw:?}");
+    assert!(!raw.contains("\x1b[2J") && !raw.contains("\x1b[3J"), "shrink cleared scrollback: {raw:?}");
+    assert!(raw.contains("\x1b7") || raw.contains("\x1b[s"), "saved cursor not restored: {raw:?}");
+
+    // Closing an interactive slash menu shrinks the same reserved region.
+    state.draft = "/".into();
+    out.writer.clear();
+    draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+    assert!(state.menu_rows > 2, "slash menu should reserve rows: {}", state.menu_rows);
+    state.draft.clear();
+    out.writer.clear();
+    draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+    let raw = String::from_utf8(out.writer.clone()).unwrap();
+    assert_eq!(state.menu_rows, 0);
+    assert!(raw.contains("history alpha") && raw.contains("history omega"), "menu replay missing: {raw:?}");
+    assert_eq!(raw.matches("history alpha").count(), 1, "history replayed twice after menu close: {raw:?}");
+    assert!(!raw.contains("\x1b[2J") && !raw.contains("\x1b[3J"), "menu close cleared scrollback: {raw:?}");
+
+    // Manual review keeps its viewport during a shrink instead of replaying the transcript.
+    state.draft = "word ".repeat(80);
+    out.writer.clear();
+    draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+    assert!(state.menu_rows > 2);
+    state.scroll = Some(0);
+    state.scroll_anchor = Some(TextAnchor { line_abs: 1, byte: 3 });
+    state.draft = "short".into();
+    out.writer.clear();
+    draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+    let raw = String::from_utf8(out.writer).unwrap();
+    assert_eq!(state.scroll, Some(0), "manual review dropped by shrink");
+    assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 1, byte: 3 }));
+    assert!(!raw.contains("history alpha"), "manual review should not replay transcript: {raw:?}");
+    assert!(raw.contains("\x1b[1;"), "scroll region should still be bounded: {raw:?}");
+}
+
 /// Production rendering of a copied reply: `/copy` payload and the Plain-density
 /// transcript path emit no ANSI and keep the text, for the same markdown source.
 #[test]
@@ -434,6 +508,9 @@ fn steering_remote_admission_enforces_turn_id_post_done_and_abandoned_responder(
             questions,
             started: std::time::Instant::now(),
             status: "thinking".to_owned(),
+            envelope: crate::progress::Envelope::default(),
+            task_id: String::new(),
+            gate: crate::progress::StatusGate::new(std::time::Duration::from_secs(60)),
         }
     };
 
@@ -482,4 +559,102 @@ fn steering_remote_admission_enforces_turn_id_post_done_and_abandoned_responder(
 
     drop(turn2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct TestVoiceCapture {
+    active: bool,
+    finished: usize,
+    canceled: usize,
+    result: std::result::Result<Vec<i16>, String>,
+}
+
+impl VoiceCaptureSlot for TestVoiceCapture {
+    fn has_recording(&self) -> bool { self.active }
+    fn finish_recording(&mut self) -> std::result::Result<Vec<i16>, String> {
+        self.active = false;
+        self.finished += 1;
+        self.result.clone()
+    }
+    fn cancel_recording(&mut self) {
+        self.active = false;
+        self.canceled += 1;
+    }
+}
+
+#[test]
+fn production_voice_key_handler_covers_enter_esc_shortcuts_and_modal_precedence() {
+    let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let mut state = State::default();
+    let mut draft_base = Some("saved ".to_owned());
+    state.draft = "saved partial".into();
+    let mut gate = VoiceTranscriptGate::default();
+    let mut capture = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Ok(vec![7, -8]) };
+
+    // Repeated/held record shortcuts are consumed without finishing or restarting.
+    for _ in 0..3 {
+        let outcome = handle_voice_key_event(&mut state, &f8, &mut capture, false, &mut draft_base, &mut gate);
+        assert_eq!(outcome, VoiceKeyOutcome::Consumed);
+    }
+    assert!(capture.active && capture.finished == 0 && capture.canceled == 0);
+
+    // Enter finishes through the production handler and issues a live transcript token.
+    let outcome = handle_voice_key_event(&mut state, &enter, &mut capture, false, &mut draft_base, &mut gate);
+    let token = match outcome {
+        VoiceKeyOutcome::Finished { samples, token } => { assert_eq!(samples, vec![7, -8]); token }
+        other => panic!("expected Finished, got {other:?}"),
+    };
+    assert!(!capture.active && capture.finished == 1 && capture.canceled == 0);
+    assert!(gate.accepts(token));
+
+    // While STT is pending, Esc cancels it, restores the draft and rejects the late transcript.
+    state.draft = "saved live partial".into();
+    draft_base = Some("saved ".to_owned());
+    let outcome = handle_voice_key_event(&mut state, &esc, &mut capture, true, &mut draft_base, &mut gate);
+    assert_eq!(outcome, VoiceKeyOutcome::CancelledTranscription);
+    assert_eq!(state.draft, "saved ");
+    assert!(draft_base.is_none());
+    assert!(!gate.accepts(token), "late cancelled transcript must be rejected");
+    assert_eq!(capture.finished, 1, "Esc during STT does not touch capture");
+
+    // Esc during recording cancels the backend itself and restores the pre-recording draft.
+    state.draft = "saved partial".into();
+    draft_base = Some("saved ".to_owned());
+    capture.active = true;
+    let outcome = handle_voice_key_event(&mut state, &esc, &mut capture, false, &mut draft_base, &mut gate);
+    assert_eq!(outcome, VoiceKeyOutcome::CancelledRecording);
+    assert_eq!(state.draft, "saved ");
+    assert_eq!((capture.active, capture.canceled), (false, 1));
+
+    // Shortcuts remain consumed while transcribing without invalidating the token.
+    let next_token = gate.issue();
+    let outcome = handle_voice_key_event(&mut state, &f8, &mut capture, true, &mut draft_base, &mut gate);
+    assert_eq!(outcome, VoiceKeyOutcome::Consumed);
+    assert!(gate.accepts(next_token));
+
+    // Open approval/update modal owns Enter/Esc; the capture stays untouched.
+    let mut modal = State::default();
+    modal.update = StartupUpdate::Prompt {
+        notice: crate::update::UpdateNotice { latest_version: "9.9.9".into(), recommended: false, notes: String::new() },
+        selected: 0,
+        page: 0,
+    };
+    let mut active = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Ok(vec![1]) };
+    for key in [enter, esc] {
+        let outcome = handle_voice_key_event(&mut modal, &key, &mut active, false, &mut draft_base, &mut gate);
+        assert_eq!(outcome, VoiceKeyOutcome::NotHandled);
+    }
+    assert!(active.active && active.finished == 0 && active.canceled == 0);
+
+    // Finish errors cancel the token and restore the draft.
+    let mut failing = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Err("mic failed".into()) };
+    let mut error_state = State::default();
+    error_state.draft = "partial".into();
+    let mut error_base = Some("base".to_owned());
+    let old_token = gate.issue();
+    let outcome = handle_voice_key_event(&mut error_state, &enter, &mut failing, false, &mut error_base, &mut gate);
+    assert!(matches!(outcome, VoiceKeyOutcome::FinishFailed(message) if message == "mic failed"));
+    assert_eq!(error_state.draft, "base");
+    assert!(!gate.accepts(old_token));
 }

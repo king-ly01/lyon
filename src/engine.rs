@@ -3,6 +3,7 @@ mod background;
 mod delegation;
 pub mod steering;
 pub use steering::{DeliveryMode, LoopSteerTracker, SteeringChannel, SteeringItem, SteeringPriority, SteeringSource};
+mod mailbox;
 mod swarm;
 pub(crate) use swarm::Snapshot;
 mod subagent_record;
@@ -10,7 +11,7 @@ mod verification;
 mod turn_feedback;
 use turn_feedback::{FALLBACK_HEADERS, command_handoff, fallback_sections, read_output_definition, summarize_result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,9 @@ struct TurnProgress {
     paths: HashSet<String>,
     states: HashSet<(String, String)>,
     edits: HashSet<(String, Option<[u8; 32]>)>,
+    /// Named shell-test outcomes: a test whose verdict changed (pass → fail or the
+    /// reverse) is new evidence; the same verdict again is a rerun and earns nothing.
+    checks: HashSet<(String, bool)>,
     credit: usize,
     last: usize,
     recent: std::collections::VecDeque<Vec<String>>,
@@ -70,32 +74,48 @@ enum Observation {
     Other,
     Read(String, String),
     Checklist(String),
+    /// A named test command with its verdict, so a failing run and a passing run of
+    /// the same test are two distinct facts and a repeat of either is not.
+    ShellTest(String, bool),
     Tasks { action: String, states: Vec<(String, String)>, output: String, wait: bool },
     Edit(Vec<ChangeDigest>),
 }
 
+/// The identity a read path scores under: an absolute path keeps its normalized
+/// components (mapped to `@alias/rest` under a configured extra root); a relative
+/// path is `./`-prefixed; `@alias/rest` keeps its alias prefix whether configured
+/// or not, so two alias roots and the workspace-relative spelling stay distinct.
+fn read_identity(raw: &str, aliases: &[(String, std::path::PathBuf)]) -> Option<String> {
+    let path = std::path::Path::new(raw);
+    if path.is_absolute() {
+        let normalized = path.components().collect::<std::path::PathBuf>();
+        for (alias, root) in aliases {
+            if let Ok(rest) = normalized.strip_prefix(root) {
+                let parts = Tools::parts(rest.to_str()?).ok()?;
+                return Some(if parts.is_empty() { format!("@{alias}") } else { format!("@{alias}/{}", parts.join("/")) });
+            }
+        }
+        return Some(normalized.to_string_lossy().into_owned());
+    }
+    let (prefix, rest) = match raw.strip_prefix('@') {
+        Some(rest) => {
+            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
+            (format!("@{alias}/"), rest)
+        }
+        None => ("./".to_owned(), raw),
+    };
+    let parts = Tools::parts(rest).ok()?;
+    if parts.is_empty() { return None; }
+    Some(prefix + &parts.join("/"))
+}
+
 impl Observation {
-    fn success(name: &str, call: &Call, output: &str) -> Self {
+    fn success(name: &str, call: &Call, output: &str, aliases: &[(String, std::path::PathBuf)]) -> Self {
         match name {
             "read_file" => {
                 let raw = call.text("path").unwrap_or_default();
                 // Tools::locate already authorized successful absolute reads under extra or skills roots.
-                let path = std::path::Path::new(raw);
-                let path = if path.is_absolute() {
-                    path.components().collect::<std::path::PathBuf>().to_string_lossy().into_owned()
-                } else {
-                    // Like Tools::locate, recognize aliases before normalizing components, without trimming.
-                    let (prefix, rest) = match raw.strip_prefix('@') {
-                        Some(rest) => {
-                            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
-                            (format!("@{alias}/"), rest)
-                        }
-                        None => ("./".to_owned(), raw),
-                    };
-                    let Ok(parts) = Tools::parts(rest) else { return Self::Other };
-                    if parts.is_empty() { return Self::Other; }
-                    prefix + &parts.join("/")
-                };
+                let Some(path) = read_identity(raw, aliases) else { return Self::Other };
                 let layer = |name: &str| call.args["content_layers"].as_array()
                     .is_some_and(|layers| layers.iter().any(|v| v == name));
                 // Mirror tools::multimodal::read and the text fallback, not the shared schema.
@@ -202,6 +222,13 @@ impl TurnProgress {
                         novel |= fresh && !empty_create;
                     }
                     novel
+                }
+                Observation::ShellTest(name, passed) => {
+                    // A verdict not yet seen for this test is new evidence (a failure
+                    // most of all); the same verdict again is a rerun without credit
+                    // and, like any repeated poll, counts toward the idle stop.
+                    polls.push(format!("test:{name}:{passed}"));
+                    self.checks.insert((name, passed))
                 }
                 Observation::Other => false,
             };
@@ -751,9 +778,20 @@ fn looks_like_path(token: &str) -> bool {
     !address
 }
 
+/// The `manage_task` actions that address the session's peer mailbox (AGY-GAP-07). They
+/// touch only the private mailbox file, so they are read-class for every gate.
+fn is_mailbox_action(action: &str) -> bool {
+    matches!(action, "send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup")
+}
+
+fn is_semantic_grep(name: &str, args: &str) -> bool {
+    name == "grep_search" && Call::parse(args).args["semantic"] == true
+}
+
 /// Read-only tools blocked by the 75% no-write gate.
 fn is_read_only_tool(name: &str, args: &str) -> bool {
-    if name == "manage_task" && Call::parse(args).text("action") == Some("subagents") { return true; }
+    if is_semantic_grep(name, args) { return false; }
+    if name == "manage_task" && Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) { return true; }
     if matches!(name, "read_tasks" | "recall_memory" | "web_fetch" | "web_search") {
         return true;
     }
@@ -932,6 +970,26 @@ pub struct Approval {
     pub once_only: bool,
     pub sandbox_choice: SandboxChoice,
     pub reply: ApprovalReply,
+}
+
+impl Approval {
+    /// A sensitive desktop action the host must allow before it runs.
+    pub(crate) fn desktop(
+        tx: oneshot::Sender<(Decision, &'static str)>,
+        tool: &str,
+        arguments: &str,
+        class: &str,
+        summary: String,
+    ) -> Self {
+        Self {
+            name: format!("{class} {tool}"),
+            summary,
+            rule: Some(arguments.to_owned()),
+            once_only: true,
+            sandbox_choice: SandboxChoice::None,
+            reply: ApprovalReply::new(tx),
+        }
+    }
 }
 
 /// A question the model asks the user; the turn waits for the reply.
@@ -1592,6 +1650,15 @@ fn tool_summary(
     (parts.join(" · "), ok, protect(preview, key))
 }
 
+/// What a call's `sandbox_permissions` field asks for, when the tool is not even
+/// advertised in this run.
+#[derive(Clone, Copy)]
+enum Escalation {
+    None,
+    Requested,
+    Malformed(&'static str),
+}
+
 fn shell_request<'a>(name: &str, call: &'a Call) -> std::result::Result<Option<&'a str>, &'static str> {
     if !matches!(name, "shell" | "background_run") {
         return Ok(None);
@@ -1609,6 +1676,80 @@ fn shell_request<'a>(name: &str, call: &'a Call) -> std::result::Result<Option<&
             Ok(Some(why))
         }
         _ => Err("invalid sandbox_permissions or unexpected justification"),
+    }
+}
+
+/// Why a `sandbox_permissions: "require_escalated"` request (GS1) was refused. Each
+/// cause names itself in the refusal the model reads, so it stops asking instead of
+/// re-trying a request no answer can make eligible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EscalationRefusal {
+    /// Plan mode: nothing outside a read may run, escalated or not.
+    PlanMode,
+    /// The call runs inside a delegated subagent or an isolated workspace, where the
+    /// parent's reviewer is not this call's reviewer.
+    Delegated,
+    /// No local terminal is attached (detached run), so nobody can review the request.
+    Detached,
+    /// A terminal is attached but no interactive reviewer answers prompts.
+    NoReviewer,
+    /// The tool is not `shell`/`background_run`, or the session's sandbox is not
+    /// workspace-write: escalation only lifts a workspace-write sandbox.
+    NotApplicable,
+    /// The reviewer saw the request and denied it.
+    Denied,
+    /// The request was refused by policy — AutoSafe, a permission level or the
+    /// session's rules — before or without the user being asked. Not a user denial.
+    Policy,
+    /// The reviewer's decision could not be verified or persisted.
+    Unverifiable,
+}
+
+impl EscalationRefusal {
+    /// The refusal the model reads: the cause by name, then `Not executed; do not retry`.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::PlanMode => "require_escalated refused: plan mode blocks escalation. Not executed; do not retry",
+            Self::Delegated => "require_escalated refused: a subagent or isolated workspace has no local reviewer for escalation. Not executed; do not retry",
+            Self::Detached => "require_escalated refused: no local terminal reviewer is attached in this detached run. Not executed; do not retry",
+            Self::NoReviewer => "require_escalated refused: the attached terminal has no interactive reviewer. Not executed; do not retry",
+            Self::NotApplicable => "require_escalated refused: escalation only applies to shell/background_run under the workspace-write sandbox. Not executed; do not retry",
+            Self::Denied => "require_escalated refused: denied by the user. Not executed; do not retry",
+            Self::Policy => "require_escalated refused: denied by policy (AutoSafe or the permission levels), not by the user. Not executed; do not retry",
+            Self::Unverifiable => "require_escalated refused: the decision could not be verified or saved. Not executed; do not retry",
+        }
+    }
+
+    /// The cause when the request is refused before anyone is asked: `eligible` is
+    /// false for exactly one of these reasons, checked from the outermost context in.
+    pub(crate) fn before_review(plan: bool, delegated: bool, detached: bool, has_reviewer: bool, not_applicable: bool) -> Self {
+        if plan {
+            Self::PlanMode
+        } else if delegated {
+            Self::Delegated
+        } else if detached {
+            Self::Detached
+        } else if not_applicable {
+            Self::NotApplicable
+        } else if has_reviewer {
+            // A reviewer is attached, so this is not a missing-reviewer refusal:
+            // policy kept the request from being offered (e.g. shell denied by a
+            // permission level), which is a policy refusal, not a user denial.
+            Self::Policy
+        } else {
+            Self::NoReviewer
+        }
+    }
+
+    /// The cause when the request was refused after authorization ran.
+    pub(crate) fn after_review(decision: &str, levels_mode_plan: bool) -> Self {
+        match decision {
+            "policy_denied" if levels_mode_plan => Self::PlanMode,
+            "policy_denied" => Self::Policy,
+            "reviewer_unavailable" => Self::NoReviewer,
+            "user_denied" => Self::Denied,
+            _ => Self::Unverifiable,
+        }
     }
 }
 
@@ -1726,6 +1867,36 @@ impl Drop for RunningAgent<'_> {
     }
 }
 
+/// The model, effort and client selected together at a request boundary.
+#[derive(Clone)]
+struct RequestSnapshot {
+    model: Model,
+    effort: crate::Effort,
+    explicit_off: bool,
+}
+
+impl RequestSnapshot {
+    fn capture(mut model: Model, effort: crate::Effort, explicit_off: bool) -> Self {
+        model.effort = effort;
+        model.explicit_off = explicit_off;
+        Self { model, effort, explicit_off }
+    }
+    fn model(&self) -> Model {
+        let mut model = self.model.clone();
+        model.effort = self.effort;
+        model.explicit_off = self.explicit_off;
+        model
+    }
+    /// Whether both snapshots select the same endpoint, credential and client. Effort is
+    /// deliberately excluded: the running engine decides its own effort (`/boost`).
+    fn same_model(&self, other: &RequestSnapshot) -> bool {
+        self.model.name == other.model.name
+            && self.model.base == other.model.base
+            && self.model.key == other.model.key
+            && self.model.profile == other.model.profile
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) structured_tasks: bool,
@@ -1735,6 +1906,7 @@ pub struct Engine {
     agent_slots: Arc<crate::scheduler::Gate>,
     budget: Option<crate::scheduler::Budget>,
     routed: Option<Arc<Model>>,
+    role: Option<String>,
     background: Arc<background::Tasks>,
     verification: verification::Config,
     vision: Option<Arc<Model>>,
@@ -1749,7 +1921,8 @@ pub struct Engine {
     /// Whether `self.inner.session_policy` should scope session-level permissions to one session.
     use_session_policy: bool,
     effort: crate::Effort,
-    explicit_off: bool,
+        continue_budget: Arc<AtomicBool>,
+explicit_off: bool,
     thinking: bool,
     isolated_workspace: bool,
     /// A writable subagent's temporary worktree does not carry the parent's local rules.
@@ -1759,8 +1932,21 @@ pub struct Engine {
     commit: Option<Arc<AtomicU8>>,
     cancel: Arc<Notify>,
     steering: SteeringChannel,
+    /// Model selected for the next request boundary, shared by clones and by a
+    /// replacement engine built from `/models` while a turn is still running.
+    handoff: Arc<std::sync::Mutex<Option<RequestSnapshot>>>,
     running_agents: Option<Arc<std::sync::Mutex<RunningAgents>>>,
     running_id: Option<u64>,
+    /// This engine's peer name in the session mailbox: the parent's default, or the
+    /// subagent run ID (`sub-N`) for a delegated child.
+    peer: Option<String>,
+    /// The session whose mailbox a delegated child addresses: its parent's track, since
+    /// the child has no stored conversation of its own.
+    peer_session: Option<String>,
+    /// The parent's authoritative workspace binding for a delegated child's mailbox, so
+    /// the child and parent/terminal cleanup address the same mailbox identity even
+    /// when the child works in an isolated worktree.
+    peer_workspace: Option<String>,
     /// Where a child's worker publishes the model it actually finished on (after any
     /// runtime fallback) so the completion audit names the real model.
     active_model: Option<Arc<std::sync::Mutex<Option<String>>>>,
@@ -1769,6 +1955,10 @@ pub struct Engine {
     compact_bytes: usize,
     max_tool_calls: usize,
     explicit_tool_limit: bool,
+    cost_limit: u64,
+    cost_in_per_ktok: u64,
+    cost_out_per_ktok: u64,
+    turn_timeout: Option<Duration>,
     pub(crate) default_requests: bool,
     pub(crate) outer_fallback: bool,
     pub(crate) max_read_calls: Option<usize>,
@@ -1813,7 +2003,7 @@ struct SessionCheckpoints {
 struct Inner {
     mcp: crate::mcp::RegistryCache,
     approval_slot: Mutex<()>,
-    prompt_next_shell: std::sync::atomic::AtomicBool,
+    prompt_next_shell: std::sync::Mutex<HashSet<String>>,
     grants: std::sync::Mutex<HashSet<(String, String)>>,
     /// Write approvals the dispatcher already collected for an exact `delegate`/`orchestrate`
     /// call; `delegate` consumes them so the same capability is never approved twice.
@@ -1839,7 +2029,76 @@ struct Inner {
     system_prompts: std::sync::Mutex<HashMap<String, String>>,
     /// Per-session persistent KV-cache prefix guard across turns.
     kv_cache_guards: std::sync::Mutex<HashMap<String, lyon_ai::KvCachePrefixGuard>>,
+    /// The one wakeup ticker this engine runs, bound to the session it was started
+    /// for (AGY-GAP-07).
+    wakeup_loop: std::sync::Mutex<Option<WakeupLoop>>,
+    turn_active: std::sync::Mutex<HashMap<String, crate::doctor::TurnDiagnostics>>,
+    turn_last: std::sync::Mutex<Vec<(String, crate::doctor::TurnDiagnostics)>>,
 }
+
+struct TurnDiagGuard {
+    inner: Arc<Inner>,
+    session: String,
+    started: Instant,
+    done: bool,
+}
+
+impl Drop for TurnDiagGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            finish_turn_diag(&self.inner, &self.session, "interrupted", "interrupted", self.started);
+        }
+    }
+}
+
+fn finish_turn_diag(inner: &Inner, session: &str, state: &str, stop_reason: &str, started: Instant) {
+    let Some(mut diag) = inner.turn_active.lock().unwrap().remove(session) else { return };
+    diag.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    diag.complete(state, stop_reason);
+    let mut last = inner.turn_last.lock().unwrap();
+    last.retain(|(key, _)| key != session);
+    last.push((session.to_owned(), diag));
+    if last.len() > 16 {
+        let excess = last.len() - 16;
+        last.drain(0..excess);
+    }
+}
+
+fn turn_diag_state(result: &Result<()>, stop_reason: Option<&str>) -> (&'static str, String) {
+    match result {
+        Err(error) if error.to_string().contains("取消") || error.to_string().contains("cancel") => {
+            ("cancelled", "cancelled".to_owned())
+        }
+        Err(_) => ("error", "error".to_owned()),
+        Ok(()) => match stop_reason {
+            Some(reason) if reason.contains("stall") || reason == "no_progress" => {
+                ("stalled", reason.to_owned())
+            }
+            Some(reason) if reason.contains("denied") => ("denied", reason.to_owned()),
+            Some(reason) => ("completed", reason.to_owned()),
+            None => ("completed", "completed".to_owned()),
+        },
+    }
+}
+
+/// A session's running wakeup ticker (AGY-GAP-07): dropping it halts the loop, so the
+/// last engine handle going away or a switch to another session stops it for good.
+struct WakeupLoop {
+    session: String,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WakeupLoop {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.task.abort();
+    }
+}
+
+/// How often the wakeup ticker asks the mailbox for due alarms (AGY-GAP-07): a wakeup
+/// fires within a tick of its time without polling the file in a tight loop.
+const WAKEUP_TICK_MS: u64 = 100;
 
 impl Engine {
     pub fn new(model: Model, store: Store, tools: Option<Tools>, jobs: usize) -> Result<Self> {
@@ -1854,6 +2113,7 @@ impl Engine {
             agent_slots: crate::scheduler::Gate::new(policy),
             budget: None,
             routed: None,
+            role: None,
             structured_tasks: false,
             verification: verification::Config::default(),
             vision: None,
@@ -1865,7 +2125,8 @@ impl Engine {
             accept_edits: false,
             permissions: Permissions::default(),
             use_session_policy: false,
-            effort: crate::Effort::None,
+            effort: model.effort,
+            continue_budget: Arc::new(AtomicBool::new(false)),
             explicit_off: model.explicit_off,
             thinking: true,
             isolated_workspace: false,
@@ -1874,8 +2135,12 @@ impl Engine {
             commit: None,
             cancel: Arc::new(Notify::new()),
             steering: SteeringChannel::from_env(),
+            handoff: Arc::new(std::sync::Mutex::new(None)),
             running_agents: None,
             running_id: None,
+            peer: None,
+            peer_session: None,
+            peer_workspace: None,
             active_model: None,
             swarm_role: None,
             status: None,
@@ -1883,6 +2148,10 @@ impl Engine {
             agents: 0,
             max_tool_calls: DEFAULT_TOOL_CEILING,
             explicit_tool_limit: false,
+            cost_limit: 0,
+            cost_in_per_ktok: 0,
+            cost_out_per_ktok: 0,
+            turn_timeout: None,
             default_requests: true,
             outer_fallback: false,
             max_read_calls: None,
@@ -1911,16 +2180,80 @@ impl Engine {
                 checkpoints: std::sync::Mutex::default(),
                 system_prompts: std::sync::Mutex::default(),
                 kv_cache_guards: std::sync::Mutex::default(),
+                wakeup_loop: std::sync::Mutex::default(),
+                turn_active: std::sync::Mutex::default(),
+                turn_last: std::sync::Mutex::default(),
             }),
         })
     }
 
-    pub(crate) fn prompt_next_shell(&self, enabled: bool) {
-        self.inner.prompt_next_shell.store(enabled, Ordering::Release);
+    pub(crate) fn prompt_next_shell(&self, session: &str, enabled: bool) {
+        let mut pending = self.inner.prompt_next_shell.lock().unwrap();
+        if enabled {
+            pending.insert(session.to_owned());
+        } else {
+            pending.remove(session);
+        }
+    }
+
+    pub(crate) fn diag_begin(&self, session: &str, sandbox: &str, network: &str) {
+        self.inner.turn_active.lock().unwrap().insert(
+            session.to_owned(),
+            crate::doctor::TurnDiagnostics::new(session, sandbox, network),
+        );
+    }
+
+    fn diag_update(&self, session: &str, update: impl FnOnce(&mut crate::doctor::TurnDiagnostics)) {
+        if let Some(diag) = self.inner.turn_active.lock().unwrap().get_mut(session) {
+            update(diag);
+        }
+    }
+
+    pub(crate) fn last_turn_diagnostics(&self, session: Option<&str>) -> Option<crate::doctor::TurnDiagnostics> {
+        let session = session?;
+        let last = self.inner.turn_last.lock().unwrap();
+        last.iter().rev().find(|(key, _)| key == session).map(|(_, diag)| diag.clone())
+    }
+
+    pub(crate) fn active_turn_diagnostics(&self, session: Option<&str>) -> Option<crate::doctor::TurnDiagnostics> {
+        let session = session?;
+        let mut active = self.inner.turn_active.lock().unwrap();
+        active.get_mut(session).map(|diag| {
+            diag.elapsed_ms = diag.elapsed_ms.max(1);
+            diag.clone()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_publish_turn_diag(
+        &self,
+        session: &str,
+        state: &str,
+        stop_reason: &str,
+        sandbox: &str,
+        network: &str,
+        tools: &[(&str, bool)],
+        approval_wait_ms: u64,
+    ) {
+        self.diag_begin(session, sandbox, network);
+        self.diag_update(session, |diag| {
+            diag.steps = 2;
+            diag.approval_wait_ms = approval_wait_ms;
+            for &(name, ok) in tools {
+                diag.record_tool(name, 4, ok);
+            }
+        });
+        if let Some(mut diag) = self.inner.turn_active.lock().unwrap().remove(session) {
+            diag.elapsed_ms = 25;
+            diag.complete(state, stop_reason);
+            let mut last = self.inner.turn_last.lock().unwrap();
+            last.retain(|(key, _)| key != session);
+            last.push((session.to_owned(), diag));
+        }
     }
 
     pub(crate) fn clear_grants(&self, session: &str) {
-        self.prompt_next_shell(false);
+        self.prompt_next_shell(session, false);
         self.inner.grants.lock().unwrap().retain(|(granted_session, _)| granted_session != session);
         self.inner.unsandboxed_sessions.lock().unwrap().remove(session);
     }
@@ -1952,6 +2285,7 @@ impl Engine {
 
     pub(crate) fn clear_session_access(&self, session: &str) {
         self.clear_grants(session);
+        self.stop_wakeup_loop(session);
         let mut policy = self.inner.session_policy.lock().unwrap();
         if let Some(SessionPolicy::Active {
             session: bound,
@@ -1963,6 +2297,64 @@ impl Engine {
             *policy = Some(SessionPolicy::Cleared {
                 base_permissions: *base_permissions,
             });
+        }
+    }
+
+    /// Starts the wakeup ticker for `session` (AGY-GAP-07): the dispatcher fires due
+    /// alarms on its own and announces each fired batch on the status channel, so a
+    /// scheduled wakeup never waits for an explicit `read_messages`. Starting it for a
+    /// different session halts the ticker bound to the previous one; asking again for
+    /// the same session leaves the running ticker alone.
+    pub(crate) fn start_wakeup_loop(&self, session: &str) -> Result<()> {
+        let session = self.peer_session.as_deref().unwrap_or(session);
+        let mut current = self.inner.wakeup_loop.lock().unwrap();
+        if current.as_ref().is_some_and(|running| running.session == session) {
+            return Ok(());
+        }
+        *current = None;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| "the wakeup loop needs a tokio runtime")?;
+        let store = mailbox::Store::open_in(self.inner.store.directory(), session, &self.subagent_workspace())?;
+        let dispatcher = mailbox::WakeupDispatcher::new(store, WAKEUP_TICK_MS);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let status = self.status.clone();
+        let bound = session.to_owned();
+        let label = bound.clone();
+        let task = handle.spawn(async move {
+            let _ = dispatcher
+                .run(stop_rx, crate::log::now_ms, move |fired| {
+                    for (peer, wakeups) in fired {
+                        let reasons: Vec<&str> = wakeups
+                            .iter()
+                            .map(|wakeup| wakeup.reason.as_str())
+                            .filter(|reason| !reason.is_empty())
+                            .collect();
+                        crate::log::record(
+                            "info",
+                            "wakeup_fired",
+                            serde_json::json!({"session": label, "peer": peer, "reason_count": reasons.len()}),
+                        );
+                        if let Some(tx) = &status {
+                            let line = format!("wakeup {peer} {}", reasons.join("; "));
+                            let safe: String =
+                                line.trim_end().chars().filter(|c| !c.is_control()).take(240).collect();
+                            let _ = tx.try_send(safe);
+                        }
+                    }
+                })
+                .await;
+        });
+        *current = Some(WakeupLoop { session: bound, stop, task });
+        Ok(())
+    }
+
+    /// Halts the wakeup ticker only when it is bound to `session`, so ending access
+    /// to one session never silences the ticker of the session that replaced it.
+    pub(crate) fn stop_wakeup_loop(&self, session: &str) {
+        let session = self.peer_session.as_deref().unwrap_or(session);
+        let mut current = self.inner.wakeup_loop.lock().unwrap();
+        if current.as_ref().is_some_and(|running| running.session == session) {
+            *current = None;
         }
     }
 
@@ -2042,6 +2434,9 @@ impl Engine {
     }
 
     pub(crate) fn inherit_session(&mut self, previous: &Engine, session: Option<&str>) -> bool {
+        // The replacement engine shares the previous engine's boundary slot, so a turn
+        // still running on the old engine consumes the switch that was selected last.
+        self.handoff = previous.handoff.clone();
         let Some(session) = session.filter(|s| !s.is_empty()) else { return false };
         fn workspace(engine: &Engine) -> Option<&Tools> {
             engine.tools.as_ref().or_else(|| engine.local.as_ref().map(|local| &local.root))
@@ -2056,7 +2451,9 @@ impl Engine {
         if let Some(history) = previous.inner.checkpoints.lock().unwrap().remove(session) {
             self.inner.checkpoints.lock().unwrap().insert(session.to_owned(), history);
         }
-        self.prompt_next_shell(previous.inner.prompt_next_shell.load(Ordering::Acquire));
+        if previous.inner.prompt_next_shell.lock().unwrap().remove(session) {
+            self.prompt_next_shell(session, true);
+        }
         if previous.inner.unsandboxed_sessions.lock().unwrap().contains(session) {
             self.inner.unsandboxed_sessions.lock().unwrap().insert(session.to_owned());
         }
@@ -2326,32 +2723,101 @@ impl Engine {
     ) -> Result<Permit> {
         let session_id = (!session.is_empty()).then_some(session);
         let permissions = self.effective_permissions(session_id);
-        let (level, class) = match name {
-            _ if READ_TOOLS.contains(&name) => (permissions.read, "read"),
-            "recall_memory" => (permissions.read, "read"),
-            _ if WRITE_TOOLS.contains(&name) => (permissions.write, "write"),
-            "remember" | "screenshot" => (permissions.write, "write"),
+        // Semantic search launches a workspace-configured executable and needs workspace
+        // write access, so it requires two capabilities at once: the stricter one is the
+        // primary class, the other stays required through `extra` and is checked on its own.
+        let (level, class, extra) = match name {
+            _ if is_semantic_grep(name, args) => {
+                if permissions.write >= permissions.shell {
+                    (permissions.write, "write", Some((permissions.shell, "shell")))
+                } else {
+                    (permissions.shell, "shell", Some((permissions.write, "write")))
+                }
+            }
+            _ if READ_TOOLS.contains(&name) => (permissions.read, "read", None),
+            "recall_memory" => (permissions.read, "read", None),
+            _ if WRITE_TOOLS.contains(&name) => (permissions.write, "write", None),
+            "remember" | "screenshot" => (permissions.write, "write", None),
             // Read-only delegation is covered by the read level; a writable task or an
             // explicit capability is asked for through `class_override` below, so these
             // names must never fall through to the `builtin` catch-all.
             "delegate" | "orchestrate" if Call::parse(args).args["writable"] == true
                 || Call::parse(args).args["tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|t| t["writable"] == true)) =>
             {
-                (permissions.write, "write")
+                (permissions.write, "write", None)
             }
-            "delegate" | "orchestrate" => (permissions.read, "read"),
-            "manage_task" if Call::parse(args).text("action") == Some("subagents") => (permissions.read, "read"),
-            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => (permissions.shell, "shell"),
-            "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
-            _ if name.starts_with("mcp__") => (permissions.mcp, name),
+            "delegate" | "orchestrate" => (permissions.read, "read", None),
+            "manage_task" if Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) => (permissions.read, "read", None),
+            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => (permissions.shell, "shell", None),
+            "web_fetch" | "web_search" | "browser" => (permissions.web, "web", None),
+            _ if name.starts_with("mcp__") => (permissions.mcp, name, None),
             _ => return Ok(Permit::Normal("builtin")),
         };
-        let (level, class) = class_override.unwrap_or((level, class));
-        if level == Level::Deny || (permissions.mode == Mode::Plan && class != "read")
-            || (class == "write" && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
+        let (level, class, extra) = match class_override {
+            Some((level, class)) => (level, class, None),
+            None => (level, class, extra),
+        };
+        // Every capability the call needs faces the policy gates, not only the primary one.
+        fn denied(level: Level, class: &str, permissions: &Permissions) -> bool {
+            level == Level::Deny
+                || (permissions.mode == Mode::Plan && class != "read")
+                || (class == "write"
+                    && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
+        }
+        if denied(level, class, &permissions)
+            || extra.is_some_and(|(level, class)| denied(level, class, &permissions))
         {
             return Ok(Permit::PolicyDenied);
         }
+        // Semantic search needs both capabilities at once, and each keeps its own level and
+        // session grant: neither an `Allow` level nor a grant for the primary class covers the
+        // other. When the second one still lacks consent, each capability is asked for on its
+        // own named prompt, so a `Session` answer can only ever grant the capability the user
+        // was actually shown, never the other one as well.
+        if let Some((extra_level, extra_class)) = extra {
+            let extra_granted = session_id.is_some_and(|id| {
+                self.inner.grants.lock().unwrap().contains(&(id.to_owned(), extra_class.to_owned()))
+            });
+            if extra_level != Level::Allow && !extra_granted {
+                let primary = self
+                    .authorize_one(session, name, args, level, class, Some(class), allow_prompt, mcp_identity, sandbox_choice, audit_id)
+                    .await?;
+                if !matches!(primary, Permit::Normal(_)) {
+                    return Ok(primary);
+                }
+                let second = self
+                    .authorize_one(session, name, args, extra_level, extra_class, Some(extra_class), allow_prompt, mcp_identity, sandbox_choice, audit_id)
+                    .await?;
+                return Ok(if matches!(second, Permit::Normal(_)) { primary } else { second });
+            }
+        }
+        // The remaining capability always names itself: with the other one already allowed or
+        // granted, a query-only prompt would let a `Session` answer complete the privilege
+        // pair without the user ever seeing which capability it granted.
+        let capability_label = class_override
+            .map(|(_, capability)| capability)
+            .or_else(|| is_semantic_grep(name, args).then_some(class));
+        self.authorize_one(session, name, args, level, class, capability_label, allow_prompt, mcp_identity, sandbox_choice, audit_id)
+            .await
+    }
+
+    /// One capability, one consent: the shared authorization body. A call needing a second
+    /// capability runs through here once per capability, each with its own grant and prompt.
+    async fn authorize_one(
+        &self,
+        session: &str,
+        name: &str,
+        args: &str,
+        level: Level,
+        class: &str,
+        capability_label: Option<&str>,
+        allow_prompt: bool,
+        mcp_identity: Option<&str>,
+        sandbox_choice: SandboxChoice,
+        audit_id: Option<u64>,
+    ) -> Result<Permit> {
+        let session_id = (!session.is_empty()).then_some(session);
+        let permissions = self.effective_permissions(session_id);
         if (WRITE_TOOLS.contains(&name) || name == "screenshot")
             && let Some(tools) = &self.tools
             && patch_paths(name, &Call::parse(args)).iter().any(|path| rules::protected(tools, path))
@@ -2391,7 +2857,9 @@ impl Engine {
                 return Err(hit.into());
             }
             if once_covered && slot.is_none() {
-                prompt_once = self.inner.prompt_next_shell.swap(false, Ordering::AcqRel);
+                prompt_once = session_id.is_some_and(|id| {
+                    self.inner.prompt_next_shell.lock().unwrap().remove(id)
+                });
             }
             if permissions.autosafe && !prompt_once {
                 // A blocked sandbox is not an invitation to silently escape it.
@@ -2410,12 +2878,14 @@ impl Engine {
             let force_ask = sandbox_choice.is_required() || prompt_once || policy == Some(Level::Ask);
             // `accept_edits` covers file edits only: handing a child the write capability is
             // never implied by it, the user is asked (interactive) or refused (headless).
-            if !force_ask && (level == Level::Allow
-                || (self.accept_edits && WRITE_TOOLS.contains(&name)))
+            if !force_ask
+                && (level == Level::Allow || (self.accept_edits && WRITE_TOOLS.contains(&name)))
             {
                 return Ok(Permit::Normal(if level == Level::Allow { "effective_policy" } else { "accept_edits" }));
             }
-            if !force_ask && grant.as_ref().is_some_and(|g| self.inner.grants.lock().unwrap().contains(g)) {
+            if !force_ask
+                && grant.as_ref().is_some_and(|g| self.inner.grants.lock().unwrap().contains(g))
+            {
                 return Ok(Permit::Normal("session_grant"));
             }
             let Some(tx) = self.approvals.as_ref().filter(|_| allow_prompt) else { return Ok(Permit::NoReviewer) };
@@ -2424,7 +2894,8 @@ impl Engine {
                 if permissions.mode != Mode::Plan && crate::permissions::global_auto() {
                     return Ok(Permit::Normal("global_auto"));
                 }
-            }            if slot.is_some() { break (tx, force_ask, allow_session); }
+            }
+            if slot.is_some() { break (tx, force_ask, allow_session); }
             slot = Some(self.inner.approval_slot.lock().await);
         };
         let mut data = serde_json::from_str::<Value>(args).unwrap_or_default();
@@ -2444,8 +2915,8 @@ impl Engine {
         let summary = if name.starts_with("mcp__") || matches!(name, "delegate" | "orchestrate") {
             redact_arguments(&mut data);
             // A capability prompt names what the child would receive, not just the call.
-            match class_override {
-                Some((_, capability)) => format!("child {capability}: {data}"),
+            match capability_label {
+                Some(capability) => format!("child {capability}: {data}"),
                 None if matches!(name, "delegate" | "orchestrate") && class != "read" => format!("child {class}: {data}"),
                 None => data.to_string(),
             }
@@ -2466,6 +2937,12 @@ impl Engine {
                 .chars()
                 .flat_map(char::escape_debug)
                 .collect()
+        };
+        // Every prompt of a two-capability call names the capability it grants, even when the
+        // other capability is already allowed or granted.
+        let summary = match (is_semantic_grep(name, args), capability_label) {
+            (true, Some(capability)) => format!("{capability}: {summary}"),
+            _ => summary,
         };
         let summary = if sandbox_choice.is_required() && let Some(reason) = data["justification"].as_str() {
             format!("command: {summary} · justification: {}", reason.escape_debug())
@@ -2540,6 +3017,8 @@ impl Engine {
                 Permit::Normal("review_always")
             }
             Ok(Decision::Session) if !force_ask && current != Some(Level::Ask) => {
+                // Only the capability this prompt was about: every other one is asked for on
+                // its own prompt.
                 if let Some(grant) = grant {
                     self.inner.grants.lock().unwrap().insert(grant);
                 }
@@ -2553,14 +3032,32 @@ impl Engine {
     pub(crate) fn model(&self) -> Model {
         let mut model = self.routed.as_deref().unwrap_or(&self.inner.model).clone();
         self.bind_limits(&mut model);
+        let (effort, explicit_off) = self.agent.as_ref().and_then(|agent| agent.effort).map_or(
+            (self.effort, self.explicit_off),
+            |effort| (effort, effort == crate::Effort::None),
+        );
+        model.effort = effort;
+        model.explicit_off = explicit_off;
         model
+    }
+
+    pub(crate) fn active_model(mut self, model: Model) -> Self {
+        self.effort = model.effort;
+        self.explicit_off = model.explicit_off;
+        self.routed = Some(Arc::new(model));
+        self
+    }
+
+    pub(crate) fn continuing_budget(mut self) -> Self {
+        self.continue_budget = Arc::new(AtomicBool::new(true));
+        self
     }
 
     fn bind_limits(&self, model: &mut Model) {
         model.admission = Some(self.requests.clone());
         model.budget = self.budget.clone();
-        model.provider = Some(self.providers.lock().unwrap().entry(model.origin())
-            .or_insert_with(|| crate::scheduler::Gate::new(self.policy)).clone());
+        model.provider = Some(self.providers.lock().unwrap().entry(model.account_scope())
+            .or_insert_with(|| crate::scheduler::Gate::new_provider(self.policy)).clone());
     }
 
     pub(crate) fn scheduled(mut self, policy: crate::scheduler::Policy) -> Self {
@@ -2573,7 +3070,7 @@ impl Engine {
     }
 
     pub(crate) fn schedule_status(&self) -> String {
-        let provider = self.providers.lock().unwrap().get(&self.inner.model.origin()).map_or(self.policy.start(), |gate| gate.limit());
+        let provider = self.providers.lock().unwrap().get(&self.inner.model.account_scope()).map_or(self.policy.provider_start(), |gate| gate.limit());
         format!("Schedule {} · agents {}/{} · HTTP {}/{} · tasks {} · requests {} · tokens {}", self.policy.mode, self.agent_slots.limit(), self.policy.ceiling, self.requests.limit().min(provider), self.policy.ceiling, self.agents, self.policy.requests, self.policy.tokens)
     }
 
@@ -2633,7 +3130,8 @@ impl Engine {
 
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
         let mut messages = vec![self.user_message(prompt, &[], None).0];
-        self.supervise(self.run_messages(&mut messages, &tx, None, None, None))
+        let snapshot = self.request_snapshot();
+        self.supervise(Box::pin(self.run_messages(&mut messages, &tx, None, None, None, snapshot)))
             .await
     }
 
@@ -2692,6 +3190,31 @@ impl Engine {
 
     pub fn set_steer_mode(&self, mode: DeliveryMode) {
         self.steering.set_mode(mode);
+    }
+
+    /// Stages a model switch for the next request boundary of a running turn.
+    pub(crate) fn stage_handoff(&self, model: Model) {
+        let snapshot = RequestSnapshot::capture(model.clone(), model.effort, model.explicit_off);
+        *self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+    }
+
+    fn take_handoff(&self) -> Option<RequestSnapshot> {
+        self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Atomically selects the next request's model, effort and client without sharing a
+    /// consumable slot between the primary engine and delegated clones.
+    fn request_snapshot(&self) -> RequestSnapshot {
+        let model = self.model();
+        let own = RequestSnapshot::capture(model.clone(), model.effort, model.explicit_off);
+        if let Some(snapshot) = self.take_handoff() {
+            // A staged switch onto the model this engine already runs is consumed without
+            // changing anything, so the engine's own effort (a per-turn `/boost`) applies.
+            if !snapshot.same_model(&own) {
+                return snapshot;
+            }
+        }
+        own
     }
 
     /// Keep the live swarm row and the completion audit on the model a worker is really on.
@@ -2791,6 +3314,26 @@ impl Engine {
         self
     }
 
+    pub fn with_cost_limit(mut self, units: u64, price_in: u64, price_out: u64) -> Self {
+        self.cost_limit = units;
+        self.cost_in_per_ktok = price_in;
+        self.cost_out_per_ktok = price_out;
+        self
+    }
+
+    pub(crate) fn inherit_hard_limits(mut self, other: &Engine) -> Self {
+        self.cost_limit = other.cost_limit;
+        self.cost_in_per_ktok = other.cost_in_per_ktok;
+        self.cost_out_per_ktok = other.cost_out_per_ktok;
+        self.turn_timeout = other.turn_timeout;
+        self
+    }
+
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = Some(timeout);
+        self
+    }
+
     /// The current per-turn tool-call limit, without changing it.
     pub(crate) fn max_tool_calls(&self) -> usize {
         self.max_tool_calls
@@ -2803,8 +3346,8 @@ impl Engine {
 
     // History units approximate quarter tokens. Leave room for tools and output,
     // respecting a smaller user threshold and the explicit zero opt-out.
-    fn compact_limit(&self) -> usize {
-        let window = self.routed.as_deref().unwrap_or(&self.inner.model).context_window();
+    fn compact_limit(&self, model: &Model) -> usize {
+        let window = model.context_window();
         if window == 0 { return self.compact_bytes.min(262144); }
         let safe = usize::try_from(window.saturating_mul(28) / 10).unwrap_or(usize::MAX);
         self.compact_bytes.min(safe)
@@ -2865,10 +3408,26 @@ impl Engine {
         let mut batch = write.batch(messages);
         crate::context::scrub_images(&mut batch, &write.images);
         write.inflight = Some(messages.len());
-        self.inner
+        let result = self.inner
             .store
             .save_more(id, &mut write.revision, &batch)
-            .await?;
+            .await;
+        {
+            let mut report = write.checkpoint_report.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &result {
+                Ok(()) => {
+                    report.revision = Some(write.revision.clone());
+                    report.durable = true;
+                    report.error = None;
+                }
+                Err(error) => {
+                    report.durable = false;
+                    report.error = Some(error.to_string());
+                }
+            }
+        }
+        result?;
         write.inflight = None;
         write.persisted = messages.len();
         write.head.clear();
@@ -2896,19 +3455,108 @@ impl Engine {
         if self.default_requests {
             policy.requests = policy.requests.max(turn_steps(self.max_tool_calls));
         }
-        run.budget = Some(crate::scheduler::Budget(policy, Arc::default()));
-        run.run_turn(id, prompt, tx).await
+        policy.cost = self.cost_limit;
+        policy.price_in = self.cost_in_per_ktok;
+        policy.price_out = self.cost_out_per_ktok;
+        let deadline = self.turn_timeout.map(|timeout| Instant::now() + timeout);
+        let store = self.inner.store.clone();
+        let session = id.to_owned();
+        // Queueing for the session lock is supervised so a waiting answer can be
+        // cancelled while an earlier turn still holds the lock; the wait itself is not
+        // the turn finishing, so it reports no completion notice.
+        let session_lock = Arc::clone(&self.session(id).await);
+        let session_guard = Arc::new(
+            self.supervise_wait(async move { Ok(session_lock.lock_owned().await) })
+                .await?,
+        );
+        let continuing = self.continue_budget.swap(false, Ordering::AcqRel);
+        let loaded = store
+            .load_turn_budget(&session)
+            .map_err(|error| format!("turn budget ledger load failed: {error}"))?;
+        if let Some(saved) = &loaded {
+            if saved.version != 1 {
+                return Err(format!("unsupported turn budget version {}", saved.version).into());
+            }
+            if !matches!(saved.state.as_str(), "reserved" | "dispatched" | "settled" | "refunded" | "recovered") {
+                return Err(format!("unsupported turn budget state {}", saved.state).into());
+            }
+        }
+        let restored = loaded.filter(|saved| {
+            matches!(saved.state.as_str(), "reserved" | "dispatched" | "recovered")
+                || (continuing && saved.state == "refunded")
+        });
+        let recovered = restored.is_some();
+        let mut spend = crate::scheduler::Spend::default();
+        if let Some(saved) = restored {
+            if saved.request_limit > 0 {
+                policy.requests = saved.request_limit;
+            }
+            policy.tokens = saved.token_limit;
+            spend.requests = saved.requests;
+            spend.tokens = saved.tokens;
+            // An in-flight estimate from a crashed process never settled: refund it.
+            spend.in_flight = 0;
+        }
+        let request_limit = policy.requests;
+        let token_limit = policy.tokens;
+        let sink_store = store.clone();
+        let sink_session = session.clone();
+        spend.persist = Some(Arc::new(move |requests, tokens, in_flight, state| {
+            // A single request settling does not settle the turn; keep the row active
+            // until answer_with_verdict writes the terminal state.
+            let state = match state {
+                "dispatched" => "dispatched",
+                _ => "reserved",
+            };
+            sink_store.save_turn_budget(
+                &sink_session, 1, state, requests, tokens, in_flight, request_limit, token_limit,
+            )
+        }));
+        store.save_turn_budget(&session, 1, if recovered { "recovered" } else { "reserved" }, spend.requests, spend.tokens, spend.in_flight, request_limit, token_limit)
+            .map_err(|error| format!("turn budget ledger initialization failed: {error}"))?;
+        let budget = crate::scheduler::Budget(policy, Arc::new(std::sync::Mutex::new(spend)), Arc::default(), deadline);
+        run.budget = Some(budget.clone());
+        let mut result = run.run_turn(id, prompt, tx, Arc::clone(&session_guard)).await;
+        let (requests, tokens, ledger_error) = {
+            let spend = budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (spend.requests, spend.tokens, spend.ledger_error())
+        };
+        if let Some(error) = ledger_error {
+            if result.is_ok() {
+                result = Err(format!("turn budget ledger failed: {error}").into());
+            }
+        }
+        let terminal = if result.is_ok() { "settled" } else { "refunded" };
+        store.save_turn_budget(&session, 1, terminal, requests, tokens, 0, request_limit, token_limit)
+            .map_err(|error| format!("turn budget ledger terminal save failed: {error}"))?;
+        result
     }
 
-    async fn run_turn(&self, id: &str, prompt: &str, tx: Events) -> Result<(String, &'static str, Option<&'static str>)> {
+    async fn run_turn(
+        &self,
+        id: &str,
+        prompt: &str,
+        tx: Events,
+        session_guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(String, &'static str, Option<&'static str>)> {
         let started = Instant::now();
+        let sandbox_policy = self.effective_permissions(Some(id)).effective_sandbox();
+        self.diag_begin(id, sandbox_policy.label(), sandbox_policy.effective_network());
+        let mut diag_guard = TurnDiagGuard {
+            inner: self.inner.clone(),
+            session: id.to_owned(),
+            started,
+            done: false,
+        };
         // Keep the session lock and transcript alive when supervision drops the work.
         let mut messages = Vec::new();
         let mut turn = None;
         let mut result = self
             .supervise(async {
-                let guard = self.session(id).await.lock_owned().await;
+                let _session_guard = session_guard;
                 let (expected, history) = self.inner.store.snapshot(id).await?;
+                let snapshot = self.request_snapshot();
+                let model = snapshot.model();
                 messages = history;
                 let mut start = messages.len();
                 // Placeholders closing a dangling tail are new messages of this turn, so they
@@ -2929,13 +3577,13 @@ impl Engine {
                 // summarizer's interpretation of it or a partial recent window.
                 let open = crate::context::open_tasks(&latest_tasks(&messages).unwrap_or(Value::Null));
                 let mut compacted = false;
-                if over_budget(&messages, self.compact_limit()) {
+                if over_budget(&messages, self.compact_limit(&model)) {
                     compacted = true;
                     let payload = json!({"session_id": id, "message_count": messages.len(), "auto": true}).to_string();
                     let _ = self.hooks.run(HookEvent::PreCompact, "*", &payload, self.inner.model.key.as_deref()).await;
                     let snapshot_for_fallback = messages.clone();
                     let mut summary = match self
-                        .summary_with_session(std::mem::take(&mut messages), &tx, Some(id))
+                        .summary_with_session(std::mem::take(&mut messages), &tx, Some(id), Some(&model))
                         .await
                     {
                         Ok(s) => s,
@@ -2945,7 +3593,7 @@ impl Engine {
                         }
                     };
                     crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
-                    let free = self.compact_limit().saturating_sub(message_units(&summary));
+                    let free = self.compact_limit(&model).saturating_sub(message_units(&summary));
                     messages = vec![summary];
                     messages.extend(recent_context(&snapshot_for_fallback, free / 2));
                 }
@@ -2979,16 +3627,39 @@ impl Engine {
                     revision: expected,
                     inflight: None,
                     images,
+                    checkpoint_report: std::sync::Mutex::new(CheckpointReport::default()),
                 };
-                let (_, write, ..) = turn.insert((guard, write, user, compacted));
+                let (write, ..) = turn.insert((write, user, compacted));
                 self.begin_turn_checkpoint(id);
-                self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id))
+                Box::pin(self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id), snapshot))
                     .await
             })
             .await;
-        let Some((_guard, mut write, user, compacted)) = turn else {
+        let Some((mut write, user, compacted)) = turn else {
+            let (state, reason) = turn_diag_state(&result, None);
+            finish_turn_diag(&self.inner, id, state, &reason, started);
+            diag_guard.done = true;
             return result.map(|_| (String::new(), "UNVERIFIED", None));
         };
+        if let Err(error) = &result {
+            let text = error.to_string();
+            let reason = if text.contains("cost_limit") {
+                Some("cost_limit")
+            } else if text.contains("deadline") {
+                Some("deadline")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                write.stop_reason = Some(reason);
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": format!("[已停止：{reason}]"),
+                    "lyon_interruption": reason,
+                }));
+                result = Ok(());
+            }
+        }
         if result.is_ok() && !write.failed_delegates.0.is_empty() {
             write.stop_reason.get_or_insert("delegate_failed");
             write.verdict = "FAILED";
@@ -3043,6 +3714,9 @@ impl Engine {
                     })
                 } else {
                     self.discard_turn_checkpoint(id);
+                    let (state, reason) = turn_diag_state(&result, write.stop_reason);
+                    finish_turn_diag(&self.inner, id, state, &reason, started);
+                    diag_guard.done = true;
                     return result.map(|_| (String::new(), write.verdict, write.stop_reason));
                 };
                 if compacted {
@@ -3093,6 +3767,9 @@ impl Engine {
                 crate::context::save_notes(root, id, text);
             }
         }
+        let (state, reason) = turn_diag_state(&result, write.stop_reason);
+        finish_turn_diag(&self.inner, id, state, &reason, started);
+        diag_guard.done = true;
         result?;
         let answer = messages.last().unwrap()["content"]
             .as_str()
@@ -3106,6 +3783,20 @@ impl Engine {
     }
 
     async fn supervise<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        self.supervise_until(work, true).await
+    }
+
+    /// Waiting for the session lock is supervised so cancellation stays responsive, but a
+    /// wait is not the turn finishing, so it emits no `Finished` notice.
+    async fn supervise_wait<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        self.supervise_until(work, false).await
+    }
+
+    async fn supervise_until<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+        finished: bool,
+    ) -> Result<T> {
         let cancelled = self.cancel.notified();
         tokio::pin!(cancelled);
         if self
@@ -3123,7 +3814,9 @@ impl Engine {
                 biased;
                 _ = &mut cancelled, if self.commit.is_some() => return Err("已取消".into()),
                 result = &mut work => {
-                    self.notice(&format!("Finished after {}s", started.elapsed().as_secs()));
+                    if finished {
+                        self.notice(&format!("Finished after {}s", started.elapsed().as_secs()));
+                    }
                     return result;
                 }
                 _ = tick.tick() => self.notice(&format!("Working · {}s elapsed", started.elapsed().as_secs())),
@@ -3141,6 +3834,7 @@ impl Engine {
         mut turn: Option<(&str, &mut TurnWrite)>,
         parent: Option<&Events>,
         track: Option<&str>,
+        snapshot: RequestSnapshot,
     ) -> Result<()> {
         let session = turn.as_ref().map(|(id, _)| *id);
         let detached = session.is_none();
@@ -3158,6 +3852,12 @@ impl Engine {
                 tools.clone()
             };
             let tools = tools.with_sandbox(levels.effective_sandbox());
+            // Sensitive desktop actions reach the host only from the interactive main
+            // session; a subagent or a detached run has no reviewer, so none may run.
+            let tools = match self.approvals.clone() {
+                Some(tx) if ask && parent.is_none() => tools.with_approvals(tx),
+                _ => tools,
+            };
             match session {
                 Some(id) if parent.is_none() => tools.with_session(id),
                 _ => tools,
@@ -3188,11 +3888,17 @@ impl Engine {
                 })
             });
         }
+        // A delegated child has no session of its own; it still reaches the session
+        // mailbox through the same `manage_task` name, with only the mailbox actions, so
+        // the parent and the child share one tool contract.
+        if detached && parent.is_some() && self.peer.is_some() && permits(levels.read, ask) {
+            definitions.push(delegation::mailbox_definition());
+        }
         if !detached {
             if shell && !plan {
                 definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id. On Linux, new sessions (setsid) are blocked; use foreground shell for commands needing one. EPERM alone does not indicate a read-only filesystem.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
                 definitions.push(delegation::manage_task_definition(true));
-            } else if permits(levels.read, ask) && (self.agents > 0 || subagent_record::list(self.inner.store.directory(), session.unwrap_or_default()).is_ok_and(|entries| !entries.is_empty())) {
+            } else if permits(levels.read, ask) && (self.agents > 0 || subagent_record::list_in(self.inner.store.directory(), session.unwrap_or_default(), &self.subagent_workspace()).is_ok_and(|entries| !entries.is_empty())) {
                 definitions.push(delegation::manage_task_definition(false));
             }
             if self.tools.is_some() && !self.isolated_workspace {
@@ -3213,6 +3919,41 @@ impl Engine {
                 definitions.push(definition("update_tasks", "Replace the task checklist.", json!({"tasks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
                     "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
                     "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}}})));
+            }
+            {
+                let can_read = !plan || self.status.is_some() || self.tools.is_some();
+                let can_manage = shell && !plan;
+                let can_records = permits(levels.read, ask)
+                    && (self.agents > 0 || subagent_record::list_in(self.inner.store.directory(), session.unwrap_or_default(), &self.subagent_workspace()).is_ok_and(|entries| !entries.is_empty()));
+                let mut actions: Vec<&str> = Vec::new();
+                if can_read {
+                    actions.push("read");
+                    if !plan {
+                        actions.push("update");
+                    }
+                }
+                if can_manage {
+                    actions.extend(["list", "status", "wait", "kill"]);
+                } else if can_records {
+                    actions.push("subagents");
+                }
+                if can_read || can_manage || can_records {
+                    let mut tasks_schema = json!({"type":"array","maxItems":32,"items":{"type":"object","properties":{
+                        "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
+                        "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}});
+                    if plan {
+                        tasks_schema = json!({"type":"array","maxItems":0,"items":{}});
+                    }
+                    definitions.push(json!({"type":"function","function":{
+                        "name":"tasks",
+                        "description":"Session checklist and managed background tasks. action=read returns the checklist; action=update replaces it with tasks; action=list/status/wait/kill manage background tasks (same as manage_task).",
+                        "parameters":{"type":"object","properties":{
+                            "action":{"type":"string","enum":actions},
+                            "tasks":tasks_schema,
+                            "task_id":{"type":"string"},
+                            "timeout_secs":{"type":"integer","minimum":0,"maximum":600}
+                        },"required":["action"],"additionalProperties":false}}}));
+                }
             }
             // Only a live display can ask: without one the model's call is refused like any
             // unadvertised tool. Planning may ask too: a question changes nothing.
@@ -3321,10 +4062,10 @@ impl Engine {
         let mut budget_blocked = false;
         let mut write_blocked = false;
         let unknown_operations = std::sync::Mutex::new(HashSet::new());
-        let mut model = self.model();
-        model.effort = self.effort;
-        model.explicit_off = self.agent.as_ref().and_then(|agent| agent.effort)
-            .map_or(self.explicit_off, |effort| effort == crate::Effort::None);
+        let mut model = snapshot.model();
+        self.bind_limits(&mut model);
+        self.attribute_model(&model.name);
+        let mut turn_effort = model.effort;
         model.cache_key = self.prompt_cache_key(session);
         if let Some(local) = &self.local {
             let cache_key = session.map(|sid| {
@@ -3360,7 +4101,7 @@ impl Engine {
             if let Some(proj) = cached_proj {
                 model.project = proj;
                 if let Some(agent) = &self.agent {
-                    model.effort = agent.effort.unwrap_or(self.effort);
+                    model.effort = agent.effort.unwrap_or(turn_effort);
                 }
             } else {
                 let root = local.root.clone();
@@ -3373,7 +4114,7 @@ impl Engine {
                         "\n\nYou are acting as the custom agent \"{}\".\n{}\n\n{}\n",
                         agent.name, agent.description, agent.prompt
                     ));
-                    model.effort = agent.effort.unwrap_or(self.effort);
+                    model.effort = agent.effort.unwrap_or(turn_effort);
                 }
                 if let Some(k) = cache_key {
                     if let Ok(mut map) = self.inner.system_prompts.lock() {
@@ -3390,6 +4131,7 @@ impl Engine {
                 }
             }
         }
+        turn_effort = model.effort;
         model.plan = plan && !detached;
         model.progress = parent.is_none().then_some(self.thinking);
         let _ = self.record_kv_cache_prefix(
@@ -3465,7 +4207,6 @@ impl Engine {
         let mut verified_runs = 0usize;
         let mut verified_since_edit = false;
         let shell_blocked = std::sync::atomic::AtomicBool::new(false);
-        let turn_effort = model.effort;
         let mut think_retry = false;
         let think_limit = Duration::from_secs(max_think_secs());
         let mut seen_read_calls: std::collections::HashMap<(String, String), usize> =
@@ -3477,6 +4218,10 @@ impl Engine {
         let mut budget_reminded = false;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
         let elastic = !detached && parent.is_none() && self.elastic_parent();
+        // Scoring is not a privilege of the elastic ceiling: every host turn records
+        // what its tools showed, so a loop of re-reads stops under an explicit budget too.
+        let scoring = !detached && parent.is_none();
+        let aliases = tools.as_ref().map(Tools::extra_dirs).unwrap_or_default();
         let mut evidence = TurnProgress::default();
         let mut tool_limit = self.child_budget.as_ref().map_or(self.max_tool_calls, |b| b.session_limit).max(1);
         let mut max_steps = if elastic { ELASTIC_STEPS } else { turn_steps(self.max_tool_calls) };
@@ -3496,6 +4241,23 @@ impl Engine {
             }
             let step = step_index;
             step_index += 1;
+            if let Some(next) = self.take_handoff() {
+                // A staged switch replaces the turn's model at the next boundary. When it
+                // lands on the model the turn already runs, the turn's own effort (the
+                // per-turn `/boost`) stays authoritative.
+                let current = RequestSnapshot::capture(model.clone(), turn_effort, self.explicit_off);
+                if !next.same_model(&current) {
+                    let mut next = next.model();
+                    next.project.clone_from(&model.project);
+                    next.cache_key.clone_from(&model.cache_key);
+                    next.plan = model.plan;
+                    next.progress = model.progress;
+                    self.bind_limits(&mut next);
+                    model = next;
+                    turn_effort = model.effort;
+                    self.attribute_model(&model.name);
+                }
+            }
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
@@ -3526,7 +4288,7 @@ impl Engine {
             // Only shrink the model window. The transcript and read_tasks still
             // see every group. Never split a batch or summarize the newest one.
             let history = window.as_deref().unwrap_or(messages);
-            if step >= 2 && history_budget.exceeded(history, self.compact_limit()) {
+            if step >= 2 && history_budget.exceeded(history, self.compact_limit(&model)) {
                 history_budget = HistoryBudget::default();
                 let had_window = window.is_some();
                 let tail = messages.len() - latest;
@@ -3543,7 +4305,7 @@ impl Engine {
                     .summary(LEDGER_LIMIT);
                 let (mut shortened, mut summary) =
                     if fallback_summary_index.is_none()
-                        && let Ok(summary) = self.summary(older.clone(), tx).await
+                        && let Ok(summary) = self.summary_with_session(older.clone(), tx, None, Some(&model)).await
                     {
                         let systems: Vec<_> = messages[..user]
                             .iter()
@@ -3589,7 +4351,7 @@ impl Engine {
                         user
                     };
                     let free = self
-                        .compact_limit()
+                        .compact_limit(&model)
                         .saturating_sub(message_units(&summary) + units(&messages[latest..]));
                     shortened = fallback_window(&shortened, request_at, free);
                     fallback_summary_index = Some(shortened.len());
@@ -3598,7 +4360,7 @@ impl Engine {
                     // Native projection preserves this boundary as a developer note.
                     shortened.push(summary);
                 } else {
-                    let free = self.compact_limit().saturating_sub(
+                    let free = self.compact_limit(&model).saturating_sub(
                         units(&shortened) + message_units(&summary) + message_units(&messages[user])
                             + units(&messages[latest..]),
                     );
@@ -3718,7 +4480,7 @@ impl Engine {
                     (review, note) => review.or(note),
                 };
                 let plain_chat = !self.structured_tasks && self.tools.is_none() && self.status.is_none()
-                    && definitions.iter().all(|d| matches!(d["function"]["name"].as_str(), Some("read_tasks" | "update_tasks")))
+                    && definitions.iter().all(|d| matches!(d["function"]["name"].as_str(), Some("read_tasks" | "update_tasks" | "tasks")))
                     && step == 0 && !request.contains("update_tasks") && request.lines().count() < 3
                     && latest_tasks(messages).is_none();
                 // The compacted window is the request; the whole transcript only
@@ -3735,6 +4497,9 @@ impl Engine {
                 // Once visible body streaming starts (body_chars > 0), never truncate mid-reply.
                 // A step that only reasons for longer than LYON_MAX_THINK_SECS is also cancelled.
                 const STEER_CANCEL: &str = "lyon_steer_soft_cancel";
+                self.diag_update(session.unwrap_or("local"), |diag| {
+                    diag.steps = diag.steps.saturating_add(1);
+                });
                 let started = Instant::now();
                 let mut deadline = (!think_limit.is_zero() && !think_retry)
                     .then(|| tokio::time::Instant::from_std(started + think_limit));
@@ -3804,6 +4569,12 @@ impl Engine {
                 };
                 drop(request);
                 drop(tee_tx);
+                {
+                    let wait_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    self.diag_update(session.unwrap_or("local"), |diag| {
+                        diag.model_wait_ms = diag.model_wait_ms.saturating_add(wait_ms);
+                    });
+                }
                 let (captured_thinking, captured_thinking_ms) =
                     thinking_task.await.unwrap_or_default();
                 let (mut assistant, used) = match result {
@@ -3879,18 +4650,18 @@ impl Engine {
                     }
                     Err(error) => {
                         let text = error.to_string();
-                        let Some(switch) = crate::model::switchable(&text) else { return Err(error) };
+                        let Some(switch) = crate::model::switchable_error(&*error) else { return Err(error) };
                         if self.outer_fallback { return Err(error); }
-                        let queue = fallback_queue.get_or_insert_with(|| fallback_chain(&primary_model));
+                        let role = self.swarm_role.as_ref().map(|(name, _)| name.as_str())
+                            .or(self.role.as_deref());
+                        let queue = fallback_queue.get_or_insert_with(|| fallback_chain(&primary_model, role));
                         if let Some(index) = queue.iter().position(|m| m.name != model.name || m.profile != model.profile) {
                             let mut next = queue.remove(index);
                             self.bind_limits(&mut next);
                             next.project.clone_from(&model.project);
-                            next.cache_key.clone_from(&model.cache_key);
                             next.progress = model.progress;
                             next.plan = model.plan;
-                            next.effort = model.effort;
-                            next.explicit_off = model.explicit_off;
+                            // Destination credentials, effort and prompt-cache identity stay bound to its own profile.
                             let why = if switch == crate::model::Switch::Quota { "配额不可用" } else { "暂不可用" };
                             let line = format!("模型 {} {why}，本回合内自动切换到 {} 继续", model.name, next.name);
                             self.notice(&line);
@@ -4177,8 +4948,36 @@ impl Engine {
                 } else if name == "lyon_invalid_arguments" {
                     Some("tool error: invalid tool arguments; not executed. Retry with a JSON object.".to_owned())
                 } else if !definitions.iter().any(|definition| definition["function"]["name"] == name)
-                    || (name == "manage_task" && (!shell || plan) && Call::parse(args).text("action") != Some("subagents"))
+                    || (name == "manage_task" && (!shell || plan) && !Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)))
                 {
+                    // A `require_escalated` request that reached the tool although the tool
+                    // is not advertised here (plan mode, detached run, delegated run) gets
+                    // the explicit escalation refusal, so the model stops asking for
+                    // something no answer can make eligible instead of learning that
+                    // the tool does not exist. A malformed request names what is wrong.
+                    let escalation = match name {
+                        "shell" | "background_run" if Call::parse(args).args.get("sandbox_permissions").is_some() => {
+                            let call = Call::parse(args);
+                            match shell_request(&name, &call) {
+                                Ok(Some(_)) => Escalation::Requested,
+                                Err(reason) => Escalation::Malformed(reason),
+                                Ok(None) => Escalation::None,
+                            }
+                        }
+                        _ => Escalation::None,
+                    };
+                    match escalation {
+                        Escalation::Requested => Some(EscalationRefusal::before_review(
+                            plan,
+                            parent.is_some() || self.isolated_workspace,
+                            detached,
+                            ask,
+                            levels.effective_sandbox() != crate::sandbox::SandboxPolicy::WorkspaceWrite,
+                        )
+                        .message()
+                        .to_owned()),
+                        Escalation::Malformed(reason) => Some(format!("tool error: {reason}; not executed.")),
+                        Escalation::None => {
                     // An unavailable permission class is not an unknown tool typo.
                     if READ_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name) || name.starts_with("mcp__")
                         || matches!(name, "shell" | "background_run" | "manage_task" | "remember" | "recall_memory"
@@ -4189,6 +4988,8 @@ impl Engine {
                     }
                     let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
                     Some(format!("tool error: tool `{name}` is not available in this turn; not executed. Available tools: {}", available.join(", ")))
+                        }
+                    }
                 } else {
                     None
                 };
@@ -4251,7 +5052,7 @@ impl Engine {
                 let read = is_read_only_tool(name, args);
                 let verifying = check.as_ref().is_some_and(|g| g.verification_call(name, args));
                 let control = name == "read_tasks"
-                    || (name == "manage_task" && Call::parse(args).text("action") == Some("subagents"));
+                    || (name == "manage_task" && Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)));
                 let left = tool_limit - charged;
                 let refusal = if !free && read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
                     Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请基于已有证据总结并说明限制。"))
@@ -4481,7 +5282,9 @@ impl Engine {
                 let shell_call = matches!(name.as_str(), "shell" | "background_run");
                 let isolation = levels.effective_sandbox();
                 let unavailable = shell_call && isolation.backend() == "unavailable";
-                let once = eligible && self.inner.prompt_next_shell.load(Ordering::Acquire);
+                let once = eligible && session.is_some_and(|id| {
+                    self.inner.prompt_next_shell.lock().unwrap().contains(id)
+                });
                 let session_unsandboxed = eligible && session.is_some_and(|id| self.inner.unsandboxed_sessions.lock().unwrap().contains(id));
                 let global_unsandboxed = eligible && unavailable && levels.mode != Mode::Plan && levels.shell != Level::Deny && crate::permissions::global_auto();
                 let interactive_unavailable = eligible && unavailable && self.approvals.is_some() && levels.mode != Mode::Plan && levels.shell != Level::Deny;
@@ -4496,7 +5299,7 @@ impl Engine {
                         "stage":stage,"outcome":outcome,"source":source,"requested_escalation":escalated,
                         "policy":isolation.label(),"unsandboxed_once":source.as_deref() == Some("review_unsandboxed_once"),
                         "unsandboxed_session":matches!(source.as_deref(), Some("review_unsandboxed_session" | "session_unsandboxed" | "global_auto_unsandboxed")),
-                        "network":crate::sandbox::SandboxPolicy::network_policy()})
+                        "network":isolation.effective_network()})
                 };
                 let audit = |stage: &str, outcome: &str, source: Option<&str>| {
                     let event = execution_event(stage.to_owned(), outcome.to_owned(), source.map(str::to_owned));
@@ -4512,7 +5315,14 @@ impl Engine {
                 let refusal = if let Err(error) = request {
                     Some(error)
                 } else if escalated && !eligible {
-                    Some("Single-command escalation unavailable. Not executed; do not retry.")
+                    Some(EscalationRefusal::before_review(
+                        plan,
+                        parent.is_some() || self.isolated_workspace,
+                        detached,
+                        ask,
+                        !shell_call || levels.effective_sandbox() != crate::sandbox::SandboxPolicy::WorkspaceWrite,
+                    )
+                    .message())
                 } else if let Some(reason) = preflight {
                     shell_blocked.store(true, Ordering::Relaxed);
                     let message = format!("tool error ({name}): {reason}");
@@ -4565,6 +5375,7 @@ impl Engine {
                 } else {
                     SandboxChoice::None
                 };
+                let approval_started = Instant::now();
                 let mut approval = if blocked.is_some() {
                     Ok(Permit::Denied)
                 } else {
@@ -4601,6 +5412,12 @@ impl Engine {
                         self.authorize_call(session.unwrap_or_default(), "screenshot", &args, None, SandboxChoice::None, None).await
                     } else { Ok(Permit::Denied) };
                 }
+                {
+                    let wait_ms = approval_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    self.diag_update(session.unwrap_or("local"), |diag| {
+                        diag.approval_wait_ms = diag.approval_wait_ms.saturating_add(wait_ms);
+                    });
+                }
                 let unsandboxed = matches!(approval, Ok(Permit::UnsandboxedOnce | Permit::UnsandboxedSession(_)));
                 let allowed = unsandboxed || (!escalated && matches!(approval, Ok(Permit::Normal(_))));
                 if shell_call && !allowed { shell_blocked.store(true, Ordering::Relaxed); }
@@ -4636,6 +5453,13 @@ impl Engine {
                     "permission denied: unable to verify or save approval; tool not executed".to_owned()
                 });
                 let denial = refused_path.map_or(denial, |reason| format!("{reason}; not executed"));
+                // An escalated request that authorization did not grant names why (plan
+                // mode, no reviewer, the user's denial), never a generic permission error.
+                let denial = if escalated && !allowed {
+                    EscalationRefusal::after_review(decision, levels.mode == Mode::Plan).message().to_owned()
+                } else {
+                    denial
+                };
                 let mut pending = PendingAudit((allowed && audit_id.is_some()).then_some(|| {
                     let _ = self.inner.store.audit(&execution_event("result".into(), "interrupted".into(), source.map(str::to_owned)));
                 }));
@@ -4852,11 +5676,25 @@ impl Engine {
                 } else {
                     summary
                 };
-                // An explicit tool budget disables elastic progress, not verification.
+                // Progress scoring runs for every turn of the host, not only under
+                // the elastic ceiling: an explicit budget still needs the idle-loop
+                // stop, and a named test's verdict is evidence whether it passed or failed.
                 let observation = if ok && call.changes.as_ref().is_some_and(|c| c.deltas.is_empty()) {
                     Observation::Edit(Vec::new())
-                } else if elastic && ok && let Ok(output) = &result {
-                    Observation::success(&name, &call, output)
+                } else if scoring && allowed && matches!(name.as_str(), "shell" | "background_run")
+                    && let Some(command) = call.args["command"].as_str()
+                    && shell_is_test(command)
+                {
+                    match &result {
+                        // A run that collected no tests is not a verdict: only a real
+                        // pass/fail outcome earns named-test credit.
+                        Ok(output) => verification::test_outcome(command, output)
+                            .map(|passed| Observation::ShellTest(command.trim().to_owned(), passed))
+                            .unwrap_or(Observation::Other),
+                        Err(_) => Observation::ShellTest(command.trim().to_owned(), false),
+                    }
+                } else if scoring && ok && let Ok(output) = &result {
+                    Observation::success(&name, &call, output, &aliases)
                 } else { Observation::Other };
                 let succeeded = result.is_ok();
                 let blocked_by_hook = blocked.is_some();
@@ -4971,6 +5809,13 @@ impl Engine {
                     }
                 }
                 self.update_agent_tool(&id, None);
+                {
+                    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    let tool_name = name.clone();
+                    self.diag_update(session.unwrap_or("local"), |diag| {
+                        diag.record_tool(&tool_name, elapsed_ms, ok);
+                    });
+                }
                 progress
                     .send(Event::ToolEnd {
                         call_id: Some(id),
@@ -5378,7 +6223,7 @@ impl Engine {
             if let Some((id, write)) = turn.as_mut() {
                 self.checkpoint(id, write, messages).await?;
             }
-            if elastic && evidence.observe_free(observations, used_before, !edit_requested, &refusals, &admitted_free) {
+            if scoring && evidence.observe_free(observations, used_before, !edit_requested, &refusals, &admitted_free) {
                 stalled = true;
                 break;
             }
@@ -5408,6 +6253,97 @@ impl Engine {
         Ok(())
     }
 
+    /// `manage_task` actions that address the session's peer mailbox (AGY-GAP-07): a
+    /// persistent async subagent and its parent leave messages for each other and
+    /// schedule wakeups. The state is file-backed per session, so a restart reads back
+    /// exactly what was last committed and a retried send is deduplicated by ID.
+    async fn peer_mailbox(&self, call: &Call, session: &str) -> Result<String> {
+        let me = self.peer.as_deref().unwrap_or(mailbox::PARENT);
+        let session = self.peer_session.as_deref().unwrap_or(session);
+        let store = mailbox::Store::open_in(self.inner.store.directory(), session, &self.subagent_workspace())?;
+        let reply = match call.text("action") {
+            Some("send_message") => {
+                let to = call.text("to").unwrap_or_default();
+                let body = call.text("body").unwrap_or("");
+                if to == me {
+                    return Err("cannot send a message to self".into());
+                }
+                store.update_open(me, |box_| {
+                    let known = box_.peers();
+                    let sent = box_.send(me, to, body, call.text("message_id"))?;
+                    let mut reply = json!({"action":"send_message","from":me,"to":to,"result":sent});
+                    if let mailbox::Sent::Fresh { id } = &sent {
+                        reply["message_id"] = json!(id);
+                    }
+                    // The mailbox knows the peers that ever appeared in it, not the live
+                    // subagent registry: an address it has never seen is still accepted
+                    // (the peer may be about to start) but flagged, so a typo is visible.
+                    if !known.iter().any(|p| p == to) {
+                        reply["unknown_recipient"] = json!(true);
+                        reply["known_peers"] = json!(known);
+                    }
+                    Ok(reply)
+                })?
+            }
+            Some("read_messages") => {
+                // Only this peer's wakeups fire on its own read; every other peer's alarm
+                // stays armed for that peer, under the same lock as the delivery.
+                let (messages, fired, peers, armed) = store.update_open(me, |box_| {
+                    let fired = box_.due(me, crate::log::now_ms());
+                    let peers = box_.peers();
+                    let armed = box_.wakeups.iter().filter(|w| w.enabled && w.peer == me).cloned().collect::<Vec<_>>();
+                    Ok((box_.take_for(me), fired, peers, armed))
+                })?;
+                let mut reply = json!({"action":"read_messages","peer":me,"messages":messages});
+                if !fired.is_empty() {
+                    reply["wakeups_fired"] = json!(fired);
+                }
+                reply["peers"] = json!(peers);
+                reply["wakeups"] = json!(armed);
+                reply
+            }
+            Some("schedule_wakeup") => {
+                // The schema types these as integers; a model that sends the digits as a
+                // string is still read, anything else is refused by name.
+                let at_ms = match (call.number("at_ms").or_else(|| call.text("at_ms").and_then(|v| v.parse().ok())), call.number("delay_ms").or_else(|| call.text("delay_ms").and_then(|v| v.parse().ok()))) {
+                    (Some(at), _) => at,
+                    (None, Some(delay)) => crate::log::now_ms().saturating_add(delay),
+                    (None, None) => return Err("schedule_wakeup requires at_ms or delay_ms as a non-negative integer".into()),
+                };
+                let every_ms = call.number("every_ms").or_else(|| call.text("every_ms").and_then(|v| v.parse().ok()));
+                let reason = call.text("reason").unwrap_or("").to_owned();
+                let id = store.update_open(me, |box_| box_.schedule(me, at_ms, every_ms, &reason))?;
+                json!({"action":"schedule_wakeup","peer":me,"wakeup_id":id,"at_ms":at_ms,"every_ms":every_ms})
+            }
+            Some("cancel_wakeup") => match call.text("wakeup_id") {
+                Some(id) => {
+                    let cancelled = store.update_open(me, |box_| Ok(box_.cancel(me, id)))?;
+                    json!({"action":"cancel_wakeup","wakeup_id":id,"cancelled":cancelled})
+            }
+                None => {
+                    let cancelled = store.update_open(me, |box_| Ok(box_.cancel_all(me)))?;
+                    json!({"action":"cancel_wakeup","peer":me,"cancelled":cancelled})
+                }
+            },
+            _ => return Err("unknown mailbox action".into()),
+        };
+        Ok(reply.to_string())
+    }
+
+    fn subagent_workspace(&self) -> String {
+        if let Some(workspace) = &self.peer_workspace {
+            return workspace.clone();
+        }
+        let root = self
+            .tools
+            .as_ref()
+            .map(|tools| tools.root_path().to_path_buf())
+            .or_else(|| self.local.as_ref().map(|local| local.root.root_path().to_path_buf()))
+            .unwrap_or_else(|| self.inner.store.directory().to_path_buf());
+        let root = root.canonicalize().unwrap_or(root);
+        crate::platform::display_path(&root)
+    }
+
     async fn call_tool(
         &self,
         name: &str,
@@ -5420,7 +6356,7 @@ impl Engine {
         match name {
             "manage_task" if call.text("action") == Some("subagents") => {
                 let mut recovered = Vec::new();
-                let entries = subagent_record::recover(self.inner.store.directory(), session, |entry| {
+                let entries = subagent_record::recover_in(self.inner.store.directory(), session, &self.subagent_workspace(), |entry| {
                     recovered.push(entry.clone());
                 })?;
                 let session_hash = (!session.is_empty()).then(|| short_prefix_hash(session));
@@ -5436,6 +6372,9 @@ impl Engine {
                 let mut reply = json!({"subagents": entries});
                 if !audit_written { reply["audit_written"] = json!(false); }
                 Ok(reply.to_string())
+            }
+            "manage_task" if matches!(call.text("action"), Some("send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup")) => {
+                self.peer_mailbox(&call, session).await
             }
             "manage_task" if call.text("action") == Some("verify") && delegation::has_checks(&call) => {
                 let tools = tools.ok_or("no workspace")?;
@@ -5665,7 +6604,7 @@ impl Engine {
     }
 
     pub fn model_name(&self) -> String {
-        self.inner.model.name.clone()
+        self.model().name
     }
 
     pub async fn compact(&self, id: &str, tx: Events) -> Result<()> {
@@ -5675,6 +6614,8 @@ impl Engine {
     async fn compact_inner(&self, id: &str, tx: Events) -> Result<()> {
         let session = self.session(id).await;
         let _session = session.lock().await;
+        let snapshot = self.request_snapshot();
+        let model = snapshot.model();
         let (expected, messages) = self.inner.store.snapshot(id).await?;
         if expected.count == 0 {
             return Ok(());
@@ -5689,7 +6630,7 @@ impl Engine {
                 self.inner.model.key.as_deref(),
             )
             .await;
-        let mut summary = self.summary_with_session(messages, &tx, Some(id)).await?;
+        let mut summary = self.summary_with_session(messages, &tx, Some(id), Some(&model)).await?;
         crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
         if !self.begin_save()? {
             return Err("已取消".into());
@@ -5698,7 +6639,7 @@ impl Engine {
     }
 
     async fn summary(&self, messages: Vec<Value>, tx: &Events) -> Result<Value> {
-        self.summary_with_session(messages, tx, None).await
+        self.summary_with_session(messages, tx, None, None).await
     }
 
     async fn summary_with_session(
@@ -5706,6 +6647,7 @@ impl Engine {
         mut messages: Vec<Value>,
         tx: &Events,
         session_id: Option<&str>,
+        snapshot: Option<&Model>,
     ) -> Result<Value> {
         let started = Instant::now();
         self.notice(crate::t!("正在压缩对话…"));
@@ -5716,13 +6658,8 @@ impl Engine {
         }));
         let (assistant, used) = {
             let (sink, mut rx) = mpsc::channel(16);
-            let mut model = self.model();
+            let mut model = snapshot.cloned().unwrap_or_else(|| self.request_snapshot().model());
             model.cache_key = self.prompt_cache_key(session_id);
-            model.explicit_off = self.explicit_off;
-            model.effort = match self.effort {
-                crate::Effort::None => crate::Effort::None,
-                _ => crate::Effort::Low,
-            };
             let completion = tokio::time::timeout(
                 Duration::from_secs(120),
                 model.complete_with_usage(&messages, &[], &sink),
@@ -5812,6 +6749,10 @@ impl Engine {
         settled: &mut Vec<delegation::TaskOutcome>,
     ) -> Result<delegation::Batch> {
         let raw_args = args.to_owned();
+        let carried = self.take_carried_delegation_approval("delegate", &raw_args);
+        if self.child_budget.is_some() {
+            return Err("invalid orchestration size or nested delegation".into());
+        }
         let raw: Value = serde_json::from_str(args)?;
         // What makes a task itself: its prompt (added by `task_key`), the capability
         // it runs with and what it is verified against. Timing and batch layout do not.
@@ -5863,7 +6804,6 @@ impl Engine {
             explicit_shell,
         )?;
         let delegation_args = raw_args.clone();
-        let carried = self.take_carried_delegation_approval("delegate", &delegation_args);
         if writable && cap.write == Level::Ask {
             match if carried { Permit::Normal("dispatcher") } else { self.approve_delegation(track, "delegate", &delegation_args, "write", cap.write, true).await? } {
                 Permit::Normal(_) if cap.mode != Mode::Plan => cap.write = Level::Allow,
@@ -5899,6 +6839,7 @@ impl Engine {
         );
         let key = self.inner.model.key.as_deref();
         let mut delegated = self.clone();
+        delegated.handoff = Arc::new(std::sync::Mutex::new(None));
         delegated.local = None;
         delegated.agent = agent.clone();
         delegated.effort = agent
@@ -5976,6 +6917,7 @@ impl Engine {
                 drop(queued);
                 let run: Result<(std::result::Result<String, String>, delegation::Outcome)> = async {
                 let mut delegated = delegated.clone();
+                delegated.handoff = Arc::new(std::sync::Mutex::new(None));
                 let budget = delegation::CallBudget::new(child_limit, session_limit);
                 delegated.child_budget = Some(budget.clone());
                 let model = match &self.swarm_role {
@@ -6003,6 +6945,9 @@ impl Engine {
                     delegated.explicit_off = model.explicit_off;
                 }
                 delegated.routed = Some(Arc::new(model));
+                delegated.role = Some(
+                    options.role.clone().unwrap_or_else(|| crate::agent_routing::classify(task, writable).to_string()),
+                );
                 let active_model = Arc::new(std::sync::Mutex::new(None));
                 delegated.active_model = Some(active_model.clone());
                 let child_key = delegated.routed.as_ref().and_then(|m| m.key.as_deref());
@@ -6041,9 +6986,10 @@ impl Engine {
                     delegated.tools = self.tools.as_ref().map(|tools| tools.with_read_and_shell().with_sandbox(read_only));
                 }
                 let run = track.map(|track| {
-                    subagent_record::begin_run(
+                    subagent_record::begin_run_in(
                         self.inner.store.directory(),
                         track,
+                        &self.subagent_workspace(),
                         &task_hash,
                         agent.as_ref().map(|agent| agent.name.as_str()),
                         delegated.permissions,
@@ -6060,6 +7006,12 @@ impl Engine {
                 let subagent_call_id = Some(format!("subagent-{number}"));
                 let started = Instant::now();
                 delegated.running_id = running.as_ref().map(|agent| agent.id);
+                delegated.peer = run.as_ref().map(|run| run.id.clone());
+                delegated.peer_session = track.filter(|_| delegated.peer.is_some()).map(str::to_owned);
+                delegated.peer_workspace = delegated
+                    .peer_session
+                    .as_ref()
+                    .map(|_| self.subagent_workspace());
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
                     call_id: subagent_call_id.clone(),
@@ -6248,6 +7200,18 @@ impl Engine {
                         "attempt":attempt, "agent_index":number, "error":error.to_string()
                     }));
                     self.notice(&format!("子任务 #{number} 终态保存失败，请核对运行记录"));
+                }
+                if let (Some(peer), Some(session)) =
+                    (delegated.peer.as_deref(), delegated.peer_session.as_deref())
+                {
+                    match mailbox::Store::open_in(self.inner.store.directory(), session, &self.subagent_workspace())
+                        .and_then(|store| store.close_peer(peer))
+                    {
+                        Ok(_) => {}
+                        Err(error) => crate::log::record("warn", "subagent.mailbox_close_failed", json!({
+                            "attempt": attempt, "agent_index": number, "error": error.to_string()
+                        })),
+                    }
                 }
                 pending_agent.0 = None;
                 let final_status = if outcome.cancelled {
@@ -6721,6 +7685,14 @@ struct TurnWrite {
     /// The length of `messages` while a checkpoint is running.
     inflight: Option<usize>,
     images: Vec<String>,
+    checkpoint_report: std::sync::Mutex<CheckpointReport>,
+}
+
+#[derive(Clone, Default)]
+struct CheckpointReport {
+    revision: Option<crate::store::Revision>,
+    durable: bool,
+    error: Option<String>,
 }
 
 impl TurnWrite {
@@ -6922,23 +7894,42 @@ fn bounded_quota_probe_schedule() {
 
 /// The models a failing step moves on to, in order: `LYON_FALLBACK_MODELS` (comma separated,
 /// read as `--fallback-model`), else the `fallback` list of the primary model's profile.
-fn fallback_chain(primary: &crate::model::Model) -> Vec<crate::model::Model> {
+fn fallback_chain(primary: &crate::model::Model, role: Option<&str>) -> Vec<crate::model::Model> {
+    let role = role.map(|role| match role {
+        "audit" | "reviewer" | "tester" => "audit",
+        "core" | "coder" | "writer" => "core",
+        _ => "explore",
+    });
     let mut chain = Vec::new();
-    if let Ok(list) = std::env::var("LYON_FALLBACK_MODELS") {
-        for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
-            match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
-                Ok(mut next) => {
-                    next.effort = primary.effort;
-                    chain.push(next);
+    // Role environment (explore/core/audit) precedes generic environment.
+    if let Some(role) = role {
+        let name = format!("LYON_{}_FALLBACK_MODELS", role.to_ascii_uppercase());
+        if let Ok(list) = std::env::var(name) {
+            for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
+                match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
+                    Ok(next) => chain.push(next),
+                    Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
                 }
-                Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
             }
         }
+        if chain.is_empty() && let Some(profile) = primary.profile.as_deref() {
+            chain = crate::profiles::role_fallbacks(profile, role).unwrap_or_default();
+        }
     }
-    if chain.is_empty()
-        && let Some(profile) = primary.profile.as_deref()
-    {
-        chain = crate::profiles::fallbacks(profile).unwrap_or_default();
+    // Review/audit must never silently inherit execution-wide fallbacks.
+    let allow_generic = role.is_none_or(|role| role == "core");
+    if allow_generic && chain.is_empty() {
+        if let Ok(list) = std::env::var("LYON_FALLBACK_MODELS") {
+            for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
+                match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
+                    Ok(next) => chain.push(next),
+                    Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
+                }
+            }
+        }
+        if chain.is_empty() && let Some(profile) = primary.profile.as_deref() {
+            chain = crate::profiles::fallbacks(profile).unwrap_or_default();
+        }
     }
     chain.retain(|m| m.name != primary.name || m.profile != primary.profile);
     chain
@@ -6949,7 +7940,7 @@ fn fallback_chain(primary: &crate::model::Model) -> Vec<crate::model::Model> {
 fn bookkeeping_call(name: &str, args: &str) -> bool {
     match name {
         "update_tasks" | "read_tasks" => true,
-        "manage_task" => matches!(Call::parse(args).text("action"), Some("list" | "status" | "wait" | "subagents")),
+        "manage_task" => matches!(Call::parse(args).text("action"), Some("list" | "status" | "wait" | "subagents")) || Call::parse(args).text("action").is_some_and(is_mailbox_action),
         _ => false,
     }
 }
@@ -6968,6 +7959,74 @@ fn stall_print(name: &str, args: &str, result: &str) -> Option<u64> {
 /// Makes every tool call well-formed: unique non-empty IDs (rewritten in place so results
 /// still pair), `type: function`, a name and string arguments. A sloppy model then gets
 /// error results to correct instead of a turn that dies on a protocol detail.
+/// Normalizes the unified `tasks` and `shell(background: true)` surfaces onto the
+/// legacy tools before authorization, budgeting and dispatch, so both spellings
+/// share every permission gate and task limit.
+fn normalize_unified_call(call: &mut Value) -> std::result::Result<(), &'static str> {
+    let name = call["function"]["name"].as_str().unwrap_or_default().to_owned();
+    if name != "tasks" && name != "shell" {
+        return Ok(());
+    }
+    let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
+    let mut args: Value = serde_json::from_str(raw).map_err(|_| "invalid arguments")?;
+    let object = args.as_object_mut().ok_or("arguments must be an object")?;
+    if name == "tasks" {
+        let action = object.get("action").and_then(Value::as_str).ok_or("missing action")?.to_owned();
+        let (target, normalized): (&str, Value) = match action.as_str() {
+            "read" | "read_tasks" => {
+                if object.keys().any(|key| key != "action") { return Err("read takes only action"); }
+                ("read_tasks", json!({}))
+            }
+            "update" | "update_tasks" => {
+                if object.keys().any(|key| key != "action" && key != "tasks") { return Err("invalid update arguments"); }
+                let tasks = object.get("tasks").cloned().ok_or("missing tasks")?;
+                if !tasks.is_array() { return Err("tasks must be an array"); }
+                ("update_tasks", json!({"tasks": tasks}))
+            }
+            "list" | "status" | "wait" | "kill" | "cancel" | "verify" | "subagents" | "send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup" => {
+                let action = match action.as_str() { "cancel" => "kill", other => other };
+                let mut next = args.clone();
+                next["action"] = json!(action);
+                ("manage_task", next)
+            }
+            _ => return Err("unknown tasks action"),
+        };
+        call["function"]["name"] = json!(target);
+        call["function"]["arguments"] = json!(normalized.to_string());
+        return Ok(());
+    }
+    // shell background selection
+    let mut background = None;
+    for key in ["background", "run_in_background"] {
+        if let Some(value) = object.get(key) {
+            let flag = value.as_bool().ok_or("background must be a boolean")?;
+            if background.is_some_and(|old| old != flag) { return Err("conflicting background selectors"); }
+            background = Some(flag);
+        }
+    }
+    if let Some(mode) = object.get("mode").and_then(Value::as_str) {
+        let flag = match mode { "background" => true, "foreground" | "sync" => false, _ => return Err("invalid shell mode") };
+        if background.is_some_and(|old| old != flag) { return Err("conflicting background selectors"); }
+        background = Some(flag);
+    }
+    let Some(background) = background else { return Ok(()) };
+    let mut next = args.clone();
+    if let Some(map) = next.as_object_mut() {
+        for key in ["background", "run_in_background", "mode"] { map.remove(key); }
+    }
+    if background {
+        if next.as_object().is_some_and(|map| map.keys().any(|key| key != "command")) {
+            return Err("background shell takes only command");
+        }
+        if !next.get("command").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty()) {
+            return Err("missing command");
+        }
+        call["function"]["name"] = json!("background_run");
+    }
+    call["function"]["arguments"] = json!(next.to_string());
+    Ok(())
+}
+
 fn repair_tool_calls(assistant: &mut Value, seen: &HashSet<String>, step: usize) -> HashMap<usize, &'static str> {
     let mut invalid = HashMap::new();
     match assistant.get_mut("tool_calls") {
@@ -7005,6 +8064,9 @@ fn repair_tool_calls(assistant: &mut Value, seen: &HashSet<String>, step: usize)
                 if !arguments.is_string() {
                     let text = if arguments.is_null() { "{}".to_owned() } else { arguments.to_string() };
                     call["function"]["arguments"] = json!(text);
+                }
+                if normalize_unified_call(call).is_err() {
+                    call["function"]["name"] = json!("lyon_invalid_arguments");
                 }
             }
         }

@@ -940,6 +940,15 @@ impl Tools {
     }
 
     fn install<'a>(&self, changes: &[Change<'a>], created: &mut Vec<(Dir, &'a str)>) -> Result<()> {
+        self.install_with(changes, created, |_| Ok(()))
+    }
+
+    fn install_with<'a>(
+        &self,
+        changes: &[Change<'a>],
+        created: &mut Vec<(Dir, &'a str)>,
+        mut preflight: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         let mut targets = Vec::new();
         let mut dirs = BTreeMap::new();
         for change in changes {
@@ -987,7 +996,7 @@ impl Tools {
                 replacement,
             });
         }
-        commit(&mut batch)
+        commit_with(&mut batch, &mut preflight)
     }
 }
 
@@ -1024,9 +1033,12 @@ impl Entry<'_> {
     }
 }
 
-fn commit(batch: &mut [Entry<'_>]) -> Result<()> {
+fn commit_with(
+    batch: &mut [Entry<'_>],
+    preflight: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
     for index in 0..batch.len() {
-        if let Err(error) = batch[index].publish() {
+        if let Err(error) = preflight(index).and_then(|()| batch[index].publish()) {
             let mut message = format!("{}: {error}", batch[index].change.path);
             for entry in batch[..index].iter_mut().rev() {
                 if let Err(e) = entry.restore() {
@@ -1334,6 +1346,55 @@ mod tests {
         assert_eq!(fs::read(root.0.join("conflict")).unwrap(), b"theirs");
         assert_eq!(fs::read_dir(root.0.join("nested")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn injected_publish_failure_rolls_back_and_drops_staging() {
+        let root = Root::new();
+        fs::write(root.0.join("a"), "old a\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: a\n@@\n-old a\n+new a\n*** Add File: b\n+new b\n*** End Patch";
+        let changes = root.tools().plan_patch(patch).unwrap();
+        let error = root
+            .tools()
+            .install_with(&changes, &mut Vec::new(), |index| {
+                if index == 1 {
+                    Err("injected publish failure".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("injected publish failure"));
+        assert_eq!(fs::read(root.0.join("a")).unwrap(), b"old a\n");
+        assert!(!root.0.join("b").exists());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_rollback_retains_owned_backup_with_exact_bytes() {
+        let root = Root::new();
+        fs::write(root.0.join("a"), "old a\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: a\n@@\n-old a\n+new a\n*** Add File: b\n+new b\n*** End Patch";
+        let changes = root.tools().plan_patch(patch).unwrap();
+        let error = root
+            .tools()
+            .install_with(&changes, &mut Vec::new(), |index| {
+                if index == 1 {
+                    fs::write(root.0.join("a"), "raced\n").unwrap();
+                    Err("injected publish failure".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("rollback failed for a"), "{message}");
+        assert!(message.contains("backup retained as"), "{message}");
+        assert_eq!(fs::read(root.0.join("a")).unwrap(), b"raced\n");
+        assert!(!root.0.join("b").exists());
+        let backup = message.rsplit("backup retained as ").next().unwrap();
+        assert_eq!(fs::read(root.0.join(backup)).unwrap(), b"old a\n");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
     }
 
     #[test]
