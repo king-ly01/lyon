@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "lyon-rust"
-version = "0.38.4"
+version = "0.39.0"
 dependencies = [
  "axum",
  "bzip2",

@@ -127,7 +127,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     let spy_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let spy_addr = spy_listener.local_addr().unwrap();
     let spy_router = Router::new()
-        .route("/health", get(|| async { axum::Json(json!({"session_id": "spy-turn", "pid": std::process::id(), "version": "0.38.4"})) }))
+        .route("/health", get(|| async { axum::Json(json!({"session_id": "spy-turn", "pid": std::process::id(), "version": "0.39.0"})) }))
         .route("/events", get(|| async { Sse::new(futures_util::stream::pending::<std::result::Result<SseEvent, std::convert::Infallible>>()) }))
         .route("/steer", post(move |body: String| {
             let slot = spy_slot.clone();
@@ -148,7 +148,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     let _ = std::fs::create_dir_all(&spy_dir);
     let spy_desc = spy_dir.join("spy-turn.json");
     write_descriptor(&spy_desc, &json!({
-        "pid": std::process::id(), "version": "0.38.4", "addr": spy_addr.to_string(),
+        "pid": std::process::id(), "version": "0.39.0", "addr": spy_addr.to_string(),
         "token": "spy-tok", "session_id": "spy-turn", "started_at": now_secs(),
     })).unwrap();
     let spy_client = SessionClient::try_attach_at("spy-turn", &spy_desc, rt.handle()).unwrap();
@@ -346,7 +346,7 @@ fn steer_client_rejects_malformed_and_inconsistent_2xx_responses() {
             .route(
                 "/health",
                 get(|| async {
-                    axum::Json(json!({"session_id": "bad2xx", "pid": std::process::id(), "version": "0.38.4"}))
+                    axum::Json(json!({"session_id": "bad2xx", "pid": std::process::id(), "version": "0.39.0"}))
                 }),
             )
             .route(
@@ -374,7 +374,7 @@ fn steer_client_rejects_malformed_and_inconsistent_2xx_responses() {
             &desc,
             &json!({
                 "pid": std::process::id(),
-                "version": "0.38.4",
+                "version": "0.39.0",
                 "addr": addr.to_string(),
                 "token": "tok",
                 "session_id": "bad2xx",
