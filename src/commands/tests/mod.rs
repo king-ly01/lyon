@@ -141,6 +141,43 @@ fn unknown_names_get_the_soft_reply_from_execute_too() -> Result<()> {
     Ok(())
 }
 
+/// W1B-1a3: `/meeting`, `/routine`, `/hidden-bot` (plus the `/bots` / `/hidden-bots` aliases),
+/// `/activity` and `/library` reach the P5 runtime through `execute`: read-only queries answer
+/// without touching disk, and the same routes refuse mutations once the session denies writes.
+#[test]
+fn p5_personal_commands_route_through_execute_and_respect_read_only() -> Result<()> {
+    let rt = crate::runtime()?;
+    let root = scratch("p5-execute")?;
+    let (_, mut chat) = chat(&root)?;
+    for (name, arg, needle) in [
+        ("/meeting", "status", "无进行中"),
+        ("/routine", "list", "active_bg=0"),
+        ("/hidden-bot", "list", "尚无 Hidden Bot"),
+        ("/bots", "list", "尚无 Hidden Bot"),
+        ("/hidden-bots", "list", "尚无 Hidden Bot"),
+        ("/activity", "list", "尚无本地活动记录"),
+        ("/library", "list", "本地素材库为空"),
+    ] {
+        let out = execute(&mut chat, name, arg, false)?;
+        assert!(out.contains(needle), "{name} {arg} -> {out}");
+    }
+    assert!(!root.join(".lyon").exists(), "read-only P5 queries must not create state");
+    chat.settings.permissions.write = crate::permissions::Level::Deny;
+    for (name, arg) in [
+        ("/meeting", "start gemini_live"),
+        ("/routine", "add rt_x 60 true"),
+        ("/hidden-bot", "add hb1 schedule 60 true"),
+        ("/activity", "add note x"),
+        ("/library", "put note a b c"),
+    ] {
+        let err = execute(&mut chat, name, arg, false).unwrap_err().to_string();
+        assert!(err.contains("禁止"), "{name} {arg} -> {err}");
+    }
+    drop(rt);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn reload_rereads_hooks_and_agents_keeping_the_active_agent_by_name() -> Result<()> {
     let root = std::env::temp_dir()

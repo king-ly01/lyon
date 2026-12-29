@@ -17,7 +17,10 @@ use lyon_contracts::desktop::{
 use lyon_contracts::{validate, Violation};
 use serde_json::{json, Value};
 
-pub use daemon::{resolve_desktopd_binary, validate_desktopd_binary, DesktopClientConfig, ManagedDesktopClient};
+pub use daemon::{
+    discover_desktopd_binary, resolve_desktopd_binary, validate_desktopd_binary, DesktopClientConfig,
+    ManagedDesktopClient,
+};
 pub use ipc::{default_ipc_path, DesktopIpcClient};
 pub use wire::{
     encode_frame, read_frame, write_frame, DesktopMethod, DesktopRpcRequest, DesktopRpcResponse,

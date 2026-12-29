@@ -428,33 +428,64 @@ pub fn resolve_desktopd_binary(explicit: Option<&Path>) -> io::Result<PathBuf> {
         return validate_desktopd_binary(p);
     }
     let mut candidates = Vec::<PathBuf>::new();
-    let bin_name = if cfg!(windows) {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
+            candidates.push(dir.join(desktopd_bin_name()));
+        }
+    candidates.extend(well_known_desktopd_paths());
+    candidates
+        .into_iter()
+        .find_map(|cand| validate_desktopd_binary(&cand).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "lyon-desktopd binary not found (set LYON_DESKTOPD_BIN or install next to lyon)",
+            )
+        })
+}
+
+/// Portable discovery for tests and tooling: `LYON_DESKTOPD_BIN`, the sibling of `current_exe()`,
+/// every absolute `PATH` entry, then the well-known install paths. Every candidate still passes
+/// `validate_desktopd_binary`; a missing daemon answers `None` instead of an error.
+pub fn discover_desktopd_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Some(env) = std::env::var_os("LYON_DESKTOPD_BIN").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
+            candidates.push(dir.join(desktopd_bin_name()));
+        }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(desktopd_bin_name())),
+        );
+    }
+    candidates.extend(well_known_desktopd_paths());
+    candidates.into_iter().find_map(|cand| validate_desktopd_binary(&cand).ok())
+}
+
+fn desktopd_bin_name() -> &'static str {
+    if cfg!(windows) {
         "lyon-desktopd.exe"
     } else {
         "lyon-desktopd"
-    };
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            candidates.push(dir.join(bin_name));
-        }
+    }
+}
+
+fn well_known_desktopd_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty() {
-            candidates.push(PathBuf::from(&home).join(".local/bin").join(bin_name));
+            out.push(PathBuf::from(&home).join(".local/bin").join(desktopd_bin_name()));
         }
     #[cfg(unix)]
     {
-        candidates.push(PathBuf::from("/usr/local/bin").join(bin_name));
+        out.push(PathBuf::from("/usr/local/bin").join(desktopd_bin_name()));
     }
-    for cand in candidates {
-        if cand.exists()
-            && let Ok(valid) = validate_desktopd_binary(&cand) {
-                return Ok(valid);
-            }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "lyon-desktopd binary not found (set LYON_DESKTOPD_BIN or install next to lyon)",
-    ))
+    out
 }
 
 #[cfg(unix)]

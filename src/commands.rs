@@ -609,9 +609,31 @@ pub(crate) fn plugin_operation(sub: &str, rest: &str, policy: crate::permissions
             }
             Ok(out.trim_end().to_string())
         }
+        "rpc" => {
+            if policy.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly {
+                return Err("只读沙盒下禁止拉起进程外 RPC 插件".into());
+            }
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 4 {
+                return Err("用法：/plugins rpc <lockfile.json> <插件名> <entrypoint> <tool> [json_args]".into());
+            }
+            let args: Value = match parts.get(4) {
+                Some(raw) => serde_json::from_str(raw).map_err(|e| format!("json_args 解析失败：{e}"))?,
+                None => json!({}),
+            };
+            crate::plugins::run_rpc_plugin_tool(
+                Path::new(parts[0]),
+                parts[1],
+                Path::new(parts[2]),
+                parts[3],
+                args,
+                5_000,
+            )
+            .map_err(|e| e.into())
+        }
         _ => {
             Err(crate::t!(
-                "用法：/plugins [search <关键词> | info <名称> | list | reload | install <路径|git> | update <名称> | remove <名称> | verify]"
+                "用法：/plugins [search <关键词> | info <名称> | list | reload | install <路径|git> | update <名称> | remove <名称> | verify | rpc <lockfile> <插件名> <entrypoint> <tool> [json_args]]"
             )
             .into())
         }

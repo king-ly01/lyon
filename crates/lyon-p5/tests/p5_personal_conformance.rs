@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use lyon_contracts::desktop::{DuplexChannel, DuplexFrame, Rect};
 use lyon_contracts::{validate, validate_envelope, ContractEnvelope};
-use lyon_desktop_client::{DesktopClientConfig, ManagedDesktopClient};
+use lyon_desktop_client::{
+    discover_desktopd_binary, DesktopClientConfig, ManagedDesktopClient,
+};
 use lyon_p5::{
     decode_provider_wire, encode_provider_wire, matches_desktop_event, poll_file_watch_trigger,
     validate_duplex_frame, AdaptiveVisualStream, DuplexProvider, LocalRoutineEngine,
@@ -144,9 +146,9 @@ async fn p5_personal_meeting_mode_barge_in_under_200ms_and_confined_export() {
     assert!(meeting.brake().is_tripped());
     assert!(barge_ms < 200, "barge-in took {barge_ms}ms");
 
-    // Also test live `lyon-desktopd` M6 UDS duplex barge-in if release binary is present!
-    let desktopd_bin = Path::new("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd");
-    if desktopd_bin.exists() {
+    // Also test live `lyon-desktopd` M6 UDS duplex barge-in when a portable discovery
+    // (LYON_DESKTOPD_BIN, sibling, PATH, well-known install paths) finds the daemon!
+    if let Some(desktopd_bin) = discover_desktopd_binary() {
         let sock_dir = base.join("sock");
         std::fs::create_dir_all(&sock_dir).unwrap();
         #[cfg(unix)]
@@ -156,7 +158,7 @@ async fn p5_personal_meeting_mode_barge_in_under_200ms_and_confined_export() {
         }
         let ipc_path = sock_dir.join("p5_m6.sock");
         let cfg = DesktopClientConfig {
-            binary_path: Some(desktopd_bin.to_path_buf()),
+            binary_path: Some(desktopd_bin),
             socket_path: ipc_path,
             simulated: true,
             ..DesktopClientConfig::default()

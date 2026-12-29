@@ -9,10 +9,13 @@ use lyon_core::{WasmLimits, WasmPluginInstance};
 use lyon_desktop_client::ManagedDesktopClient;
 use lyon_memory::{ensure_path_outside_workspace_before_create, workspace_id_for_root};
 use lyon_p5::{
-    DuplexProvider, LocalRoutineEngine, LocalRoutineStore, PersonalMeetingSession, ReflexAction,
-    RoutineCallback, RoutineSpec, RoutineTrigger, MAX_BARGE_IN_CANCEL_MS,
+    DuplexProvider, LocalAssetStore, LocalHiddenBotEngine, LocalHiddenBotStore,
+    LocalRoutineEngine, LocalRoutineStore, PersonalMeetingSession, ReflexAction, RoutineCallback,
+    RoutineRunReceipt, RoutineSpec, RoutineTrigger, MAX_BARGE_IN_CANCEL_MS,
 };
 use serde_json::Value;
+
+mod personal;
 
 /// #14: Workspace-isolated M6 meeting sessions keyed by canonical `workspace_id`.
 static MEETING_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<PersonalMeetingSession>>>> =
@@ -20,6 +23,8 @@ static MEETING_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<PersonalMeetingSessi
 /// Workspace-isolated Routine engines keyed by canonical `workspace_id`.
 static ROUTINE_ENGINES: OnceLock<Mutex<HashMap<String, Arc<LocalRoutineEngine>>>> =
     OnceLock::new();
+/// Workspace-isolated Hidden Bot engines keyed by canonical `workspace_id`.
+static BOT_ENGINES: OnceLock<Mutex<HashMap<String, Arc<LocalHiddenBotEngine>>>> = OnceLock::new();
 
 fn meetings_map() -> &'static Mutex<HashMap<String, Arc<PersonalMeetingSession>>> {
     MEETING_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -27,6 +32,10 @@ fn meetings_map() -> &'static Mutex<HashMap<String, Arc<PersonalMeetingSession>>
 
 fn engines_map() -> &'static Mutex<HashMap<String, Arc<LocalRoutineEngine>>> {
     ROUTINE_ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bot_engines_map() -> &'static Mutex<HashMap<String, Arc<LocalHiddenBotEngine>>> {
+    BOT_ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Computes the canonical per-workspace Phase 5 external state path strictly OUTSIDE `cwd`
@@ -95,11 +104,19 @@ pub async fn shutdown_workspace_routine_engine_async(cwd: &Path) -> io::Result<b
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&ws_id);
+    let bot = bot_engines_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&ws_id);
+    let bot_present = bot.is_some();
+    if let Some(bot) = bot {
+        bot.shutdown().await;
+    }
     if let Some(eng) = taken {
         eng.shutdown().await;
         Ok(true)
     } else {
-        Ok(false)
+        Ok(bot_present)
     }
 }
 
@@ -120,6 +137,17 @@ pub async fn shutdown_p5_runtime_async() {
     }
     if let Some(rslot) = ROUTINE_ENGINES.get() {
         let drained: Vec<Arc<LocalRoutineEngine>> = rslot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for eng in drained {
+            eng.shutdown().await;
+        }
+    }
+    if let Some(bslot) = BOT_ENGINES.get() {
+        let drained: Vec<Arc<LocalHiddenBotEngine>> = bslot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
@@ -190,16 +218,79 @@ pub fn shutdown_p5_runtime() {
             .collect();
         shutdown_engines_blocking(drained);
     }
+    if let Some(bslot) = BOT_ENGINES.get() {
+        let drained: Vec<Arc<LocalRoutineEngine>> = bslot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| Arc::clone(v.routine_engine()))
+            .collect();
+        shutdown_engines_blocking(drained);
+    }
 }
 
-fn make_store_recorder_callback(store: LocalRoutineStore) -> RoutineCallback {
+/// Lazily initializes (or returns) the per-workspace Hidden Bot engine (0 idle threads!).
+pub fn get_or_init_bot_engine(
+    cwd: &Path,
+    allow_write: bool,
+) -> io::Result<Arc<LocalHiddenBotEngine>> {
+    let canon_ws = std::fs::canonicalize(cwd)?;
+    let ws_id = workspace_id_for_root(&canon_ws)?;
+    let (_id, state) = ensure_p5_workspace_state_dir(cwd)?;
+    let mut guard = bot_engines_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(eng) = guard.get(&ws_id)
+        && eng.routine_engine().allow_write() == allow_write
+    {
+        return Ok(Arc::clone(eng));
+    }
+    if let Some(prev) = guard.remove(&ws_id) {
+        shutdown_engines_blocking(vec![Arc::clone(prev.routine_engine())]);
+    }
+    let store = LocalHiddenBotStore::open_for_workspace(state.join("hidden_bots"), cwd)?;
+    let eng = Arc::new(LocalHiddenBotEngine::new(canon_ws, store, 2, allow_write));
+    guard.insert(ws_id, Arc::clone(&eng));
+    Ok(eng)
+}
+
+/// Real engine-dispatch callback shared by scheduled **Routines** and **Hidden Bots**:
+/// every trigger fire (interval / file-watch / webhook / desktop event) appends a line to the
+/// workspace activity timeline AND persists the run receipt (`{ws}.routine_results.json`), so
+/// `/routine`, `/hidden-bot runs` and `/activity` all read back genuine execution history.
+fn make_dispatch_callback(
+    kind: &'static str,
+    routine_store: LocalRoutineStore,
+    asset_store: LocalAssetStore,
+) -> RoutineCallback {
     Arc::new(move |spec: RoutineSpec| {
-        let st = store.clone();
-        Box::pin(async move {
-            st.record_run(&spec.id)?;
-            Ok(format!("routine `{}` executed: {}", spec.id, spec.prompt))
-        })
+        let routine_store = routine_store.clone();
+        let asset_store = asset_store.clone();
+        Box::pin(async move { dispatch_fire(kind, &routine_store, &asset_store, &spec) })
     })
+}
+
+fn dispatch_fire(
+    kind: &'static str,
+    routine_store: &LocalRoutineStore,
+    asset_store: &LocalAssetStore,
+    spec: &RoutineSpec,
+) -> io::Result<String> {
+    let started = std::time::Instant::now();
+    let detail = format!(
+        "{kind} `{}` fired ({:?}): {}",
+        spec.id, spec.trigger, spec.prompt
+    );
+    asset_store.record_activity(kind, &detail)?;
+    routine_store.save_last_result(&RoutineRunReceipt {
+        routine_id: spec.id.clone(),
+        ok: true,
+        output: detail.clone(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        error: None,
+    })?;
+    if kind == "routine" {
+        routine_store.record_run(&spec.id)?;
+    }
+    Ok(detail)
 }
 
 /// Async Phase 5 Personal slash command handler wiring:
@@ -215,6 +306,10 @@ pub async fn handle_slash_command_async(
     allow_write: bool,
     desktop_client: Option<Arc<ManagedDesktopClient>>,
 ) -> crate::Result<String> {
+    let name = match name {
+        "/bots" | "/hidden-bots" => "/hidden-bot",
+        other => other,
+    };
     let (ws_id, state_path) = resolve_p5_workspace_state_dir(cwd)?;
     let trimmed = arg.trim();
 
@@ -486,10 +581,16 @@ pub async fn handle_slash_command_async(
                                 pr.to_owned(),
                             )
                         }
+                        "webhook" => {
+                            let mut p2 = tail.splitn(2, char::is_whitespace);
+                            let token = p2.next().filter(|s| !s.is_empty()).ok_or("缺少 webhook token")?;
+                            let pr = p2.next().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少 prompt")?;
+                            (RoutineTrigger::Webhook { token: token.to_owned() }, pr.to_owned())
+                        }
                         secs_str => {
                             let secs: u64 = secs_str
                                 .parse()
-                                .map_err(|_| "触发器须为 interval|watch|desktop 或正整数秒数")?;
+                                .map_err(|_| "触发器须为 interval|watch|desktop|webhook 或正整数秒数")?;
                             (RoutineTrigger::Interval { interval_secs: secs }, tail.to_owned())
                         }
                     };
@@ -508,8 +609,9 @@ pub async fn handle_slash_command_async(
                     };
                     let saved = store.upsert(spec)?;
                     let eng = get_or_init_routine_engine(cwd, allow_write)?;
-                    eng.schedule_routine(saved.clone(), make_store_recorder_callback(store))
-                        .await?;
+                    let assets = LocalAssetStore::open_for_workspace(state.join("assets"), cwd)?;
+                    let cb = make_dispatch_callback("routine", store.clone(), assets);
+                    eng.schedule_routine(saved.clone(), cb).await?;
                     let active = eng.active_task_count().await;
                     Ok(format!(
                         "已保存并启动本地 Routine：{} (trigger={trigger:?}, enabled={}, active_bg={active})",
@@ -549,8 +651,9 @@ pub async fn handle_slash_command_async(
                     let updated = store.set_enabled(rest, enabled)?;
                     let eng = get_or_init_routine_engine(cwd, allow_write)?;
                     if enabled {
-                        eng.schedule_routine(updated.clone(), make_store_recorder_callback(store))
-                            .await?;
+                        let assets = LocalAssetStore::open_for_workspace(state.join("assets"), cwd)?;
+                        let cb = make_dispatch_callback("routine", store.clone(), assets);
+                        eng.schedule_routine(updated.clone(), cb).await?;
                     } else {
                         let _ = eng.cancel_routine(&updated.id).await;
                     }
@@ -570,7 +673,8 @@ pub async fn handle_slash_command_async(
                         .find(|r| r.id == rest)
                         .ok_or_else(|| format!("未找到 Routine：{rest}"))?;
                     let eng = get_or_init_routine_engine(cwd, allow_write)?;
-                    let cb = make_store_recorder_callback(store);
+                    let assets = LocalAssetStore::open_for_workspace(state.join("assets"), cwd)?;
+                    let cb = make_dispatch_callback("routine", store.clone(), assets);
                     let receipt = eng
                         .run_once(&spec, cwd, allow_write, move |s| cb(s))
                         .await?;
@@ -601,11 +705,22 @@ pub async fn handle_slash_command_async(
                         format!("未找到 Routine：{rest}")
                     })
                 }
+                "shutdown" => {
+                    let stopped = shutdown_workspace_routine_engine_async(cwd).await?;
+                    Ok(if stopped {
+                        "当前工作区本地 Routine 引擎已优雅关闭 (active_bg=0)。".into()
+                    } else {
+                        "当前工作区无运行中的本地 Routine 引擎。".into()
+                    })
+                }
                 other => Err(format!(
                     "未知 /routine 子命令 `{other}`（支持：list|add|enable|disable|run|remove|shutdown）"
                 )
                 .into()),
             }
+        }
+        "/hidden-bot" | "/activity" | "/library" => {
+            personal::handle(name, trimmed, cwd, &state_path, allow_write).await
         }
         "/wasm-plugin" => {
             let mut parts = trimmed.split_whitespace();
@@ -770,8 +885,8 @@ mod tests {
             );
 
             // 4. #9 + #10: Live ManagedDesktopClient wired into `/meeting note` & `/meeting barge-in`!
-            let desktopd_bin = Path::new("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd");
-            let live_client = if desktopd_bin.exists() {
+            // Portable discovery: LYON_DESKTOPD_BIN, then sibling/PATH/well-known install paths.
+            let live_client = if let Some(desktopd_bin) = lyon_desktop_client::discover_desktopd_binary() {
                 let sock_dir = base.join("sock");
                 std::fs::create_dir_all(&sock_dir).unwrap();
                 #[cfg(unix)]
@@ -780,7 +895,7 @@ mod tests {
                     std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
                 }
                 let cfg = lyon_desktop_client::DesktopClientConfig {
-                    binary_path: Some(desktopd_bin.to_path_buf()),
+                    binary_path: Some(desktopd_bin),
                     socket_path: sock_dir.join("rt_m6.sock"),
                     simulated: true,
                     ..Default::default()

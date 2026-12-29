@@ -5,6 +5,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
     let name = match name {
         "/variants" => "/effort",
         "/mcp" => "/mcps",
+        "/bots" | "/hidden-bots" => "/hidden-bot",
         other => other,
     };
     // `/effort` and `/thinking` only shape the next turn, so they stay open while a
@@ -32,12 +33,15 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             chat.switch_session(Some(new.clone()));
             Ok(crate::t!("已分叉：{new}", new = new))
         }
-        "/tree" | "/branch" | "/merge-branch" | "/rewind" | "/compile-skill" | "/actors" => {
+        "/tree" | "/branch" | "/merge-branch" | "/rewind" | "/compile-skill" | "/actors"
+        | "/run-skill" => {
             let allow_write = crate::execution_policy(settings.permissions, settings.execution).write
                 != crate::permissions::Level::Deny;
-            let is_mutating = matches!(name, "/rewind" | "/branch" | "/merge-branch" | "/actors")
-                || (name == "/compile-skill"
-                    && !matches!(arg.trim(), "" | "list"));
+            let is_mutating = matches!(
+                name,
+                "/rewind" | "/branch" | "/merge-branch" | "/actors" | "/run-skill"
+            ) || (name == "/compile-skill"
+                && !matches!(arg.trim(), "" | "list"));
             if is_mutating && !allow_write {
                 return Err(format!("当前权限或模式禁止执行写操作命令 {name}").into());
             }
@@ -54,7 +58,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 Some(store),
             )
         }
-        "/meeting" | "/routine" | "/wasm-plugin" => {
+        "/meeting" | "/routine" | "/wasm-plugin" | "/hidden-bot" | "/activity" | "/library" => {
             let allow_write = crate::execution_policy(settings.permissions, settings.execution).write
                 != crate::permissions::Level::Deny;
             if name == "/routine" && arg.trim() == "shutdown" {
@@ -89,7 +93,24 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 Ok(format!("{message} ({files} files)"))
             } else { Ok(message.into()) }
         }
-        "/memory" => rt.block_on(store.recall(arg)),
+        "/memory" => {
+            // `status|query|add|promote` are owned by the real L0-L3 personal memory store;
+            // bare `/memory <q>` keeps recalling session messages.
+            let sub = arg.split_whitespace().next().unwrap_or("");
+            if matches!(sub, "status" | "query" | "add" | "promote") {
+                let allow_write = crate::execution_policy(settings.permissions, settings.execution)
+                    .write != crate::permissions::Level::Deny;
+                return crate::p4_runtime::handle_slash_command_with_store(
+                    "/memory",
+                    arg,
+                    &settings.root,
+                    chat.id.as_deref(),
+                    allow_write,
+                    Some(store),
+                );
+            }
+            rt.block_on(store.recall(arg))
+        }
         "/remember" | "/forget" if settings.execution == Execution::Plan => {
             Err(crate::t!("plan 模式禁止修改记忆").into())
         }

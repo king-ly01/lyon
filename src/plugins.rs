@@ -703,7 +703,6 @@ fn root_fails_closed_without_absolute_profile() {
 
 
 /// Validates an out-of-proc JSON-RPC 2.0 plugin lockfile against `lyon-contracts`.
-#[allow(dead_code)]
 pub fn verify_rpc_lockfile(
     lockfile: &lyon_contracts::plugins::PluginLockfile,
 ) -> std::result::Result<(), lyon_core::plugin_runtime::PluginError> {
@@ -711,7 +710,6 @@ pub fn verify_rpc_lockfile(
 }
 
 /// Verifies SHA-256 lock integrity (TOCTOU-hardened) and spawns an out-of-proc JSON-RPC plugin.
-#[allow(dead_code)]
 pub async fn spawn_verified_rpc_plugin(
     entry: &lyon_contracts::plugins::PluginLockEntry,
     entrypoint: &Path,
@@ -719,6 +717,201 @@ pub async fn spawn_verified_rpc_plugin(
     timeout_ms: u32,
 ) -> std::result::Result<lyon_core::plugin_runtime::OutOfProcPluginHost, lyon_core::plugin_runtime::PluginError> {
     lyon_core::plugin_runtime::OutOfProcPluginHost::spawn_verified(entry, entrypoint, cmd_args, timeout_ms).await
+}
+
+/// Looks up a verified out-of-proc RPC plugin entry by name inside a contract lockfile.
+pub fn rpc_lock_entry<'a>(
+    lockfile: &'a lyon_contracts::plugins::PluginLockfile,
+    name: &str,
+) -> Option<&'a lyon_contracts::plugins::PluginLockEntry> {
+    lockfile.plugins.iter().find(|e| e.name == name)
+}
+
+/// Real verified RPC plugin invocation: lockfile validation -> SHA-256 lock verify + spawn ->
+/// `tools/call` -> graceful shutdown. Every failure is fail-closed before/inside the child.
+pub async fn invoke_verified_rpc_tool(
+    lockfile: &lyon_contracts::plugins::PluginLockfile,
+    plugin: &str,
+    entrypoint: &Path,
+    cmd_args: &[String],
+    tool: &str,
+    arguments: Value,
+    timeout_ms: u32,
+) -> std::result::Result<lyon_contracts::plugins::PluginToolInvoke, lyon_core::plugin_runtime::PluginError>
+{
+    verify_rpc_lockfile(lockfile)?;
+    let entry = rpc_lock_entry(lockfile, plugin).ok_or_else(|| {
+        lyon_core::plugin_runtime::PluginError::Lock(lyon_contracts::validate::Violation::new(
+            "plugin_not_locked",
+            format!("rpc plugin `{plugin}` is not present in the verified lockfile"),
+        ))
+    })?;
+    let host = spawn_verified_rpc_plugin(entry, entrypoint, cmd_args, timeout_ms).await?;
+    let request_id = format!("lyon-{}-{}", entry.name, now_ms());
+    let invoked = host
+        .invoke_tool(&request_id, tool, arguments, None, timeout_ms)
+        .await;
+    let closed = host.shutdown().await;
+    let invoke = invoked?;
+    closed?;
+    Ok(invoke)
+}
+
+/// Synchronous plugin-execution surface: verifies the lockfile, invokes one tool inside a real
+/// out-of-proc RPC plugin child process, and renders a compact result summary.
+pub fn run_rpc_plugin_tool(
+    lockfile_path: &Path,
+    plugin: &str,
+    entrypoint: &Path,
+    tool: &str,
+    arguments: Value,
+    timeout_ms: u32,
+) -> std::result::Result<String, String> {
+    let raw = fs::read(lockfile_path)
+        .map_err(|e| format!("cannot read rpc lockfile {}: {e}", lockfile_path.display()))?;
+    let lockfile: lyon_contracts::plugins::PluginLockfile =
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid rpc lockfile: {e}"))?;
+    verify_rpc_lockfile(&lockfile).map_err(|e| e.to_string())?;
+    let cmd_args = vec![entrypoint.to_string_lossy().into_owned()];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime init failed: {e}"))?;
+    let invoke = rt
+        .block_on(invoke_verified_rpc_tool(
+            &lockfile, plugin, entrypoint, &cmd_args, tool, arguments, timeout_ms,
+        ))
+        .map_err(|e| e.to_string())?;
+    if invoke.ok == Some(false) {
+        return Err(format!(
+            "rpc plugin `{plugin}` tool `{tool}` failed: {}",
+            invoke.error.clone().unwrap_or_else(|| "unknown error".into())
+        ));
+    }
+    Ok(format!(
+        "RPC 插件 `{plugin}` 工具 `{tool}` 执行完成 (request_id={}): {}",
+        invoke.request_id,
+        invoke
+            .result
+            .unwrap_or(Value::Null)
+            .to_string()
+            .chars()
+            .take(400)
+            .collect::<String>()
+    ))
+}
+
+#[cfg(test)]
+mod rpc_plugin_tests {
+    use super::*;
+
+    const ECHO_PLUGIN: &str = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    method, rid = m.get("method"), m.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{
+            "protocol_version":1,"plugin_pid":1,"host_pid":m["params"]["host_pid"],
+            "manifest":{"name":"lyon-rpc-test","version":"1.0.0","runtime":"jsonrpc_stdio",
+                "capabilities":[{"kind":"register_tool","tool_name":"echo_tool","tool_description":"echo"}]}
+        }}), flush=True)
+    elif method == "tools/call":
+        p = m["params"]
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{
+            "request_id":p["request_id"],"tool_name":p["tool_name"],"arguments":p["arguments"],
+            "ok":True,"result":{"echo":p["arguments"]}
+        }}), flush=True)
+    elif method == "shutdown":
+        break
+"#;
+
+    #[test]
+    fn verified_rpc_plugin_invocation_is_real_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("lyon_rpc_plugin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("echo_plugin.py");
+        fs::write(&script, ECHO_PLUGIN).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let entry = lyon_core::plugin_runtime::pin_entry(
+            "lyon-rpc-test",
+            "1.0.0",
+            &"b".repeat(40),
+            lyon_contracts::plugins::PluginRuntime::JsonrpcStdio,
+            &[],
+            &script,
+        )
+        .unwrap();
+        let lock_path = dir.join("rpc_plugins.lock.json");
+        let lock = lyon_contracts::plugins::PluginLockfile {
+            lockfile_version: 1,
+            plugins: vec![entry.clone()],
+        };
+        fs::write(&lock_path, serde_json::to_vec(&lock).unwrap()).unwrap();
+        verify_rpc_lockfile(&lock).unwrap();
+
+        // Real verified spawn + JSON-RPC tools/call round-trip.
+        let out = run_rpc_plugin_tool(
+            &lock_path,
+            "lyon-rpc-test",
+            &script,
+            "echo_tool",
+            json!({ "msg": "hello-rpc" }),
+            5_000,
+        )
+        .unwrap();
+        assert!(out.contains("执行完成") && out.contains("hello-rpc"), "{out}");
+
+        // Tampered SHA-256 in the lockfile fails closed BEFORE any spawn.
+        let mut tampered = lock.clone();
+        tampered.plugins[0].sha256 = "0".repeat(64);
+        let err = run_rpc_plugin_tool(
+            &dir.join("tampered.lock.json"),
+            "lyon-rpc-test",
+            &script,
+            "echo_tool",
+            json!({}),
+            5_000,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot read rpc lockfile"),
+            "expected missing-lockfile error, got {err}"
+        );
+        fs::write(dir.join("tampered.lock.json"), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let err = run_rpc_plugin_tool(
+            &dir.join("tampered.lock.json"),
+            "lyon-rpc-test",
+            &script,
+            "echo_tool",
+            json!({}),
+            5_000,
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("sha256 mismatch"), "{err}");
+        assert!(
+            run_rpc_plugin_tool(
+                &lock_path,
+                "absent-plugin",
+                &script,
+                "echo_tool",
+                json!({}),
+                5_000
+            )
+            .unwrap_err()
+            .contains("not present"),
+            "unknown plugin name must fail closed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

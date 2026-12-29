@@ -277,6 +277,14 @@ impl LocalSkillStore {
             }
         }
 
+        // Archive the version being replaced BEFORE the atomic swap so every CAS patch
+        // (e.g. a self-healed selector) stays rollbackable.
+        if let Some(prev) = expected_prev_version
+            && dest.exists()
+        {
+            self.archive_current(&skill.skill_id, prev)?;
+        }
+
         let bytes = serde_json::to_vec_pretty(skill)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let seq = SKILL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -305,6 +313,69 @@ impl LocalSkillStore {
         }
         sync_dir(&self.root)?;
         Ok(())
+    }
+
+    fn versions_dir(&self, skill_id: &str) -> io::Result<PathBuf> {
+        self.skill_path(skill_id)?;
+        Ok(self.root.join("versions").join(skill_id))
+    }
+
+    fn archive_current(&self, skill_id: &str, ver: u32) -> io::Result<()> {
+        let dir = self.versions_dir(skill_id)?;
+        std::fs::create_dir_all(&dir)?;
+        let archived = dir.join(format!("v{ver}.json"));
+        if !archived.exists() {
+            std::fs::copy(self.skill_path(skill_id)?, &archived)?;
+            sync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// Superseded (archived) versions of `skill_id`, ascending. Every CAS update archives the
+    /// version it replaces, so self-healed selector patches are always rollbackable.
+    pub fn list_versions(&self, skill_id: &str) -> io::Result<Vec<u32>> {
+        let dir = self.versions_dir(skill_id)?;
+        let mut out = Vec::new();
+        if !dir.exists() {
+            return Ok(out);
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix('v').and_then(|s| s.strip_suffix(".json")) else {
+                continue;
+            };
+            if let Ok(v) = rest.parse::<u32>() {
+                out.push(v);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Restores the most recently archived version of `skill_id` as a NEW version via CAS
+    /// (history-preserving rollback: the current version is archived first, never destroyed).
+    pub fn rollback(&self, skill_id: &str) -> io::Result<CompiledSkill> {
+        let current = self.load(skill_id)?;
+        let cur_ver = current.version.unwrap_or(1);
+        let latest = self
+            .list_versions(skill_id)?
+            .pop()
+            .filter(|v| *v < cur_ver)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("skill {skill_id} has no archived version to roll back to"),
+                )
+            })?;
+        let archived: CompiledSkill = serde_json::from_slice(&std::fs::read(
+            self.versions_dir(skill_id)?.join(format!("v{latest}.json")),
+        )?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut restored = archived;
+        restored.version = Some(cur_ver.saturating_add(1));
+        self.save_cas(&restored, Some(cur_ver))?;
+        self.load(skill_id)
     }
 
     pub fn save(&self, skill: &CompiledSkill) -> io::Result<()> {

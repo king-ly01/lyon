@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lyon_desktop_client::ManagedDesktopClient;
 
-const DISABLED: &str = "Phase 5 运行时（p5/memory）未编译进当前构建，请使用 --features p5,memory 重新编译。";
+const DISABLED: &str = "Phase 5 运行时（p5/memory）未编译进当前构建（/meeting /routine /hidden-bot /activity /library /wasm-plugin），请使用 --features p5,memory 重新编译。";
 
 pub async fn shutdown_workspace_routine_engine_async(_cwd: &Path) -> io::Result<bool> {
     Ok(false)
