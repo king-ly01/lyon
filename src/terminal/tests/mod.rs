@@ -1065,6 +1065,7 @@ fn menu_keeps_core_order_and_registers_every_extra_after_quit() {
             "/skills",
             "/voice",
             "/desktop",
+            "/live",
             "/mcps",
             "/mcp",
             "/verbose",
@@ -2066,7 +2067,7 @@ fn menu_lists_custom_commands_after_the_builtins_and_completes_them() {
     s.insert("/");
     let rows = s.entries();
     let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-    assert_eq!(count, 75);
+    assert_eq!(count, 76);
     assert_eq!(rows.len(), count + 2);
     assert!(rows[1].1.contains("/quit, /q"));
     assert_eq!(

@@ -104,8 +104,32 @@ pub(crate) fn render_tail(resp: &lyon_contracts::codeintel::RepoMapResponse) -> 
 /// Builds the RepoMap tail for `workspace_root`, or `None` when nothing should be attached:
 /// injection disabled, no workspace, budget too small, no source files, or the cold index
 /// missed the turn deadline.
+fn is_code_repository(root: &Path) -> bool {
+    if let Some(v) = std::env::var_os("LYON_REPOMAP_AUTO") {
+        let lower = v.to_string_lossy().trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "on" | "yes" | "force") {
+            return true;
+        }
+    }
+    const MARKERS: &[&str] = &[
+        ".git",
+        "Cargo.toml",
+        "go.mod",
+        "package.json",
+        "pyproject.toml",
+        "Makefile",
+        "CMakeLists.txt",
+        "pom.xml",
+        "build.gradle",
+    ];
+    MARKERS.iter().any(|m| root.join(m).exists())
+}
+
 pub(crate) async fn tail_for(workspace_root: Option<&Path>, prompt: &str, compact_limit: usize) -> Option<String> {
     let root = workspace_root?;
+    if !is_code_repository(root) {
+        return None;
+    }
     let budget = tail_budget(compact_limit)?;
     let focus = focus_from_prompt(root, prompt);
     let root = root.to_path_buf();
@@ -117,7 +141,8 @@ pub(crate) async fn tail_for(workspace_root: Option<&Path>, prompt: &str, compac
     // the incremental cache so the next turn gets it.
     let resp = tokio::time::timeout(COLD_BUILD_DEADLINE, build).await.ok()?.ok()??;
     let has_files = resp.files.as_deref().is_some_and(|files| !files.is_empty());
-    (has_files && resp.token_count > 0 && !resp.map_text.trim().is_empty()).then(|| render_tail(&resp))
+    let has_symbols = resp.map_text.lines().any(|line| line.starts_with("  "));
+    (has_files && has_symbols && resp.token_count > 0 && !resp.map_text.trim().is_empty()).then(|| render_tail(&resp))
 }
 
 /// Appends `tail` to the model-facing `content` (string or parts array); `stored` — the
@@ -172,6 +197,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("README.md"), "# not source\n").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"seeded\"\nversion = \"0.1.0\"\n").unwrap();
         dir
     }
 
