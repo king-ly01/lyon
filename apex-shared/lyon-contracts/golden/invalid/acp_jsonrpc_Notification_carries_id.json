@@ -1,0 +1,10 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_notification_id",
+  "payload": {
+    "id": "req-9",
+    "jsonrpc": "2.0",
+    "method": "session/stream"
+  },
+  "type": "Notification"
+}

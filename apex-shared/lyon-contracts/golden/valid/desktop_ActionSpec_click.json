@@ -1,0 +1,16 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "point": {
+      "button": "left",
+      "x": 140,
+      "y": 82
+    },
+    "primitive": "click",
+    "ref_id": "@s1:e11",
+    "snapshot_id": "snap_1042",
+    "stealth_tier": "S1_semantic",
+    "surface_id": "s1"
+  },
+  "type": "ActionSpec"
+}

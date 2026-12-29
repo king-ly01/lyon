@@ -55,6 +55,25 @@ impl DeliveryMode {
             Self::All => "all",
         }
     }
+
+    /// Canonical `lyon-contracts` wire token (`one-at-a-time` | `all`).
+    pub fn as_contract_str(self) -> &'static str {
+        self.to_contract().as_str()
+    }
+
+    pub fn to_contract(self) -> lyon_contracts::steering::DeliveryMode {
+        match self {
+            Self::OneAtATime => lyon_contracts::steering::DeliveryMode::OneAtATime,
+            Self::All => lyon_contracts::steering::DeliveryMode::All,
+        }
+    }
+
+    pub fn from_contract(mode: lyon_contracts::steering::DeliveryMode) -> Self {
+        match mode {
+            lyon_contracts::steering::DeliveryMode::OneAtATime => Self::OneAtATime,
+            lyon_contracts::steering::DeliveryMode::All => Self::All,
+        }
+    }
 }
 
 /// Priority ordering for steering items:
@@ -65,6 +84,26 @@ pub enum SteeringPriority {
     LoopSteer = 2,
     ApprovalOrQuestion = 3,
     UserSteer = 4,
+}
+
+impl SteeringPriority {
+    pub fn to_contract(self) -> lyon_contracts::steering::SteeringPriority {
+        match self {
+            Self::FollowUp => lyon_contracts::steering::SteeringPriority::FollowUp,
+            Self::LoopSteer => lyon_contracts::steering::SteeringPriority::LoopSteer,
+            Self::ApprovalOrQuestion => lyon_contracts::steering::SteeringPriority::ApprovalOrQuestion,
+            Self::UserSteer => lyon_contracts::steering::SteeringPriority::UserSteer,
+        }
+    }
+
+    pub fn from_contract(p: lyon_contracts::steering::SteeringPriority) -> Self {
+        match p {
+            lyon_contracts::steering::SteeringPriority::FollowUp => Self::FollowUp,
+            lyon_contracts::steering::SteeringPriority::LoopSteer => Self::LoopSteer,
+            lyon_contracts::steering::SteeringPriority::ApprovalOrQuestion => Self::ApprovalOrQuestion,
+            lyon_contracts::steering::SteeringPriority::UserSteer => Self::UserSteer,
+        }
+    }
 }
 
 /// Origin of a steering item for auditing and UI display.
@@ -87,6 +126,28 @@ impl SteeringSource {
             Self::System => "system",
         }
     }
+
+    pub fn to_contract(self) -> lyon_contracts::steering::SteeringSource {
+        match self {
+            Self::Terminal => lyon_contracts::steering::SteeringSource::Terminal,
+            Self::Voice => lyon_contracts::steering::SteeringSource::Voice,
+            Self::Broker => lyon_contracts::steering::SteeringSource::Broker,
+            Self::Subagent => lyon_contracts::steering::SteeringSource::Subagent,
+            Self::System => lyon_contracts::steering::SteeringSource::System,
+        }
+    }
+
+    pub fn from_contract(s: lyon_contracts::steering::SteeringSource) -> Self {
+        match s {
+            lyon_contracts::steering::SteeringSource::Terminal => Self::Terminal,
+            lyon_contracts::steering::SteeringSource::Voice => Self::Voice,
+            lyon_contracts::steering::SteeringSource::Broker
+            | lyon_contracts::steering::SteeringSource::Sharing
+            | lyon_contracts::steering::SteeringSource::Acp => Self::Broker,
+            lyon_contracts::steering::SteeringSource::Subagent => Self::Subagent,
+            lyon_contracts::steering::SteeringSource::System => Self::System,
+        }
+    }
 }
 
 /// A single queued steering instruction.
@@ -97,6 +158,25 @@ pub struct SteeringItem {
     pub priority: SteeringPriority,
     pub source: SteeringSource,
     pub created_at: Instant,
+    pub created_at_ms: u64,
+    pub seq: u64,
+}
+
+impl SteeringItem {
+    pub fn to_contract(
+        &self,
+        checkpoint: Option<lyon_contracts::steering::SteeringCheckpoint>,
+    ) -> lyon_contracts::steering::SteeringItem {
+        lyon_contracts::steering::SteeringItem {
+            id: self.id,
+            text: self.text.clone(),
+            priority: self.priority.to_contract(),
+            source: self.source.to_contract(),
+            created_at_ms: Some(self.created_at_ms),
+            seq: Some(self.seq),
+            checkpoint,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -193,6 +273,8 @@ impl SteeringChannel {
                 priority,
                 source,
                 created_at: Instant::now(),
+                created_at_ms: crate::log::now_ms(),
+                seq: id,
             };
             guard.items.push(item.clone());
             SteeringInner::sort_items(&mut guard.items);
@@ -444,7 +526,7 @@ pub fn skipped_tool_result(tool_call_id: &str) -> Value {
     json!({
         "role": "tool",
         "tool_call_id": tool_call_id,
-        "content": "Skipped due to user steering message; not executed and not a tool failure. Follow the user's latest steering instruction."
+        "content": "[skipped] Skipped due to user steering message; not executed and not a tool failure. Follow the user's latest steering instruction."
     })
 }
 
@@ -460,6 +542,13 @@ pub fn steering_user_message(items: &[SteeringItem]) -> Value {
 }
 
 /// Joins one or more steering items into the message text sent to the model and UI event.
+pub fn to_contract_items(
+    items: &[SteeringItem],
+    checkpoint: lyon_contracts::steering::SteeringCheckpoint,
+) -> Vec<lyon_contracts::steering::SteeringItem> {
+    items.iter().map(|i| i.to_contract(Some(checkpoint))).collect()
+}
+
 pub fn steering_summary_text(items: &[SteeringItem]) -> String {
     items
         .iter()
@@ -792,5 +881,86 @@ mod tests {
             vec!["a", "b"]
         );
         assert_eq!(ch2.push_steer("c", SteeringSource::Terminal), Err(STEER_CLOSED_ERR));
+    }
+
+    #[test]
+    fn p0_contracts_golden_steering_fixtures_exact_manifest_pass_and_reject() {
+        use lyon_contracts::{validate_envelope, ContractEnvelope};
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let golden_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("apex-shared/lyon-contracts/golden");
+        assert!(golden_root.is_dir(), "missing shared golden dir: {}", golden_root.display());
+
+        let expected_valid: BTreeSet<&str> = [
+            "steering_SkippedToolResult_marker.json",
+            "steering_SteerHttpRequest_all.json",
+            "steering_SteerHttpResponse_accepted200.json",
+            "steering_SteerHttpResponse_legacy404.json",
+            "steering_SteeredEvent_cp2.json",
+            "steering_SteeringItem_loop.json",
+            "steering_SteeringItem_terminal.json",
+            "steering_SteeringUserMessage_stripped.json",
+        ]
+        .into_iter()
+        .collect();
+
+        let expected_invalid: BTreeSet<&str> = [
+            "steering_SkippedToolResult_empty_call_id.json",
+            "steering_SkippedToolResult_no_marker.json",
+            "steering_SteerHttpResponse_404_no_fallback.json",
+            "steering_SteerHttpResponse_accepted_with_error.json",
+            "steering_SteeredEvent_priority_order.json",
+            "steering_SteeredEvent_queue_overflow.json",
+            "steering_SteeringItem_missing_text.json",
+            "steering_SteeringItem_unknown_source.json",
+            "steering_SteeringUserMessage_not_stripped.json",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut actual_valid = BTreeSet::new();
+        for entry in std::fs::read_dir(golden_root.join("valid")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("steering_") || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let env: ContractEnvelope = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("valid fixture {}: {e}", path.display()));
+            validate_envelope(&env)
+                .unwrap_or_else(|e| panic!("valid fixture {} failed: {e}", path.display()));
+            actual_valid.insert(name);
+        }
+        let actual_valid_refs: BTreeSet<&str> = actual_valid.iter().map(String::as_str).collect();
+        for req in &expected_valid {
+            assert!(actual_valid_refs.contains(req), "missing required valid golden fixture: {req}");
+        }
+        assert_eq!(actual_valid_refs, expected_valid, "valid steering fixture manifest drifted");
+
+        let mut actual_invalid = BTreeSet::new();
+        for entry in std::fs::read_dir(golden_root.join("invalid")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("steering_") || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            if let Ok(env) = serde_json::from_str::<ContractEnvelope>(&raw) {
+                assert!(
+                    validate_envelope(&env).is_err(),
+                    "invalid fixture {} unexpectedly validated",
+                    path.display()
+                );
+            }
+            actual_invalid.insert(name);
+        }
+        let actual_invalid_refs: BTreeSet<&str> = actual_invalid.iter().map(String::as_str).collect();
+        for req in &expected_invalid {
+            assert!(actual_invalid_refs.contains(req), "missing required invalid golden fixture: {req}");
+        }
+        assert_eq!(actual_invalid_refs, expected_invalid, "invalid steering fixture manifest drifted");
     }
 }

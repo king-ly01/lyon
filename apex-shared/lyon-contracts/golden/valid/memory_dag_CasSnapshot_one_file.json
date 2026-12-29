@@ -1,0 +1,17 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "created_at_ms": 1767225600000,
+    "files": [
+      {
+        "deleted": false,
+        "path": "src/lib.rs",
+        "sha256": "b1a35a68f14e696205874893c07fd24fdb88882b47c23cc0e0c80a30c7d53759",
+        "size": 2048
+      }
+    ],
+    "root_uri": "file:///home/linyang/proj",
+    "snapshot_ref": "947c6182d7ddd25461e8d808db02827cf91a9458908fd791902e478a2458af97"
+  },
+  "type": "CasSnapshot"
+}

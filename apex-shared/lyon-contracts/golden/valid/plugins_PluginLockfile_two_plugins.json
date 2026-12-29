@@ -1,0 +1,32 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "lockfile_version": 1,
+    "plugins": [
+      {
+        "git_commit": "27fe3d4b83b63f1064f599b30dd83e9e0041ea87",
+        "name": "lyon-code-graph",
+        "permissions": [
+          "fs_read",
+          "net"
+        ],
+        "runtime": "jsonrpc_stdio",
+        "sha256": "d888b851ed5da7d596b583aa2f99bc6ded0d486de9c9f2bca18e28b87da67d20",
+        "source_url": "https://git.lyon.local/plugins/code-graph",
+        "version": "1.4.2"
+      },
+      {
+        "git_commit": "13403a075cf2561d29a0b4222b3f677a7244ad21",
+        "name": "meeting-bridge",
+        "permissions": [
+          "ui",
+          "net"
+        ],
+        "runtime": "wasm",
+        "sha256": "adc4c2844ea8e300c720036a148900972c8c51658defa6fac9819fd8bdd64b0f",
+        "version": "0.9.0"
+      }
+    ]
+  },
+  "type": "PluginLockfile"
+}

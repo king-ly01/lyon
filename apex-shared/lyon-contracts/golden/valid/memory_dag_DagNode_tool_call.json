@@ -1,0 +1,17 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "branch_id": "b_main",
+    "children": [
+      "n_ef34gh"
+    ],
+    "content": "code_search(query)",
+    "depth": 1,
+    "node_id": "n_ab12cd",
+    "parent_id": "n_root01",
+    "role": "tool_call",
+    "snapshot_ref": "110310592d59abbd52119448f04f4327db295fbb7baf8993b8ecef9bab635f04",
+    "token_count": 34
+  },
+  "type": "DagNode"
+}

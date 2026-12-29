@@ -105,7 +105,7 @@ pub const LOOPBACK: &str = "127.0.0.1";
 /// `BCryptGenRandom` on Windows); no userspace hash or clock/pid mixing is
 /// involved. `None` when the OS source is unavailable, so a caller refuses the
 /// connection instead of falling back to predictable bytes.
-fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+pub(crate) fn random_bytes<const N: usize>() -> Option<[u8; N]> {
     let mut out = [0u8; N];
     #[cfg(unix)]
     {
@@ -251,11 +251,6 @@ pub(crate) fn daemon_log_path_for_test() -> Result<PathBuf> {
     daemon_log_path()
 }
 
-/// Test accessor for the OS random source.
-#[cfg(test)]
-pub(crate) fn random_bytes_for_test<const N: usize>() -> Option<[u8; N]> {
-    random_bytes::<N>()
-}
 /// base64 of SHA-1(`key` + the magic GUID).
 pub fn expected_ws_accept(key: &str) -> String {
     const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -369,7 +364,16 @@ fn build_ws_server_command(
     model_dir: &Path,
     lang: &str,
 ) -> Result<Command> {
-    let mut cmd = Command::new(bin);
+    let bin = voice::sherpa_launch::resolve_native_path(bin)?;
+    let lib = voice::sherpa_launch::resolve_native_path(lib)?;
+    let model_dir = voice::sherpa_launch::resolve_native_path(model_dir)?;
+    let mut cmd = Command::new(&bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if lib.is_dir() {
         #[cfg(target_os = "linux")]
         {
@@ -393,11 +397,13 @@ fn build_ws_server_command(
         }
         #[cfg(windows)]
         {
-            let existing = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{existing}", lib.display()));
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            let mut joined = lib.as_os_str().to_os_string();
+            if !existing.is_empty() {
+                joined.push(";");
+                joined.push(existing);
+            }
+            cmd.env("PATH", joined);
         }
     }
 
@@ -411,16 +417,26 @@ fn build_ws_server_command(
         .arg(format!("--log-file={null_log}"));
 
     let model_file =
-        voice::sense_voice_model_file(model_dir).ok_or("未找到 SenseVoice 模型文件")?;
+        voice::sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?;
     let tokens_file =
-        voice::sense_voice_tokens_file(model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
+        voice::sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
     let sv_lang = match lang {
         "zh" | "en" | "ja" | "ko" | "yue" => lang,
         _ => "auto",
     };
-    cmd.arg(format!("--sense-voice-model={}", model_file.display()))
-        .arg(format!("--tokens={}", tokens_file.display()))
-        .arg(format!("--sense-voice-language={sv_lang}"))
+    #[cfg(windows)]
+    {
+        let plan = voice::sherpa_launch::plan_sherpa_launch(&[&model_file, &tokens_file], &[])?;
+        cmd.current_dir(&plan.cwd)
+            .arg(format!("--sense-voice-model={}", plan.relative[0]))
+            .arg(format!("--tokens={}", plan.relative[1]));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(format!("--sense-voice-model={}", model_file.display()))
+            .arg(format!("--tokens={}", tokens_file.display()));
+    }
+    cmd.arg(format!("--sense-voice-language={sv_lang}"))
         .arg("--sense-voice-use-itn=true");
     Ok(cmd)
 }
@@ -1150,6 +1166,11 @@ pub fn stop_speaking() {
         let _ = child.wait();
         record_tts_stop_now();
     }
+    // `spd-say -w` hands the text to speech-dispatcherd, which keeps talking
+    // after the client dies; `-C` is what actually silences it.
+    if let Some(cancel) = crate::voice::tts::tts_cancel_command() {
+        let _ = std::process::Command::new(cancel.program).args(cancel.args).status();
+    }
 }
 
 pub fn is_speaking() -> bool {
@@ -1176,24 +1197,24 @@ pub fn speak_async(text: &str) {
     stop_speaking();
 
     #[cfg(target_os = "macos")]
-    let child = Command::new("say")
-        .arg(&summary)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
+    let child = {
+        let (program, args) = macos_say_command(&summary);
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    };
 
     #[cfg(windows)]
     let child = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = summary.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; $s.Speak('{escaped}')"
-        );
         Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &windows_speak_script()])
+            .env("LYON_TTS_TEXT", &summary)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1203,26 +1224,39 @@ pub fn speak_async(text: &str) {
     };
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let child = {
-        let try_bin = |bin: &str, args: &[&str]| {
-            Command::new(bin)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
-        };
-        try_bin("spd-say", &[&summary])
-            .or_else(|| try_bin("espeak-ng", &[&summary]))
-            .or_else(|| try_bin("espeak", &[&summary]))
-    };
+    let child = crate::voice::tts::tts_command_for(&summary).and_then(|cmd| {
+        Command::new(cmd.program)
+            .args(cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    });
 
     if let Some(c) = child
         && let Ok(mut guard) = speaker_slot().lock()
     {
         *guard = Some(c);
     }
+}
+
+/// `say -- <text>`: the text follows `--`, so a reply that begins with `-v` or
+/// `-f` is read aloud rather than taken as a voice or file option.
+#[cfg(any(target_os = "macos", test))]
+fn macos_say_command(text: &str) -> (&'static str, Vec<std::ffi::OsString>) {
+    (
+        "say",
+        vec![std::ffi::OsString::from("--"), std::ffi::OsString::from(text)],
+    )
+}
+
+/// The Windows speech script. The spoken text never appears in the statement: it
+/// travels in `LYON_TTS_TEXT`, so an apostrophe, a quote or `$` in the reply
+/// cannot terminate the PowerShell string or expand a variable.
+#[cfg(any(windows, test))]
+fn windows_speak_script() -> &'static str {
+    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 1; $s.Speak($env:LYON_TTS_TEXT)"
 }
 
 #[cfg(test)]
@@ -1537,11 +1571,141 @@ mod tests {
             args.iter().any(|a| a.starts_with("--tokens=") && a.ends_with("tokens.txt")),
             "{args:?}"
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                cmd.get_current_dir(),
+                Some(dir.as_path()),
+                "resident server runs in the model directory"
+            );
+            assert!(
+                args.contains(&"--sense-voice-model=model.int8.onnx".to_owned()),
+                "Windows-safe relative model argument: {args:?}"
+            );
+            assert!(
+                args.contains(&"--tokens=tokens.txt".to_owned()),
+                "Windows-safe relative tokens argument: {args:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                cmd.get_current_dir(),
+                None,
+                "Unix keeps the caller working directory and passes resolved paths"
+            );
+            assert!(args.contains(&format!(
+                "--sense-voice-model={}",
+                dir.join("model.int8.onnx").display()
+            )));
+            assert!(args.contains(&format!("--tokens={}", dir.join("tokens.txt").display())));
+        }
         assert!(args.contains(&"--sense-voice-language=zh".to_owned()), "{args:?}");
         assert!(args.contains(&"--sense-voice-use-itn=true".to_owned()), "{args:?}");
         assert!(
             !args.iter().any(|a| a.contains("whisper")),
             "daemon must never spawn whisper flags: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_server_command_keeps_unicode_cwd_native_and_args_ascii() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-ws-cmd-{}-张三 with space",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.int8.onnx"), b"fake-int8").unwrap();
+        std::fs::write(dir.join("tokens.txt"), b"fake-tokens").unwrap();
+        let cmd = build_ws_server_command(
+            Path::new("/usr/local/bin/sherpa-onnx-offline-websocket-server"),
+            Path::new("/nonexistent/lib"),
+            18422,
+            3,
+            &dir,
+            "en",
+        )
+        .expect("unicode model dir command builds");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        #[cfg(windows)]
+        {
+            assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+            assert!(args.contains(&"--sense-voice-model=model.int8.onnx".to_owned()));
+            assert!(args.contains(&"--tokens=tokens.txt".to_owned()));
+            assert!(args.iter().all(|arg| arg.is_ascii()), "model/tokens args stay ASCII: {args:?}");
+            assert!(!args.iter().any(|arg| arg.contains("张三")));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cmd.get_current_dir(), None);
+            assert!(args.contains(&format!(
+                "--sense-voice-model={}",
+                dir.join("model.int8.onnx").display()
+            )));
+            assert!(args.contains(&format!("--tokens={}", dir.join("tokens.txt").display())));
+        }
+        assert!(args.contains(&"--port=18422".to_owned()));
+        assert!(
+            args.iter().all(|arg| !arg.starts_with("--address")),
+            "v2.0.4 still rejects --address: {args:?}"
+        );
+        assert!(cmd.get_args().any(|arg| arg.to_string_lossy().ends_with("model.int8.onnx")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ws_server_command_preserves_unix_symlink_parent_component() {
+        let dir = std::env::temp_dir().join(format!("lyon-ws-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let actual = dir.join("actual");
+        let selected = dir.join("selected");
+        std::fs::create_dir_all(actual.join("deep")).unwrap();
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::write(actual.join("model.int8.onnx"), b"validated").unwrap();
+        std::fs::write(actual.join("tokens.txt"), b"validated-tokens").unwrap();
+        std::fs::write(selected.join("model.int8.onnx"), b"shadow").unwrap();
+        std::fs::write(selected.join("tokens.txt"), b"shadow-tokens").unwrap();
+        std::os::unix::fs::symlink(actual.join("deep"), selected.join("link")).unwrap();
+
+        let model_dir = selected.join("link").join("..");
+        let cmd = build_ws_server_command(
+            Path::new("/usr/local/bin/sherpa-onnx-offline-websocket-server"),
+            Path::new("/nonexistent/lib"),
+            18423,
+            2,
+            &model_dir,
+            "zh",
+        )
+        .expect("symlink model directory command builds");
+        assert_eq!(cmd.get_current_dir(), None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let expected_model = format!(
+            "--sense-voice-model={}",
+            model_dir.join("model.int8.onnx").display()
+        );
+        let expected_tokens = format!("--tokens={}", model_dir.join("tokens.txt").display());
+        assert!(args.contains(&expected_model), "{args:?}");
+        assert!(args.contains(&expected_tokens), "{args:?}");
+        assert!(
+            expected_model.contains("link/.."),
+            "path must remain un-collapsed across the symlink: {expected_model}"
+        );
+        let collapsed = format!(
+            "--sense-voice-model={}",
+            selected.join("model.int8.onnx").display()
+        );
+        assert!(
+            !args.contains(&collapsed),
+            "lexically collapsed shadow model must not be used: {args:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1875,6 +2039,38 @@ mod tests {
                 running = our_daemon_running(pid, &exe);
             }
             assert!(!running, "daemon {pid} survived its parent's abnormal exit");
+        }
+    }
+
+    /// The spoken text is passed as data on every platform: `--` for `say` and the
+    /// Linux synthesizers, an environment variable for PowerShell. Nothing a reply
+    /// can contain is ever interpolated into a statement the tool parses.
+    #[test]
+    fn speak_passes_text_as_data_never_as_syntax() {
+        let (program, args) = macos_say_command("-v zarvox 不是选项");
+        assert_eq!(program, "say");
+        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--".to_owned(), "-v zarvox 不是选项".to_owned()]);
+
+        let script = windows_speak_script();
+        assert!(script.contains("$s.Speak($env:LYON_TTS_TEXT)"), "{script}");
+        assert!(!script.contains(".Speak('"), "{script}");
+        assert!(script.is_ascii(), "PowerShell 5.1 decodes non-ASCII consoles unreliably");
+
+        // Linux: the shared `tts_args_for` is what the daemon spawns.
+        for program in ["spd-say", "espeak-ng", "espeak"] {
+            let args = crate::voice::tts::tts_args_for(program, "--force 已完成 $(rm -rf /)");
+            let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let text = args.last().unwrap();
+            assert_eq!(args[args.len() - 2], "--", "{program}: {args:?}");
+            assert!(!text.starts_with('-'), "{program}: {text}");
+            assert!(!text.contains("$("), "{program}: {text}");
+            assert!(text.contains("已完成"), "{program}: {text}");
+            match program {
+                "spd-say" => assert_eq!(args[0], "-w"),
+                "espeak-ng" | "espeak" => assert_eq!(&args[..2], ["-v", "zh"]),
+                _ => unreachable!(),
+            }
         }
     }
 }

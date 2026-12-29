@@ -1,0 +1,13 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "arguments": {
+      "query": "build_graph"
+    },
+    "error": "plugin crashed",
+    "ok": false,
+    "request_id": "req_89",
+    "tool_name": "code_graph_query"
+  },
+  "type": "PluginToolInvoke"
+}

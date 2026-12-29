@@ -1,0 +1,15 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "input": {
+      "primitive": "click"
+    },
+    "on_fail": "fallback",
+    "step_id": "s2",
+    "tool": "desktop_action",
+    "verify": {
+      "kind": "node_exists"
+    }
+  },
+  "type": "SkillStep"
+}

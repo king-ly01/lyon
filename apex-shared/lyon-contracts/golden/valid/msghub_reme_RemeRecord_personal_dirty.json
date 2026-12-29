@@ -1,0 +1,14 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "confidence": 1.0,
+    "content": "prefer local checkouts",
+    "dirty": true,
+    "record_id": "reme_2",
+    "scope": "personal",
+    "source_files": [
+      "docs/notes.md"
+    ]
+  },
+  "type": "RemeRecord"
+}

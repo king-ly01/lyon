@@ -464,7 +464,7 @@ impl<'a> State<'a> {
         self.usage.merge(usage, ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]);
     }
 
-    fn usage(&self) -> super::Usage {
+    pub(super) fn usage(&self) -> super::Usage {
         let [input, completion, created, cached] = self.usage.values();
         let prompt = input.saturating_add(created).saturating_add(cached);
         super::Usage { prompt, completion, cached, total: 0, reasoning: 0 }

@@ -1,0 +1,11 @@
+{
+  "contract": "memory_dag",
+  "expected_error": "memory_merge_same_head",
+  "payload": {
+    "source_branch_id": "b_alt",
+    "source_head": "n_ab12cd",
+    "strategy": "union",
+    "target_node": "n_ab12cd"
+  },
+  "type": "MergeBranchRequest"
+}

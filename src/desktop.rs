@@ -53,44 +53,115 @@ impl DesktopCancel {
         }
     }
 
+    /// Starts `command` in a process group of its own, so a cancel or a timeout takes
+    /// down the whole tree (a shell and what it spawned), never only the direct child.
+    /// The group is created by the parent before `exec`, through the standard library,
+    /// so a failure is reported by `spawn` instead of being ignored and leaving the
+    /// helper inside Lyon's own group.
     fn spawn_guarded(&self, command: &mut Command) -> Result<Option<std::process::Child>> {
         if self.is_cancelled() {
             return Ok(None);
         }
-        let mut child = command.spawn()?;
-        if self.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
+        let child = command.spawn()?;
         Ok(Some(child))
+    }
+
+    /// Ends the whole tree `child` leads, then reaps the child. The child must not
+    /// have been reaped yet: a zombie keeps its id reserved, so the group signalled
+    /// here is exactly the one `spawn_guarded` created and never a recycled id.
+    fn kill_child(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            // Negative pid signals the process group created in `spawn_guarded`.
+            // SAFETY: plain signal(2) on the group we own; the child has not been
+            // reaped yet, so the pid is still ours.
+            unsafe {
+                let _ = libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+
+    /// Whether `child` has exited, without reaping it: on Unix `waitid(WNOWAIT |
+    /// WNOHANG)` is used so the child stays a zombie and its id — the name of its
+    /// process group — cannot be reused while the pipes are still being drained.
+    fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            // SAFETY: waitid only writes into `info`; WNOWAIT leaves the child unreaped
+            // and WNOHANG makes the question non-blocking.
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let rc = libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                );
+                if rc == 0 {
+                    #[cfg(target_os = "linux")]
+                    let pid = info.si_pid();
+                    #[cfg(not(target_os = "linux"))]
+                    let pid = info.si_pid;
+                    return Ok(pid != 0);
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(child.try_wait()?.is_some())
+        }
     }
 
     fn wait_child(
         &self,
         mut child: std::process::Child,
-    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+    ) -> Result<Option<std::process::ExitStatus>> {
+        let deadline = Instant::now() + subprocess_timeout();
         loop {
             if self.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
+                Self::kill_child(&mut child);
                 return Ok(None);
             }
-            if let Some(status) = child.try_wait()? {
-                return Ok(Some(status));
+            match Self::exited(&mut child) {
+                Ok(true) => return child.wait().map(Some).map_err(Into::into),
+                Ok(false) => {}
+                Err(err) => {
+                    Self::kill_child(&mut child);
+                    return Err(err.into());
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            if Instant::now() >= deadline {
+                Self::kill_child(&mut child);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "desktop helper timed out",
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
-    fn run_status(
-        &self,
-        command: &mut Command,
-    ) -> Result<Option<std::process::ExitStatus>> {
+    fn run_status(&self, command: &mut Command) -> Result<Option<std::process::ExitStatus>> {
         let Some(child) = self.spawn_guarded(command)? else {
             return Ok(None);
         };
-        Ok(self.wait_child(child)?)
+        self.wait_child(child)
     }
 }
 
@@ -100,33 +171,97 @@ fn command_output_guarded(
 ) -> Result<Option<std::process::Output>> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::mpsc;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let Some(mut child) = cancel.spawn_guarded(command)? else {
         return Ok(None);
     };
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
+    let started = Instant::now();
+    let pipes: Vec<Box<dyn Read + Send>> = vec![
+        Box::new(child.stdout.take().unwrap()),
+        Box::new(child.stderr.take().unwrap()),
+    ];
+    let (tx, rx) = mpsc::channel();
+    let readers: Vec<std::thread::JoinHandle<()>> = pipes
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut pipe)| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                let _ = tx.send((index, buf));
+            })
+        })
+        .collect();
+    drop(tx);
+    // The child is reaped only after its pipes are in, so the group it leads keeps its
+    // name for a timeout that arrives while a descendant still holds the pipes.
+    loop {
+        if cancel.is_cancelled() {
+            DesktopCancel::kill_child(&mut child);
+            return Ok(None);
         }
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
+        match DesktopCancel::exited(&mut child) {
+            // Stay an unreaped zombie until the pipes are in: the leader's id still
+            // reserves the process-group id a timeout must signal.
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(err) => {
+                DesktopCancel::kill_child(&mut child);
+                return Err(err.into());
+            }
         }
-        buf
-    });
-    let status = match cancel.wait_child(child) {
-        Ok(Some(status)) => status,
-        Ok(None) => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+        if started.elapsed() >= subprocess_timeout() {
+            DesktopCancel::kill_child(&mut child);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "desktop helper timed out",
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The same deadline stays active until both pipes close: a descendant that
+    // inherited them cannot hold the caller after the helper itself exited.
+    let mut output = [Vec::new(), Vec::new()];
+    let mut pending = readers.len();
+    while pending > 0 {
+        let remaining = subprocess_timeout().saturating_sub(started.elapsed());
+        let (index, buf) = match rx.recv_timeout(remaining) {
+            Ok(received) => received,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                DesktopCancel::kill_child(&mut child);
+                // With the whole group gone the pipes close at once; a process that
+                // left the group (a new session) and kept them would be the only way
+                // this second wait runs out, and then the readers are left behind
+                // rather than the caller.
+                let mut left = pending;
+                while left > 0 {
+                    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok((index, buf)) => {
+                            output[index] = buf;
+                            left -= 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "desktop helper pipes did not close",
+                )
+                .into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        output[index] = buf;
+        pending -= 1;
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let status = child.wait()?;
+    let [stdout, stderr] = output;
     Ok(Some(std::process::Output {
         status,
         stdout,
@@ -414,6 +549,10 @@ pub fn classify_action_risk(action: &str, target_or_text: &str) -> RiskLevel {
         "list_windows"
             | "observe"
             | "inspect"
+            | "health"
+            | "snapshot"
+            | "delta"
+            | "uia_status"
             | "scroll"
             | "page_down"
             | "page_up"
@@ -426,6 +565,7 @@ pub fn classify_action_risk(action: &str, target_or_text: &str) -> RiskLevel {
             | "prev_tab"
             | "back"
             | "find"
+            | "stop"
     ) {
         return RiskLevel::Safe;
     }
@@ -455,7 +595,9 @@ pub fn classify_action_risk(action: &str, target_or_text: &str) -> RiskLevel {
         return RiskLevel::Confirm;
     }
 
-    RiskLevel::Safe
+    // Fail closed: an action this classifier does not recognize is not assumed benign,
+    // it waits for the host approval gate like any other sensitive operation.
+    RiskLevel::Confirm
 }
 
 // ============================================================================
@@ -592,6 +734,350 @@ fn try_lyonfall_socket(_name: &str, _args: &Value) -> Option<Value> {
     None
 }
 
+/// Production builds route desktop perception & actuation strictly through `lyon-desktopd` local
+/// UDS / Windows Named Pipe IPC (zero OS subprocess spawns). Legacy helper fallback is retained
+/// strictly under `#[cfg(test)]` for backwards-compatibility unit fixtures.
+#[inline]
+fn allow_legacy_subprocess_fallback() -> bool {
+    cfg!(test)
+}
+
+fn desktopd_ipc_config() -> Option<lyon_desktop_client::DesktopClientConfig> {
+    if let Ok(sock) = std::env::var("LYON_DESKTOPD_SOCKET") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() {
+            let mut cfg = lyon_desktop_client::DesktopClientConfig::connect_only(trimmed);
+            if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
+                if !bin.trim().is_empty() {
+                    cfg.binary_path = Some(PathBuf::from(bin.trim()));
+                    cfg.auto_spawn = true;
+                }
+            }
+            return Some(cfg);
+        }
+    }
+    if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
+        if !bin.trim().is_empty() {
+            let mut cfg = lyon_desktop_client::DesktopClientConfig::default();
+            cfg.binary_path = Some(PathBuf::from(bin.trim()));
+            return Some(cfg);
+        }
+    }
+    // Never auto-attach unit tests to an ambient developer lyon-desktopd daemon or ~/.local/bin binary.
+    #[cfg(not(test))]
+    {
+        let default_sock = lyon_desktop_client::default_ipc_path();
+        if default_sock.exists() {
+            return Some(lyon_desktop_client::DesktopClientConfig::connect_only(default_sock));
+        }
+        if lyon_desktop_client::resolve_desktopd_binary(None).is_ok() {
+            return Some(lyon_desktop_client::DesktopClientConfig::default());
+        }
+    }
+    None
+}
+
+struct CachedDesktopdClient {
+    socket_path: PathBuf,
+    client: std::sync::Arc<lyon_desktop_client::ManagedDesktopClient>,
+}
+
+fn desktopd_client_slot() -> &'static Mutex<Option<CachedDesktopdClient>> {
+    static SLOT: OnceLock<Mutex<Option<CachedDesktopdClient>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn desktopd_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("lyon-desktopd-ipc")
+            .enable_all()
+            .build()
+            .expect("init lazy lyon-desktopd ipc runtime")
+    })
+}
+
+/// Lazily acquires or reuses the persistent `ManagedDesktopClient` for `cfg.socket_path`
+/// (zero startup cost until the first desktop tool invocation; keeps UDS warm at <0.1ms RTT).
+fn get_or_init_desktopd_client(
+    cfg: lyon_desktop_client::DesktopClientConfig,
+) -> std::sync::Arc<lyon_desktop_client::ManagedDesktopClient> {
+    let mut guard = desktopd_client_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        if cached.socket_path == cfg.socket_path {
+            return std::sync::Arc::clone(&cached.client);
+        }
+    }
+    let socket_path = cfg.socket_path.clone();
+    let client = std::sync::Arc::new(lyon_desktop_client::ManagedDesktopClient::new(cfg));
+    *guard = Some(CachedDesktopdClient {
+        socket_path,
+        client: std::sync::Arc::clone(&client),
+    });
+    client
+}
+
+/// Returns the shared lazy `ManagedDesktopClient` if `lyon-desktopd` is available/configured
+/// (zero startup cost if neither desktop tools nor M6 duplex are used).
+pub(crate) fn shared_desktopd_client(
+) -> Option<std::sync::Arc<lyon_desktop_client::ManagedDesktopClient>> {
+    let cfg = desktopd_ipc_config()?;
+    Some(get_or_init_desktopd_client(cfg))
+}
+
+/// Cleanly shuts down any cached lazy `lyon-desktopd` client & managed daemon (zero leftover process).
+/// Keeps the cached client in place if shutdown fails so a subsequent call can retry cleanup.
+pub fn shutdown_desktopd_client() -> Result<()> {
+    let candidate = {
+        let guard = desktopd_client_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|c| (c.socket_path.clone(), std::sync::Arc::clone(&c.client)))
+    };
+    let Some((sock_path, client)) = candidate else {
+        return Ok(());
+    };
+    let client_run = std::sync::Arc::clone(&client);
+    run_desktopd_sync(async move {
+        client_run
+            .shutdown()
+            .await
+            .map_err(lyon_desktop_client::ClientError::Io)
+    })
+    .map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into)?;
+    let mut guard = desktopd_client_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|c| c.socket_path == sock_path && std::sync::Arc::ptr_eq(&c.client, &client))
+    {
+        *guard = None;
+    }
+    Ok(())
+}
+
+fn run_desktopd_sync<T, F>(fut: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = std::result::Result<T, lyon_desktop_client::ClientError>> + Send + 'static,
+{
+    let handle = desktopd_runtime().handle().clone();
+    // Run on our dedicated single-worker lazy IPC runtime; spawning a join on a background task
+    // avoids panicking if called from inside another Tokio runtime.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let res = fut.await.map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    rx.recv()
+        .map_err(|_| "desktopd ipc worker channel closed".to_owned())?
+}
+
+fn try_desktopd_snapshot(surface: &str, cancel: &DesktopCancel) -> Option<lyon_contracts::desktop::UiSnapshot> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let cfg = desktopd_ipc_config()?;
+    let client = get_or_init_desktopd_client(cfg);
+    let surface_owned = surface.to_owned();
+    run_desktopd_sync(async move { client.snapshot(&surface_owned, "skeleton", None).await }).ok()
+}
+
+fn try_desktopd_windows(cancel: &DesktopCancel) -> Option<Vec<WindowInfo>> {
+    let snap = try_desktopd_snapshot("main", cancel)?;
+    let mut wins = Vec::new();
+    let title = if snap.root.name.trim().is_empty() {
+        snap.surface_id.clone()
+    } else {
+        snap.root.name.clone()
+    };
+    wins.push(WindowInfo {
+        index: 1,
+        process: "lyon-desktopd".into(),
+        title,
+        active: true,
+    });
+    if let Some(children) = snap.root.children {
+        for (i, child) in children.into_iter().take(24).enumerate() {
+            if child.role == "window" {
+                let cname = if child.name.trim().is_empty() {
+                    child.ref_id
+                } else {
+                    child.name
+                };
+                wins.push(WindowInfo {
+                    index: i + 2,
+                    process: "lyon-desktopd".into(),
+                    title: cname,
+                    active: false,
+                });
+            }
+        }
+    }
+    Some(wins)
+}
+
+fn map_shortcut_to_hotkey(name: &str) -> Option<&'static str> {
+    match name {
+        "page_down" => Some("Page_Down"),
+        "page_up" => Some("Page_Up"),
+        "zoom_in" => Some("ctrl+plus"),
+        "zoom_out" => Some("ctrl+minus"),
+        "reload" => Some("ctrl+r"),
+        "next_tab" => Some("ctrl+Tab"),
+        "prev_tab" => Some("ctrl+shift+Tab"),
+        "back" => Some("alt+Left"),
+        "find" => Some("ctrl+f"),
+        _ => None,
+    }
+}
+
+fn try_desktopd_hotkey(
+    name: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Option<Result<String>> {
+    if cancel.is_cancelled() {
+        return Some(Err(DESKTOP_CANCELLED.into()));
+    }
+    let cfg = desktopd_ipc_config()?;
+    let Some(hk) = map_shortcut_to_hotkey(name) else {
+        return Some(Err(format!("不支持的快捷键：{name}").into()));
+    };
+    let mut spec = lyon_contracts::desktop::ActionSpec::empty();
+    spec.primitive = "hotkey".into();
+    spec.hotkey = Some(hk.to_owned());
+    spec.surface_id = Some("main".into());
+    spec.stealth_tier = Some(lyon_contracts::desktop::StealthTier::S1Semantic);
+    let ctx_owned = ctx.clone();
+    let name_owned = name.to_owned();
+    let client = get_or_init_desktopd_client(cfg);
+    Some(
+        run_desktopd_sync(async move {
+            let receipt = client.act(&spec, &ctx_owned).await?;
+            Ok(format!(
+                "已通过 lyon-desktopd 执行快捷键：{name_owned} (tier={:?}, {:.2}ms)",
+                receipt.stealth_tier, receipt.latency_ms
+            ))
+        })
+        .map_err(Into::into),
+    )
+}
+
+/// Strictly selects a unique `window`-role node matching `query` (case-insensitive substring).
+/// Rejects non-window nodes, misses, and ambiguous multi-window matches — NEVER falls back to root.
+fn find_unique_window_ref(
+    root: &lyon_contracts::desktop::UiNode,
+    query: &str,
+) -> std::result::Result<String, String> {
+    fn collect_matching_windows(
+        node: &lyon_contracts::desktop::UiNode,
+        q_lower: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if node.role == "window" && node.name.to_ascii_lowercase().contains(q_lower) {
+            out.push((node.ref_id.clone(), node.name.clone()));
+        }
+        if let Some(children) = &node.children {
+            for child in children {
+                collect_matching_windows(child, q_lower, out);
+            }
+        }
+    }
+    let q_lower = query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return Err("窗口名称不能为空".into());
+    }
+    let mut matches = Vec::new();
+    collect_matching_windows(root, &q_lower, &mut matches);
+    match matches.len() {
+        0 => Err(format!(
+            "未找到匹配的 window 角色窗口「{query}」（拒绝点击根节点或非窗口控件）"
+        )),
+        1 => Ok(matches.remove(0).0),
+        n => Err(format!(
+            "窗口「{query}」匹配不唯一（共 {n} 个 window 候选），拒绝盲目激活"
+        )),
+    }
+}
+
+fn try_desktopd_focus(
+    query: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Option<Result<String>> {
+    if cancel.is_cancelled() {
+        return Some(Err(DESKTOP_CANCELLED.into()));
+    }
+    let cfg = desktopd_ipc_config()?;
+    let q = query.trim().to_owned();
+    let ctx_owned = ctx.clone();
+    let client = get_or_init_desktopd_client(cfg);
+    Some(
+        run_desktopd_sync(async move {
+            let snap = client.snapshot("main", "skeleton", None).await?;
+            let target_ref = find_unique_window_ref(&snap.root, &q)
+                .map_err(lyon_desktop_client::ClientError::SafetyBlocked)?;
+            let mut spec = lyon_contracts::desktop::ActionSpec::empty();
+            spec.primitive = "invoke".into();
+            spec.ref_id = Some(target_ref);
+            spec.snapshot_id = Some(snap.snapshot_id);
+            spec.surface_id = Some("main".into());
+            spec.stealth_tier = Some(lyon_contracts::desktop::StealthTier::S1Semantic);
+            let _ = client.act(&spec, &ctx_owned).await?;
+            Ok(format!("已通过 lyon-desktopd 语义激活窗口：{q}"))
+        })
+        .map_err(Into::into),
+    )
+}
+
+fn try_desktopd_structured_tool(action: &str, target: &str, cancel: &DesktopCancel) -> Option<Result<Value>> {
+    let act = action.trim().to_ascii_lowercase();
+    if !matches!(act.as_str(), "health" | "snapshot" | "delta" | "uia_status") {
+        return None;
+    }
+    if cancel.is_cancelled() {
+        return Some(Err(DESKTOP_CANCELLED.into()));
+    }
+    let Some(cfg) = desktopd_ipc_config() else {
+        return Some(Err("lyon-desktopd 未运行且未安装（请启动 lyon-desktopd 或设置 LYON_DESKTOPD_SOCKET/LYON_DESKTOPD_BIN）".into()));
+    };
+    let surface = if target.trim().is_empty() { "main".to_owned() } else { target.trim().to_owned() };
+    let started = Instant::now();
+    let client = get_or_init_desktopd_client(cfg);
+    Some(
+        run_desktopd_sync(async move {
+            let payload = match act.as_str() {
+                "health" => client.health().await?,
+                "snapshot" => {
+                    let snap = client.snapshot(&surface, "skeleton", None).await?;
+                    serde_json::to_value(snap).map_err(|e| lyon_desktop_client::ClientError::Decode(e.to_string()))?
+                }
+                "delta" => {
+                    let d = client.delta(&surface).await?;
+                    serde_json::to_value(d).map_err(|e| lyon_desktop_client::ClientError::Decode(e.to_string()))?
+                }
+                "uia_status" => client.uia_status().await?,
+                _ => Value::Null,
+            };
+            Ok(json!({
+                "executed": true,
+                "transport": "lyon-desktopd-ipc",
+                "elapsed_ms": started.elapsed().as_millis() as u32,
+                "result": payload,
+            }))
+        })
+        .map_err(Into::into),
+    )
+}
+
 /// Lists visible desktop windows across Windows, macOS, and Linux (best-effort, never panics).
 pub fn list_windows() -> Vec<WindowInfo> {
     list_windows_cancellable(&DesktopCancel::new())
@@ -601,38 +1087,16 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
     if cancel.is_cancelled() {
         return Vec::new();
     }
+    if let Some(wins) = try_desktopd_windows(cancel) {
+        return wins;
+    }
+    if !allow_legacy_subprocess_fallback() {
+        return Vec::new();
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = r#"Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 25 ProcessName, MainWindowTitle | ConvertTo-Json -Compress"#;
-        let mut command = Command::new("powershell");
-        command
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-            .creation_flags(CREATE_NO_WINDOW);
-        if let Ok(Some(out)) = command_output_guarded(&mut command, cancel)
-            && out.status.success()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Ok(val) = serde_json::from_str::<Value>(txt.trim()) {
-                let arr = match val {
-                    Value::Array(a) => a,
-                    obj @ Value::Object(_) => vec![obj],
-                    _ => vec![],
-                };
-                return arr
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, item)| WindowInfo {
-                        index: i + 1,
-                        process: item["ProcessName"].as_str().unwrap_or("").to_owned(),
-                        title: item["MainWindowTitle"].as_str().unwrap_or("").to_owned(),
-                        active: i == 0,
-                    })
-                    .collect();
-            }
-        }
-        Vec::new()
+        let windows = win_list::list_windows(25);
+        if cancel.is_cancelled() { Vec::new() } else { windows }
     }
 
     #[cfg(target_os = "macos")]
@@ -663,6 +1127,189 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
             return parse_wmctrl_lp(&text);
         }
         Vec::new()
+    }
+}
+
+/// One top-level window as enumerated before the display limit and before any
+/// foreground decision. `handle` is the OS window identity: matching it (never
+/// the process name or the ordinal) is what marks the active window, so two
+/// windows of the same process cannot be confused and the active window is
+/// found even when it is not the first one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawWindow {
+    handle: usize,
+    process: String,
+    title: String,
+}
+
+/// Builds the bounded window list from every eligible window, marking only the
+/// window whose handle is `foreground` active. The foreground window is
+/// identified before the limit is applied: when it sits past the first `limit`
+/// windows it takes the last slot instead of disappearing from the list. With
+/// no matching foreground handle every entry stays inactive so callers fall
+/// back to a neutral active-window label rather than guessing.
+fn assemble_windows(raw: &[RawWindow], foreground: usize, limit: usize) -> Vec<WindowInfo> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<(usize, &RawWindow)> = raw
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| !window.title.trim().is_empty())
+        .take(limit)
+        .collect();
+    let active = raw
+        .iter()
+        .enumerate()
+        .find(|(_, window)| foreground != 0 && window.handle == foreground && !window.title.trim().is_empty())
+        .map(|(index, _)| index);
+    if let Some(index) = active
+        && !selected.iter().any(|(selected_index, _)| *selected_index == index)
+    {
+        selected.pop();
+        selected.push((index, &raw[index]));
+    }
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(i, (raw_index, window))| WindowInfo {
+            index: i + 1,
+            process: window.process.clone(),
+            title: window.title.clone(),
+            active: Some(raw_index) == active,
+        })
+        .collect()
+}
+
+/// Bounded collection policy shared by the Windows callback and tests: the
+/// regular enumeration cap stops collecting after 512 eligible windows, but
+/// the foreground window is always admitted so it can still be marked active
+/// even when it appears past that cap.
+const WINDOW_ENUM_LIMIT: usize = 512;
+
+struct WindowCollector {
+    raw: Vec<RawWindow>,
+    foreground: usize,
+}
+
+impl WindowCollector {
+    fn new(foreground: usize) -> Self {
+        Self { raw: Vec::new(), foreground }
+    }
+
+    fn is_foreground(&self, handle: usize) -> bool {
+        self.foreground != 0 && handle == self.foreground
+    }
+
+    fn accepts(&self, handle: usize) -> bool {
+        self.raw.len() < WINDOW_ENUM_LIMIT || self.is_foreground(handle)
+    }
+
+    fn push(&mut self, window: RawWindow) {
+        self.raw.push(window);
+    }
+
+    fn finish(self, limit: usize) -> Vec<WindowInfo> {
+        assemble_windows(&self.raw, self.foreground, limit)
+    }
+}
+
+#[cfg(windows)]
+mod win_list {
+    use super::{RawWindow, WindowCollector, WindowInfo};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(isize, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn IsWindowVisible(window: isize) -> i32;
+        fn GetWindowTextW(window: isize, text: *mut u16, count: i32) -> i32;
+        fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
+        fn GetForegroundWindow() -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn QueryFullProcessImageNameW(handle: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    }
+
+    fn process_name(pid: u32) -> String {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        if pid == 0 {
+            return String::new();
+        }
+        // SAFETY: the process handle is checked non-null, the UTF-16 buffer is
+        // valid for the stated capacity, and the handle is closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return String::new();
+            }
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return String::new();
+            }
+            let full = String::from_utf16_lossy(&buffer[..size as usize]);
+            let base = full.rsplit(['\\', '/']).next().unwrap_or("");
+            let stem = if base.len() > 4
+                && base.get(base.len() - 4..).is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+            {
+                base.get(..base.len() - 4).unwrap_or(base)
+            } else {
+                base
+            };
+            stem.to_owned()
+        }
+    }
+
+    unsafe extern "system" fn visit(window: isize, data: isize) -> i32 {
+        // SAFETY: EnumWindows invokes this synchronously with the live Collect
+        // pointer and a window handle valid for the duration of the callback.
+        unsafe {
+            if IsWindowVisible(window) == 0 {
+                return 1;
+            }
+            let collect = &mut *(data as *mut WindowCollector);
+            if !collect.accepts(window as usize) {
+                return 1;
+            }
+            let mut buffer = [0u16; 512];
+            let len = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32);
+            if len <= 0 || len as usize >= buffer.len() {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buffer[..len as usize]).trim().to_owned();
+            if title.is_empty() {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, &mut pid);
+            collect.push(RawWindow {
+                handle: window as usize,
+                process: process_name(pid),
+                title,
+            });
+            1
+        }
+    }
+
+    pub(super) fn list_windows(limit: usize) -> Vec<WindowInfo> {
+        // The foreground handle is read before EnumWindows and the whole set is
+        // collected before the limit is applied, so a foreground window past
+        // the initial 25 is still identified and kept.
+        let foreground = unsafe { GetForegroundWindow() as usize };
+        let mut collect = WindowCollector::new(foreground);
+        // SAFETY: visit only runs synchronously inside EnumWindows and receives
+        // a pointer to the live Collect value.
+        unsafe { EnumWindows(visit, &mut collect as *mut WindowCollector as isize) };
+        collect.finish(limit)
     }
 }
 
@@ -741,6 +1388,18 @@ pub fn observe_screen(include_image: bool) -> ScreenObservation {
     observe_screen_inner(include_image, &DesktopCancel::new(), true)
 }
 
+/// The neutral active-window label used when no foreground window is known.
+fn neutral_active_window() -> String {
+    if cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        "headless-ssh (无图形桌面 DISPLAY)".into()
+    } else {
+        "active-desktop".into()
+    }
+}
+
 fn cancelled_observation(platform: String, started: Instant) -> ScreenObservation {
     ScreenObservation {
         platform,
@@ -775,6 +1434,38 @@ fn observe_screen_inner(
     let platform = std::env::consts::OS.to_owned();
     if cancel.is_cancelled() {
         return cancelled_observation(platform, started);
+    }
+
+    // Primary Phase 2 path: zero-subprocess local IPC to native `lyon-desktopd` (<0.5ms RTT).
+    if let Some(snap) = try_desktopd_snapshot("main", cancel) {
+        if cancel.is_cancelled() {
+            return cancelled_observation(platform, started);
+        }
+        let summary = serde_json::to_string(&snap).unwrap_or_default();
+        let (seq, changed, hash) = check_frame_change(summary.as_bytes());
+        let active_window = if snap.root.name.trim().is_empty() {
+            snap.surface_id.clone()
+        } else {
+            snap.root.name.clone()
+        };
+        let visible_windows = vec![WindowInfo {
+            index: 1,
+            process: "lyon-desktopd".into(),
+            title: active_window.clone(),
+            active: true,
+        }];
+        return ScreenObservation {
+            platform: format!("{platform} (lyon-desktopd-ipc)"),
+            frame_seq: seq,
+            frame_changed: changed,
+            frame_hash: hash,
+            active_window,
+            visible_windows,
+            ui_summary: summary.chars().take(1200).collect(),
+            screenshot_path: None,
+            screenshot_error: None,
+            elapsed_ms: started.elapsed().as_millis() as u32,
+        };
     }
 
     // Bridge to running lyonfall desktop daemon if configured
@@ -814,18 +1505,10 @@ fn observe_screen_inner(
         return cancelled_observation(platform, started);
     }
     let active_window = windows
-        .first()
+        .iter()
+        .find(|w| w.active)
         .map(|w| format!("{} · {}", w.process, w.title))
-        .unwrap_or_else(|| {
-            if cfg!(all(unix, not(target_os = "macos")))
-                && std::env::var_os("DISPLAY").is_none()
-                && std::env::var_os("WAYLAND_DISPLAY").is_none()
-            {
-                "headless-ssh (无图形桌面 DISPLAY)".into()
-            } else {
-                "active-desktop".into()
-            }
-        });
+        .unwrap_or_else(neutral_active_window);
 
     let mut screenshot_path: Option<String> = None;
     let mut screenshot_error: Option<String> = None;
@@ -841,6 +1524,8 @@ fn observe_screen_inner(
 
     if include_image && cancel.is_cancelled() {
         screenshot_error = Some(DESKTOP_CANCELLED.into());
+    } else if include_image && !allow_legacy_subprocess_fallback() {
+        screenshot_error = Some("lyon-desktopd 未运行，拒绝退回 OS 子进程截图（请启动 lyon-desktopd）".into());
     } else if include_image {
         match create_private_screenshot_dir() {
             Some(dir) => {
@@ -970,6 +1655,26 @@ fn fill_os_random(buf: &mut [u8]) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn fill_os_random(_buf: &mut [u8]) -> bool {
     false
+}
+
+/// Upper bound for any single desktop helper; a hung screenshot or AppleScript
+/// call is killed (whole process group) instead of pinning the tool forever. The
+/// same bound covers the pipes the helper's descendants may still hold open.
+const SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+thread_local! {
+    static TIMEOUT_OVERRIDE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(SUBPROCESS_TIMEOUT) };
+}
+
+fn subprocess_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        TIMEOUT_OVERRIDE.with(|override_| override_.get())
+    }
+    #[cfg(not(test))]
+    {
+        SUBPROCESS_TIMEOUT
+    }
 }
 
 fn create_private_screenshot_dir() -> Option<PathBuf> {
@@ -1114,6 +1819,14 @@ fn capture_screenshot_with_tools(
     }
 }
 
+/// The Windows screenshot script. The destination never appears in the text: it
+/// travels in `LYON_SCREENSHOT_DEST` so a path with a quote or `$` cannot alter the
+/// PowerShell statement.
+#[cfg(any(windows, test))]
+fn windows_screenshot_script() -> &'static str {
+    r#"$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class LyonDpi { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext(); [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value); public static int Awareness() { return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()); } public static void Init() { try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {} if (Awareness() != 2) { try { SetProcessDpiAwareness(2); } catch {} } if (Awareness() != 2) { try { SetProcessDPIAware(); } catch {} } if (Awareness() != 2) throw new InvalidOperationException("Physical-pixel per-monitor DPI awareness was not established"); } }'; [LyonDpi]::Init(); Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=$null; $g=$null; $bmp=$null; $dest=$env:LYON_SCREENSHOT_DEST; try { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; if ($b.Width -le 0 -or $b.Height -le 0) { throw 'No primary screen bounds' }; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save($dest); if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw 'Screenshot output was not created' } } finally { if ($g) { $g.Dispose() }; if ($bmp) { $bmp.Dispose() } }; [Console]::Out.WriteLine('LYON_SCREENSHOT_OK')"#
+}
+
 fn capture_screenshot(
     dest: &Path,
     cancel: &DesktopCancel,
@@ -1140,23 +1853,24 @@ fn capture_screenshot(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = dest.display().to_string().replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{escaped}'); $g.Dispose(); $bmp.Dispose()"
-        );
         let mut command = Command::new("powershell");
         command
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &windows_screenshot_script()])
+            .env("LYON_SCREENSHOT_DEST", dest)
             .creation_flags(CREATE_NO_WINDOW);
         let status = match cancel.run_status(&mut command) {
             Ok(Some(status)) => status,
             Ok(None) => return Err(DESKTOP_CANCELLED.into()),
             Err(err) => return Err(format!("无法启动 powershell：{err}")),
         };
-        if status.success() {
+        if status.success()
+            && std::fs::metadata(dest)
+                .map(|meta| meta.is_file() && meta.len() > 0)
+                .unwrap_or(false)
+        {
             Ok(())
         } else {
-            Err(format!("Windows 截图失败（退出状态 {status}）"))
+            Err(format!("Windows 截图失败（退出状态 {status} 或未生成截图文件）"))
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1183,8 +1897,18 @@ fn capture_screenshot(
     }
 }
 
-fn send_key_shortcut(name: &str, cancel: &DesktopCancel) -> Result<String> {
+fn send_key_shortcut(
+    name: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Result<String> {
     cancel.check()?;
+    if let Some(res) = try_desktopd_hotkey(name, ctx, cancel) {
+        return res;
+    }
+    if !allow_legacy_subprocess_fallback() {
+        return Err("lyon-desktopd 未运行，拒绝退回 OS 子进程快捷键调用（请启动 lyon-desktopd）".into());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1293,6 +2017,12 @@ fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
     let Some(app) = benign_app(app) else {
         return Err(format!("不支持自动打开的应用：{app}").into());
     };
+    if !allow_legacy_subprocess_fallback() {
+        return Err(format!(
+            "lyon-desktopd 协议未授权本地 OS 子进程启动应用 `{app}`，生产模式已 fail-closed 拦截"
+        )
+        .into());
+    }
     #[cfg(windows)]
     let mut command = match app {
         "notepad" => Command::new("notepad.exe"),
@@ -1342,23 +2072,58 @@ fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
     Ok(format!("已打开 {app}"))
 }
 
-fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> {
+/// The Windows focus script. The window query never appears in the text: it
+/// travels in `LYON_FOCUS_QUERY`, which keeps PowerShell 5.1 (a non-UTF-8 console)
+/// from mangling curly quotes and other non-ASCII characters in the title.
+#[cfg(any(windows, test))]
+fn windows_focus_script() -> &'static str {
+    "$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate($env:LYON_FOCUS_QUERY)) { 'OK' } else { exit 1 }"
+}
+
+/// The `osascript` arguments that activate the application named `query`. The name
+/// is passed after `--` as `run` argv, so a quote or backslash in it is never parsed
+/// as AppleScript source.
+#[cfg(any(target_os = "macos", test))]
+fn macos_focus_args(query: &str) -> Vec<std::ffi::OsString> {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "tell application (item 1 of argv) to activate",
+        "-e",
+        "end run",
+        "--",
+        query,
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect()
+}
+
+fn focus_window_by_query(
+    query: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Result<String> {
     cancel.check()?;
     let q = query.trim();
     if q.is_empty() {
         return Err("窗口名称不能为空".into());
     }
+    if let Some(res) = try_desktopd_focus(q, ctx, cancel) {
+        return res;
+    }
+    if !allow_legacy_subprocess_fallback() {
+        return Err("lyon-desktopd 未运行，拒绝退回 OS 子进程窗口切换（请启动 lyon-desktopd）".into());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = q.replace('\'', "''");
-        let ps = format!(
-            "$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate('{escaped}')) {{ 'OK' }} else {{ exit 1 }}"
-        );
         let mut command = Command::new("powershell");
         command
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &windows_focus_script()])
+            .env("LYON_FOCUS_QUERY", q)
             .creation_flags(CREATE_NO_WINDOW);
         let st = match cancel.run_status(&mut command)? {
             Some(status) => status,
@@ -1371,9 +2136,8 @@ fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> 
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped = q.replace('"', "\\\"");
         let mut command = Command::new("osascript");
-        command.args(["-e", &format!(r#"tell application "{escaped}" to activate"#)]);
+        command.args(macos_focus_args(q));
         let st = match cancel.run_status(&mut command)? {
             Some(status) => status,
             None => return Err(DESKTOP_CANCELLED.into()),
@@ -1401,13 +2165,18 @@ fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> 
     }
 }
 
-/// Executes a matched safe reflex intent locally in milliseconds (zero LLM round-trip).
+/// Executes a matched safe reflex intent triggered DIRECTLY by the local human operator
+/// (keyboard `/desktop` slash command or live voice reflex), carrying genuine `UserDirect` provenance.
 pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
-    execute_reflex_inner(intent, &DesktopCancel::new(), true)
+    let ctx = lyon_desktop_client::SafetyContext::user_direct(
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    execute_reflex_inner(intent, &ctx, &DesktopCancel::new(), true)
 }
 
 fn execute_reflex_inner(
     intent: &ReflexIntent,
+    ctx: &lyon_desktop_client::SafetyContext,
     cancel: &DesktopCancel,
     allow_bridge: bool,
 ) -> Result<ReflexOutcome> {
@@ -1428,30 +2197,30 @@ fn execute_reflex_inner(
         ReflexIntent::PageDown => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::PageDown);
-            send_key_shortcut("page_down", cancel)?
+            send_key_shortcut("page_down", ctx, cancel)?
         }
         ReflexIntent::PageUp => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::PageUp);
-            send_key_shortcut("page_up", cancel)?
+            send_key_shortcut("page_up", ctx, cancel)?
         }
         ReflexIntent::ZoomIn => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::ZoomIn);
-            send_key_shortcut("zoom_in", cancel)?
+            send_key_shortcut("zoom_in", ctx, cancel)?
         }
         ReflexIntent::ZoomOut => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::ZoomOut);
-            send_key_shortcut("zoom_out", cancel)?
+            send_key_shortcut("zoom_out", ctx, cancel)?
         }
         ReflexIntent::Shortcut(name) => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::Shortcut(name));
-            send_key_shortcut(name, cancel)?
+            send_key_shortcut(name, ctx, cancel)?
         }
         ReflexIntent::OpenApp(app) => open_benign_app(app, cancel)?,
-        ReflexIntent::FocusWindow(q) => focus_window_by_query(q, cancel)?,
+        ReflexIntent::FocusWindow(q) => focus_window_by_query(q, ctx, cancel)?,
         ReflexIntent::ListWindows => {
             cancel.check()?;
             let wins = list_windows_cancellable(cancel);
@@ -1501,10 +2270,48 @@ pub fn run_tool_action(action: &str, target: &str, confirmed: bool) -> Result<Va
     run_tool_action_cancellable(action, target, confirmed, &DesktopCancel::new())
 }
 
+/// LLM-invoked `desktop_act` tool entrypoint: carries untrusted (`ScreenUntrusted`) provenance
+/// by default and NEVER forges `UserDirect`, so untrusted mutating actions fail closed at the firewall.
 pub(crate) fn run_tool_action_cancellable(
     action: &str,
     target: &str,
     confirmed: bool,
+    cancel: &DesktopCancel,
+) -> Result<Value> {
+    let ctx = lyon_desktop_client::SafetyContext::screen_untrusted(
+        format!("tool:{action}:{target}"),
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    run_action_with_provenance(action, target, confirmed, &ctx, cancel)
+}
+
+/// Direct local human-operator desktop action entrypoint (trusted UI/slash/voice caller only).
+#[allow(dead_code)]
+pub(crate) fn run_operator_action(
+    action: &str,
+    target: &str,
+    confirmed: bool,
+    grant_id: Option<&str>,
+    cancel: &DesktopCancel,
+) -> Result<Value> {
+    let risk = match classify_action_risk(action, target) {
+        RiskLevel::Safe => lyon_contracts::desktop::RiskLevel::ReversibleUi,
+        RiskLevel::Confirm | RiskLevel::Blocked => {
+            lyon_contracts::desktop::RiskLevel::IrreversibleCommit
+        }
+    };
+    let mut ctx = lyon_desktop_client::SafetyContext::user_direct(risk);
+    if let Some(g) = grant_id {
+        ctx = ctx.with_grant(g);
+    }
+    run_action_with_provenance(action, target, confirmed, &ctx, cancel)
+}
+
+fn run_action_with_provenance(
+    action: &str,
+    target: &str,
+    confirmed: bool,
+    ctx: &lyon_desktop_client::SafetyContext,
     cancel: &DesktopCancel,
 ) -> Result<Value> {
     cancel.check()?;
@@ -1517,23 +2324,26 @@ pub(crate) fn run_tool_action_cancellable(
             return Ok(json!({
                 "executed": false,
                 "risk": "confirm_required",
-                "message": format!("操作 `{action}` (`{target}`) 涉及敏感/不可逆修改，请先向用户确认并传 confirmed=true。")
+                "message": format!("操作 `{action}` (`{target}`) 涉及敏感/不可逆修改，需要宿主审批后才会执行。")
             }));
         }
         _ => {}
     }
 
+    if let Some(res) = try_desktopd_structured_tool(action, target, cancel) {
+        return res;
+    }
     let started = Instant::now();
     let result_text = match action.trim().to_ascii_lowercase().as_str() {
-        "page_down" | "scroll_down" => send_key_shortcut("page_down", cancel)?,
-        "page_up" | "scroll_up" => send_key_shortcut("page_up", cancel)?,
-        "zoom_in" => send_key_shortcut("zoom_in", cancel)?,
-        "zoom_out" => send_key_shortcut("zoom_out", cancel)?,
+        "page_down" | "scroll_down" => send_key_shortcut("page_down", ctx, cancel)?,
+        "page_up" | "scroll_up" => send_key_shortcut("page_up", ctx, cancel)?,
+        "zoom_in" => send_key_shortcut("zoom_in", ctx, cancel)?,
+        "zoom_out" => send_key_shortcut("zoom_out", ctx, cancel)?,
         "reload" | "next_tab" | "prev_tab" | "back" | "find" => {
-            send_key_shortcut(&action.trim().to_ascii_lowercase(), cancel)?
+            send_key_shortcut(&action.trim().to_ascii_lowercase(), ctx, cancel)?
         }
         "open_app" => open_benign_app(target, cancel)?,
-        "focus" => focus_window_by_query(target, cancel)?,
+        "focus" => focus_window_by_query(target, ctx, cancel)?,
         "save_note" => {
             let p = save_local_note_cancellable(target, cancel)?;
             format!("已保存笔记到 {}", p.display())
@@ -1562,6 +2372,25 @@ pub(crate) fn run_reflex_command_cancellable(
     run_reflex_command_inner(command, confirmed, cancel, false)
 }
 
+/// The classifier's action name for a matched reflex intent. Every variant the
+/// matcher can produce maps to an action the classifier knows; an unmatched intent
+/// would be classified as an unknown action and so wait for approval.
+fn reflex_action_name(intent: &ReflexIntent) -> &'static str {
+    match intent {
+        ReflexIntent::PageDown => "page_down",
+        ReflexIntent::PageUp => "page_up",
+        ReflexIntent::ZoomIn => "zoom_in",
+        ReflexIntent::ZoomOut => "zoom_out",
+        ReflexIntent::Shortcut(name) => name,
+        ReflexIntent::OpenApp(_) => "open_app",
+        ReflexIntent::ListWindows => "list_windows",
+        ReflexIntent::FocusWindow(_) => "focus",
+        ReflexIntent::InspectScreen => "inspect",
+        ReflexIntent::SaveNote(_) => "save_note",
+        ReflexIntent::BargeInStop | ReflexIntent::ExitLiveMode | ReflexIntent::RepeatLast => "stop",
+    }
+}
+
 fn run_reflex_command_inner(
     command: &str,
     confirmed: bool,
@@ -1580,8 +2409,8 @@ fn run_reflex_command_inner(
             "summary": format!("no built-in reflex matched: {trimmed}")
         }));
     };
-    let action_name = format!("{intent:?}");
-    let risk = classify_action_risk(&action_name, trimmed);
+    let action_name = reflex_action_name(&intent);
+    let risk = classify_action_risk(action_name, trimmed);
     if risk == RiskLevel::Blocked {
         return Ok(json!({
             "executed": false,
@@ -1594,10 +2423,14 @@ fn run_reflex_command_inner(
             "executed": false,
             "risk": "confirm",
             "needs_confirmation": true,
-            "summary": "Sensitive desktop reflex requires confirmed=true"
+            "summary": "Sensitive desktop reflex requires host approval"
         }));
     }
-    let outcome = execute_reflex_inner(&intent, cancel, allow_bridge)?;
+    let tool_ctx = lyon_desktop_client::SafetyContext::screen_untrusted(
+        format!("desktop_reflex:{trimmed}"),
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    let outcome = execute_reflex_inner(&intent, &tool_ctx, cancel, allow_bridge)?;
     Ok(json!({
         "executed": outcome.executed,
         "matched": true,
@@ -1606,6 +2439,36 @@ fn run_reflex_command_inner(
         "elapsed_ms": outcome.elapsed_ms,
         "risk": format!("{risk:?}").to_ascii_lowercase()
     }))
+}
+
+/// The `(action, target)` pair the gate must put before the host, or `None` when
+/// the call is `Safe` (or already `Blocked`, which never reaches a reviewer).
+pub(crate) fn sensitive_desktop_action<'a>(tool: &str, action: &'a str, target: &'a str) -> Option<(&'a str, &'a str)> {
+    match tool {
+        "desktop_act" | "desktop_action" => {
+            match classify_action_risk(action, target) {
+                RiskLevel::Confirm => Some((action, target)),
+                _ => None,
+            }
+        }
+        "desktop_reflex" => {
+            let t = target.trim();
+            if t.is_empty() {
+                return None;
+            }
+            match match_reflex(t) {
+                Some(intent) => {
+                    let action = reflex_action_name(&intent);
+                    match classify_action_risk(action, t) {
+                        RiskLevel::Confirm => Some((action, t)),
+                        _ => None,
+                    }
+                }
+                None => Some(("unmatched_reflex", t)),
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1724,6 +2587,190 @@ mod tests {
         assert_eq!(classify_action_risk("click", "Pay Now"), RiskLevel::Confirm);
         assert_eq!(classify_action_risk("type", "password123"), RiskLevel::Confirm);
         assert_eq!(classify_action_risk("type", "rm -rf /"), RiskLevel::Blocked);
+    }
+
+    /// An action the classifier does not know waits for approval instead of running
+    /// on the strength of being unrecognized.
+    #[test]
+    fn unknown_actions_fail_closed_to_confirm() {
+        for action in ["", "teleport", "drag_drop", "PageDown", "Shortcut(\"next_tab\")", "OPEN_APP "] {
+            assert_eq!(
+                classify_action_risk(action, ""),
+                RiskLevel::Confirm,
+                "{action:?}"
+            );
+        }
+        assert_eq!(classify_action_risk("teleport", "harmless"), RiskLevel::Confirm);
+        // Every reflex the matcher can produce still classifies as a known action.
+        for command in [
+            "停一下！",
+            "stop",
+            "关闭麦克风",
+            "往下翻一页",
+            "scroll up",
+            "放大",
+            "缩小",
+            "下一个标签页",
+            "打开记事本",
+            "看看屏幕",
+            "列出窗口",
+            "记一下：明天下午三点开会",
+        ] {
+            let intent = match_reflex(command).expect(command);
+            let name = reflex_action_name(&intent);
+            // An `open_app` reflex classifies by the application the matcher resolved
+            // (never the raw phrase); everything else is Safe with an empty target too.
+            let target = match &intent {
+                ReflexIntent::OpenApp(app) => *app,
+                _ => "",
+            };
+            assert_eq!(classify_action_risk(name, target), RiskLevel::Safe, "{command} -> {name}");
+            if target.is_empty() {
+                assert_eq!(classify_action_risk(name, command), RiskLevel::Safe, "{command}");
+            }
+        }
+    }
+
+    fn raw(handle: usize, process: &str, title: &str) -> RawWindow {
+        RawWindow { handle, process: process.into(), title: title.into() }
+    }
+
+    #[test]
+    fn window_selection_matches_foreground_handle_not_order_or_process_name() {
+        // Chinese titles survive intact; two windows share one process name and
+        // the foreground one is the second, not the first.
+        let initial = vec![
+            raw(10, "Code", "项目 — 编辑器"),
+            raw(20, "Code", "终端 — 中文标题"),
+            raw(30, "notepad", "记事本"),
+        ];
+        let windows = assemble_windows(&initial, 20, 25);
+        assert_eq!(windows.len(), 3);
+        assert!(!windows[0].active && windows[1].active && !windows[2].active);
+        assert_eq!(windows[1].title, "终端 — 中文标题");
+        assert_eq!(windows[1].process, "Code");
+
+        // The foreground window beyond the initial limit is identified before
+        // the limit and kept in the list instead of being cut off.
+        let many: Vec<RawWindow> = (1..=30).map(|i| raw(i * 10, "app", &format!("窗口 {i}"))).collect();
+        let limited = assemble_windows(&many, 300, 25);
+        assert_eq!(limited.len(), 25);
+        assert_eq!(limited.iter().filter(|w| w.active).count(), 1);
+        let active = limited.iter().find(|w| w.active).expect("foreground kept");
+        assert_eq!(active.title, "窗口 30");
+        assert_eq!(limited.last().unwrap().title, "窗口 30");
+        assert!(limited[..24].iter().all(|w| !w.active));
+
+        // Missing or unmatched foreground leaves every entry inactive and the
+        // empty title never becomes a window; the caller's neutral fallback wins.
+        for foreground in [0, 999] {
+            let windows = assemble_windows(&initial, foreground, 25);
+            assert!(windows.iter().all(|w| !w.active), "foreground={foreground}");
+        }
+        let hidden = vec![raw(1, "app", "   "), raw(2, "app", "可见")];
+        let windows = assemble_windows(&hidden, 1, 25);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title, "可见");
+        assert!(!windows[0].active);
+        assert!(assemble_windows(&initial, 10, 0).is_empty());
+        assert!(!neutral_active_window().is_empty());
+    }
+
+    #[test]
+    fn foreground_window_beyond_enumeration_cap_is_retained() {
+        let mut collect = WindowCollector::new(9001);
+        for i in 1..=512 {
+            assert!(collect.accepts(i), "slot {i}");
+            collect.push(raw(i, "app", &format!("窗口 {i}")));
+        }
+        assert!(!collect.accepts(7777), "regular window beyond cap is skipped");
+        assert!(collect.accepts(9001), "foreground window beyond cap is admitted");
+        collect.push(raw(9001, "fg", "前台窗口"));
+        assert!(!collect.accepts(9002));
+        let windows = collect.finish(25);
+        assert_eq!(windows.len(), 25);
+        let active = windows.last().expect("last slot");
+        assert!(active.active);
+        assert_eq!(active.title, "前台窗口");
+        assert!(windows[..24].iter().all(|w| !w.active));
+    }
+
+    #[test]
+    fn windows_native_enumeration_and_native_screenshot_contract() {
+        let source = include_str!("desktop.rs");
+        // Windows window listing is native UTF-16 (no PowerShell text decoding),
+        // and hidden creation flags are retained for every helper that remains.
+        assert!(source.contains("fn GetForegroundWindow() -> isize"));
+        assert!(source.contains("fn QueryFullProcessImageNameW"));
+        assert!(source.contains("String::from_utf16_lossy"));
+        assert!(!source.contains(concat!("Get-Process | ", "Where-Object { $_.MainWindowTitle }")));
+        assert!(source.matches("creation_flags(CREATE_NO_WINDOW)").count() >= 3);
+        assert!(source.contains("未生成截图文件"));
+        let shot = windows_screenshot_script();
+        assert!(shot.starts_with("$ErrorActionPreference = 'Stop'"), "{shot}");
+        assert!(shot.contains("GetAwarenessFromDpiAwarenessContext"), "{shot}");
+        assert!(shot.contains("Awareness() != 2"), "{shot}");
+        assert!(shot.contains("throw new InvalidOperationException"), "{shot}");
+        let dpi = shot.find("[LyonDpi]::Init()").expect("DPI init");
+        let bounds = shot.find("PrimaryScreen.Bounds").expect("bounds");
+        assert!(dpi < bounds, "DPI awareness must precede screen bounds: {shot}");
+        assert!(shot.contains("SetProcessDpiAwarenessContext"));
+        assert!(shot.contains("SetProcessDpiAwareness"));
+        assert!(shot.contains("SetProcessDPIAware"));
+        assert!(shot.contains("$g.Dispose()") && shot.contains("$bmp.Dispose()"));
+        assert!(shot.contains("} finally {"), "{shot}");
+        assert_eq!(shot.matches("$env:LYON_SCREENSHOT_DEST").count(), 1);
+    }
+
+    /// The destination path and the window title travel as data (an environment
+    /// variable), never inside the PowerShell statement text.
+    #[test]
+    fn windows_scripts_carry_user_data_in_environment_variables() {
+        let shot = windows_screenshot_script();
+        assert!(shot.contains("$bmp.Save($dest)"), "{shot}");
+        assert!(!shot.contains(".Save('"), "{shot}");
+        let focus = windows_focus_script();
+        assert!(
+            focus.contains("$ws.AppActivate($env:LYON_FOCUS_QUERY)"),
+            "{focus}"
+        );
+        assert!(!focus.contains("AppActivate('"), "{focus}");
+        // Neither script has a non-ASCII character for PowerShell 5.1 to decode.
+        assert!(shot.is_ascii() && focus.is_ascii());
+    }
+
+    /// `osascript` receives the application name as `run` argv after `--`; a quote,
+    /// a backslash or a curly quote in it is never parsed as script source.
+    #[test]
+    fn macos_focus_passes_the_query_as_argv() {
+        let args = macos_focus_args("Safari");
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application (item 1 of argv) to activate",
+                "-e",
+                "end run",
+                "--",
+                "Safari",
+            ]
+        );
+        let hostile = "X\" ; tell application \"Finder\" to delete every file";
+        let args = macos_focus_args(hostile);
+        assert_eq!(args.last().unwrap().to_str().unwrap(), hostile);
+        assert!(
+            args[..7]
+                .iter()
+                .all(|a| !a.to_string_lossy().contains("tell application \"")),
+            "{:?}",
+            args
+        );
+        let curly = macos_focus_args("\u{2018}Notes\u{2019}");
+        assert_eq!(curly.last().unwrap().to_str().unwrap(), "\u{2018}Notes\u{2019}");
+        assert_eq!(args[6].to_str().unwrap(), "--");
     }
 
     #[test]
@@ -2679,5 +3726,197 @@ esac
         assert!(marker.exists(), "bridge path did not fill visible windows locally");
         let _ = std::fs::remove_file(&sock);
         drop(env);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_src_desktop_routes_observe_windows_and_actions_over_live_desktopd_uds() {
+        if crate::run_env_fixture_in_child() {
+            return;
+        }
+        let Some(desktopd_bin) = std::env::var_os("LYON_DESKTOPD_BIN")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                [
+                    PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd"),
+                    PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/debug/lyon-desktopd"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            })
+            .or_else(|| lyon_desktop_client::resolve_desktopd_binary(None).ok())
+        else {
+            eprintln!("SKIP p2_src_desktop_routes_observe_windows_and_actions_over_live_desktopd_uds: lyon-desktopd binary not installed");
+            return;
+        };
+
+        let env = EnvReset::new(
+            "p2-desktopd-uds",
+            &["LYON_DESKTOPD_SOCKET", "LYON_DESKTOPD_BIN", "LYONFALL_DESKTOP_SOCKET"],
+        );
+        let sock_dir = env.root.join("ipc");
+        let sock = sock_dir.join("daemon.sock");
+
+        // Launch live simulated `lyon-desktopd` via ManagedDesktopClient, then exercise `src/desktop.rs`
+        // entry points (`list_windows_cancellable`, `observe_screen_cancellable`, `run_tool_action_cancellable`).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = lyon_desktop_client::ManagedDesktopClient::new(
+            lyon_desktop_client::DesktopClientConfig::simulated(&sock, &desktopd_bin),
+        );
+        rt.block_on(client.ensure_connected()).expect("live desktopd ready");
+
+        env.set("LYON_DESKTOPD_SOCKET", &sock);
+        env.unset("LYON_DESKTOPD_BIN");
+        env.unset("LYONFALL_DESKTOP_SOCKET");
+
+        let cancel = DesktopCancel::new();
+        let wins = list_windows_cancellable(&cancel);
+        assert!(!wins.is_empty(), "expected windows from live lyon-desktopd");
+        assert_eq!(wins[0].process, "lyon-desktopd");
+
+        let obs = observe_screen_cancellable(false, &cancel);
+        assert!(obs.platform.contains("lyon-desktopd-ipc"), "unexpected platform: {}", obs.platform);
+        assert!(!obs.ui_summary.contains("correct-horse-battery"));
+
+        let health = run_tool_action_cancellable("health", "", false, &cancel).unwrap();
+        assert_eq!(health["transport"], "lyon-desktopd-ipc");
+        assert_eq!(health["result"]["stealth_capabilities"]["zero_subprocess"], true);
+
+        let snap = run_tool_action_cancellable("snapshot", "main", false, &cancel).unwrap();
+        assert_eq!(snap["transport"], "lyon-desktopd-ipc");
+        assert!(snap["result"]["snapshot_id"].as_str().is_some());
+
+        let delta = run_tool_action_cancellable("delta", "main", false, &cancel).unwrap();
+        assert_eq!(delta["transport"], "lyon-desktopd-ipc");
+
+        // Blocker 1: Untrusted LLM `desktop_act` MUST be blocked fail-closed (never forging UserDirect!).
+        let untrusted_err = run_tool_action_cancellable("reload", "", false, &cancel)
+            .expect_err("LLM tool call without UserDirect provenance must be blocked");
+        assert!(
+            untrusted_err.to_string().contains("BLOCKED_BY_SAFETY"),
+            "expected BLOCKED_BY_SAFETY, got {untrusted_err}"
+        );
+
+        // Genuine direct-operator action succeeds over live `lyon-desktopd` UDS.
+        let hk = run_operator_action("reload", "", false, None, &cancel).unwrap();
+        assert_eq!(hk["executed"], true);
+        assert!(hk["result"].as_str().unwrap().contains("lyon-desktopd"));
+
+        // Blocker 2: `focus` must reject non-window controls, misses, and ambiguous matches (never clicking root!).
+        let non_win = run_operator_action("focus", "nonexistent_window_xyz", false, None, &cancel)
+            .expect_err("focus must reject non-matching window instead of clicking root");
+        assert!(non_win.to_string().contains("window"), "got: {non_win}");
+
+        let mut win_a = lyon_contracts::desktop::UiNode::empty();
+        win_a.ref_id = "@smain:e1".into();
+        win_a.role = "window".into();
+        win_a.name = "Editor A".into();
+        let mut win_b = lyon_contracts::desktop::UiNode::empty();
+        win_b.ref_id = "@smain:e2".into();
+        win_b.role = "window".into();
+        win_b.name = "Editor B".into();
+        let mut btn = lyon_contracts::desktop::UiNode::empty();
+        btn.ref_id = "@smain:e3".into();
+        btn.role = "button".into();
+        btn.name = "Delete All".into();
+        let mut tree = lyon_contracts::desktop::UiNode::empty();
+        tree.ref_id = "@smain:e0".into();
+        tree.role = "desktop".into();
+        tree.name = "root".into();
+        tree.children = Some(vec![win_a, win_b, btn]);
+        assert!(find_unique_window_ref(&tree, "Delete All").is_err(), "button must never match focus");
+        assert!(find_unique_window_ref(&tree, "Editor").is_err(), "ambiguous windows must be rejected");
+        assert_eq!(find_unique_window_ref(&tree, "Editor B").unwrap(), "@smain:e2");
+
+        shutdown_desktopd_client().expect("clean cached desktopd client shutdown");
+        rt.block_on(client.shutdown()).expect("clean desktopd shutdown");
+        assert!(!sock.exists());
+    }
+
+    /// A helper that exits while a descendant keeps its stdout open: the caller still
+    /// returns by the deadline, the whole group is taken down, and the descendant's
+    /// id is gone afterwards (no leaked process left holding the pipe).
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_4_helper_descendant_holding_the_pipe_ends_by_the_deadline() {
+        TIMEOUT_OVERRIDE.with(|override_| override_.set(std::time::Duration::from_millis(600)));
+        let stamp = format!("{}-{}", std::process::id(), crate::platform::serial());
+        let script = std::env::temp_dir().join(format!("lyon-descendant-{stamp}.sh"));
+        let pidfile = std::env::temp_dir().join(format!("lyon-descendant-{stamp}.pid"));
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho parent-done\nexit 0\n", pidfile.display()),
+        )
+        .unwrap();
+        let mut command = Command::new("sh");
+        command.arg(&script);
+        let cancel = DesktopCancel::new();
+        let started = Instant::now();
+        let error = command_output_guarded(&mut command, &cancel).err().expect("a descendant kept the pipe open");
+        let elapsed = started.elapsed();
+        let desc_pid: u32 = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().parse().expect("descendant pid recorded");
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "returned after {elapsed:?}");
+        // Verify this exact descendant PID (not unrelated shell cmdlines) is gone or zombie.
+        let mut alive = true;
+        for _ in 0..20 {
+            let stat = std::fs::read_to_string(format!("/proc/{desc_pid}/stat")).unwrap_or_default();
+            if stat.is_empty() || stat.contains(") Z ") {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!alive, "descendant pid {desc_pid} survived the group kill");
+    }
+
+    /// A helper that exits normally with a descendant that finished too still hands back
+    /// everything it wrote on both pipes, in order.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_4_helper_output_is_returned_intact_after_the_group_ends() {
+        TIMEOUT_OVERRIDE.with(|override_| override_.set(SUBPROCESS_TIMEOUT));
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo out-1; sh -c 'echo err-1 >&2; echo out-2'"]);
+        let output = command_output_guarded(&mut command, &DesktopCancel::new())
+            .unwrap()
+            .expect("a helper that exits returns its output");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "out-1\nout-2\n");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "err-1\n");
+    }
+
+    /// A helper in its own group that outlives the deadline is killed whole, and the
+    /// caller gets a timeout rather than a wait without end.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_4_helper_past_the_deadline_is_killed_as_a_group() {
+        TIMEOUT_OVERRIDE.with(|override_| override_.set(std::time::Duration::from_millis(400)));
+        let marker = std::env::temp_dir().join(format!("lyon-killed-{}-{}.txt", std::process::id(), crate::platform::serial()));
+        let script = format!(
+            "sh -c 'sleep 2; echo survived > \"{}\"' &\nsleep 30\n",
+            marker.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let cancel = DesktopCancel::new();
+        let started = Instant::now();
+        let error = cancel.run_status(&mut command).err().expect("the helper outlived the deadline");
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        assert!(!marker.exists(), "a descendant of the timed-out helper outlived the group kill");
     }
 }

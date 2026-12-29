@@ -1,0 +1,10 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_http_fallback",
+  "payload": {
+    "accepted": false,
+    "error": "legacy daemon has no steer endpoint",
+    "status": 404
+  },
+  "type": "SteerHttpResponse"
+}

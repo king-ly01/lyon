@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_verify_ref",
+  "payload": {
+    "kind": "node_exists",
+    "timeout_ms": 800
+  },
+  "type": "VerifyRule"
+}

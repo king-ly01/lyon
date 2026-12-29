@@ -1,0 +1,26 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "children": [
+      {
+        "actions": [
+          "invoke"
+        ],
+        "enabled": true,
+        "name": "Save",
+        "ref_id": "@s1:e11",
+        "role": "button"
+      },
+      {
+        "name": "Body",
+        "ref_id": "@s1:e12",
+        "role": "edit",
+        "value": "hello"
+      }
+    ],
+    "name": "Notes",
+    "ref_id": "@s1:e10",
+    "role": "window"
+  },
+  "type": "UiNode"
+}

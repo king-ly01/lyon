@@ -1,0 +1,11 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "code": -32602,
+    "data": {
+      "field": "priority"
+    },
+    "message": "invalid params"
+  },
+  "type": "Error"
+}

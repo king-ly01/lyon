@@ -1,0 +1,10 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_jsonrpc_version",
+  "payload": {
+    "id": "req-1",
+    "jsonrpc": "1.0",
+    "method": "session/submit"
+  },
+  "type": "Request"
+}

@@ -1,3 +1,4 @@
+mod acp;
 mod agents;
 mod agent_routing;
 mod scheduler;
@@ -7,6 +8,9 @@ mod cluster;
 mod commands;
 mod commands_catalog;
 mod context;
+mod codeintel;
+mod p4_runtime;
+mod p5_runtime;
 mod desktop;
 #[cfg(target_os = "linux")]
 mod detached;
@@ -49,9 +53,18 @@ pub struct Chat {
     pub store: store::Store,
     pub id: Option<String>,
     pub runtime: tokio::runtime::Handle,
+    /// Per-turn identity shared by the submit side and the job that runs the prompt,
+    /// so the prompt row and the job's first event are ordered rows of one task.
+    pub(crate) envelope: std::sync::Arc<std::sync::Mutex<crate::progress::Envelope>>,
 }
 
 impl Chat {
+    /// Opens the turn for a prompt about to be queued: the stamp names the task the
+    /// prompt row is journaled under, and the job continues the same envelope.
+    pub(crate) fn open_turn(&self, prompt: &str) -> crate::progress::Stamp {
+        self.envelope.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open_turn(prompt)
+    }
+
     fn switch_session(&mut self, next: Option<String>) {
         self.switch_after_park(next, false);
     }
@@ -79,6 +92,17 @@ impl Chat {
                 self.engine = self.engine.clone().options(&self.settings);
             }
             self.id = next;
+            self.start_wakeups();
+        }
+    }
+
+    /// Starts the wakeup ticker of the session now current (AGY-GAP-07): leaving the
+    /// previous session already stopped its own ticker through `clear_session_access`
+    /// or `clear_tasks`.
+    pub(crate) fn start_wakeups(&self) {
+        if let Some(id) = &self.id {
+            let _runtime = self.runtime.enter();
+            let _ = self.engine.start_wakeup_loop(id);
         }
     }
 }
@@ -380,6 +404,7 @@ fn connect(chat: &mut Chat, mut model: model::Model) -> Result<String> {
     next.model = model;
     let mut engine = next.engine(&chat.store)?;
     engine.inherit_session(&chat.engine, chat.id.as_deref());
+    chat.engine.stage_handoff(engine.model());
     next.apply_child_env();
     chat.settings = next;
     // The rebuilt engine continues the run's token count.
@@ -418,6 +443,12 @@ struct Args {
     // Legacy flag: all copy modes now use the same layout.
     #[arg(long, hide = true, value_parser = ["classic", "clean", "on", "off"])]
     copy_mode: Option<String>,
+    /// 安装脚本专用：用内置解压器解开离线语音包
+    #[arg(long, hide = true, value_name = "ARCHIVE", requires = "extract_voice_into")]
+    extract_voice_archive: Option<PathBuf>,
+    /// --extract-voice-archive 的空目标目录
+    #[arg(long, hide = true, value_name = "DIR")]
+    extract_voice_into: Option<PathBuf>,
     /// Linux：作为首个参数，脱离终端运行单轮请求，返回运行编号
     #[cfg(target_os = "linux")]
     #[arg(long, requires = "single_prompt", conflicts_with = "output_format")]
@@ -457,6 +488,9 @@ struct Args {
     /// 指定 Lyon SQLite 数据库副本
     #[arg(long, env = "LYON_RUST_DB")]
     db: Option<PathBuf>,
+    /// 启动无头 ACP / JSON-RPC 2.0 stdio 服务网关
+    #[arg(long)]
+    acp: bool,
     /// 列出当前目录的主会话
     #[arg(long, conflicts_with_all = ["session", "latest"])]
     list: bool,
@@ -555,6 +589,18 @@ struct Args {
     /// 单轮工具调用硬上限（1–2000，显式设置即固定）。默认主控最多 5000 次，连续重复会提前停止；预算拦截不扣执行次数。
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=2000))]
     max_tool_calls: Option<u16>,
+    /// 单轮费用硬上限（正整数费用单位）；未指定不限制
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_cost_units: Option<u64>,
+    /// 每千输入 token 的费用单位（需配合 --max-cost-units）
+    #[arg(long, allow_hyphen_values = true)]
+    cost_in_per_ktok: Option<i64>,
+    /// 每千输出 token 的费用单位（需配合 --max-cost-units）
+    #[arg(long, allow_hyphen_values = true)]
+    cost_out_per_ktok: Option<i64>,
+    /// 单轮截止时间，例如 30s、2m、500ms；未指定不限制
+    #[arg(long, value_parser = parse_timeout_value)]
+    turn_timeout: Option<std::time::Duration>,
     /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
     #[arg(long, requires = "single_prompt")]
     max_read_calls: Option<usize>,
@@ -1080,7 +1126,7 @@ fn execution_report(policy: permissions::Permissions, root: &std::path::Path, ex
     let auto = permissions::global_auto();
     let sandbox = policy.effective_sandbox();
     let backend = sandbox.backend();
-    let network = sandbox::SandboxPolicy::network_policy();
+    let network = sandbox.effective_network();
     let sources = sources(policy, root, execution, &origin);
     let mut approvals = serde_json::Map::new();
     for (name, field, level) in [
@@ -1174,7 +1220,7 @@ fn runtime_json(
         "sandbox_backend": sandbox_backend,
         "sandbox_assurance": sandbox_assurance,
         "execution_report": execution_report(policy, &std::env::current_dir().and_then(|p| p.canonicalize()).unwrap_or_default(), execution, origin),
-        "shell_network_policy": sandbox::SandboxPolicy::network_policy(),
+        "shell_network_policy": sandbox.effective_network(),
         "permissions": {
             "read": policy.read.label(), "write": policy.write.label(),
             "shell": mutable(policy.shell), "web": mutable(policy.web), "mcp": mutable(policy.mcp),
@@ -1224,9 +1270,19 @@ fn run() -> Result<()> {
     platform::keep_host_pipes_private()?;
     crate::i18n::set(crate::i18n::startup());
     let mut args = Args::parse();
+    if args.acp {
+        return run_acp_stdio(&args);
+    }
     if let Some(cluster::Cluster::Install { dir, skip_voice }) = args.cluster.as_ref() {
         let dir = dir.clone().unwrap_or_else(update::default_install_dir);
         println!("{}", update::install_with_voice(&dir, *skip_voice)?);
+        return Ok(());
+    }
+    if let Some(archive) = args.extract_voice_archive.take() {
+        let Some(into) = args.extract_voice_into.take() else {
+            return Err("--extract-voice-archive 需要 --extract-voice-into".into());
+        };
+        voice::unpack_voice_archive(&archive, &into)?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -1566,9 +1622,20 @@ fn run() -> Result<()> {
         store,
         id,
         runtime: runtime.handle().clone(),
+        envelope: Default::default(),
     };
     if let Some(limit) = args.max_tool_calls {
         chat.engine = chat.engine.with_max_tool_calls(limit.into());
+    }
+    if let Some(units) = args.max_cost_units {
+        chat.engine = chat.engine.with_cost_limit(
+            units,
+            args.cost_in_per_ktok.unwrap_or(0).max(0) as u64,
+            args.cost_out_per_ktok.unwrap_or(0).max(0) as u64,
+        );
+    }
+    if let Some(timeout) = args.turn_timeout {
+        chat.engine = chat.engine.with_turn_timeout(timeout);
     }
     chat.engine.max_read_calls = args.max_read_calls;
     if let Some(path) = args.batch {
@@ -1587,7 +1654,6 @@ fn run() -> Result<()> {
             engine: chat.engine.cancellable_job(),
             ..chat
         };
-        // Name the session before any work starts, so an interrupted run can be resumed.
         if prompt.trim().is_empty() {
             return Err(crate::t!("输入不能为空").into());
         }
@@ -1597,6 +1663,7 @@ fn run() -> Result<()> {
                     .create(&prompt.chars().take(60).collect::<String>()),
             )?);
         }
+        chat.start_wakeups();
         let id = chat.id.as_deref().unwrap_or_default();
         eprintln!(
             "{}",
@@ -1708,10 +1775,9 @@ fn fallback_models(
                 })
             })
             .collect::<Result<Vec<_>>>()?,
-        None => match primary.profile.as_deref() {
-            Some(profile) => profiles::fallbacks(profile)?,
-            None => Vec::new(),
-        },
+        // Automatic profile/environment fallback runs inside the engine's same-step loop,
+        // preserving committed tool results instead of replaying a new turn.
+        None => Vec::new(),
     };
     resolved
         .into_iter()
@@ -1724,24 +1790,16 @@ fn fallback_models(
         .collect()
 }
 
+#[cfg(test)]
 fn fallback_vision<'a>(
-    primary: &model::Model,
-    fallbacks: &'a [model::Model],
-    options: Option<&Verification>,
-    cached: impl Fn(&model::Model) -> vision::Status,
+    _primary: &model::Model,
+    _fallbacks: &'a [model::Model],
+    _options: Option<&Verification>,
+    _cached: impl Fn(&model::Model) -> vision::Status,
 ) -> Option<&'a model::Model> {
-    if fallbacks.is_empty()
-        || options.is_some_and(|options| options.vision.is_some())
-        || cached(primary) != vision::Status::Mismatch
-    {
-        return None;
-    }
-    fallbacks.iter().find(|candidate| {
-        candidate.profile == primary.profile
-            && candidate.same_endpoint(primary)
-            && candidate.name != primary.name
-            && cached(candidate) == vision::Status::Verified
-    })
+    // Vision has its own configured model; an execution fallback must never become the
+    // image reviewer (different capability, credential scope and failure domain).
+    None
 }
 
 /// The session on another model, the way `/models` switches it: the model's own effort
@@ -1751,18 +1809,39 @@ async fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize
     let mut settings = chat.settings.clone();
     settings.effort = model.effort;
     settings.model = model.clone();
-    let mut engine = settings.engine_for(model, &chat.store)?;
-    engine.max_read_calls = chat.engine.max_read_calls;
-    engine.inherit_usage(&chat.engine).await;
+    let engine = chat.engine.clone().active_model(model).continuing_budget();
     let engine = match max_tool_calls {
         Some(limit) => engine.with_max_tool_calls(limit),
         None => engine,
     };
+    let engine = engine.inherit_hard_limits(&chat.engine);
     Ok(Chat {
         settings,
         engine: engine.cancellable_job(),
         ..chat.clone()
     })
+}
+
+fn parse_timeout_value(raw: &str) -> std::result::Result<std::time::Duration, String> {
+    let raw = raw.trim();
+    let (number, scale) = if let Some(value) = raw.strip_suffix("ms") {
+        (value, 1)
+    } else if let Some(value) = raw.strip_suffix('s') {
+        (value, 1_000)
+    } else if let Some(value) = raw.strip_suffix('m') {
+        (value, 60_000)
+    } else {
+        (raw, 1_000)
+    };
+    let amount: u64 = number
+        .parse()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "--turn-timeout must be a positive duration".to_owned())?;
+    let millis = amount
+        .checked_mul(scale)
+        .ok_or_else(|| "--turn-timeout must be a positive duration".to_owned())?;
+    Ok(std::time::Duration::from_millis(millis))
 }
 
 /// Whether the session's active turn already holds the user's request; a `-f` file
@@ -1791,11 +1870,29 @@ fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
             })
     };
     let cont = crate::t!("继续完成上一条任务");
-    let Some(active) = messages.iter().rev().find(|message| {
-        message["role"] == "user" && message["content"].as_str() != Some(cont)
+    let Some(index) = messages.iter().rposition(|message| {
+        message["role"] == "user"
+            && message["lyon_user_turn"] != false
+            && message["content"].as_str() != Some(cont)
     }) else {
         return false;
     };
+    // A reply that follows the latest genuine request before any continuation turn means
+    // it already committed; a stored interruption marker (failed or cancelled turn) is not a
+    // reply, an assistant turn that only proposed tool calls is an intermediate step of this
+    // request, and the reply to a continuation belongs to that later model.
+    let committed = messages[index + 1..]
+        .iter()
+        .take_while(|message| !(message["role"] == "user" && message["content"].as_str() == Some(cont)))
+        .any(|message| {
+            message["role"] == "assistant"
+                && message.get("lyon_interruption").is_none()
+                && !message["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty())
+        });
+    if committed {
+        return false;
+    }
+    let active = &messages[index];
     match &active["content"] {
         serde_json::Value::String(text) => matches(text),
         serde_json::Value::Array(parts) => {
@@ -1808,16 +1905,26 @@ fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
 /// The prompt for the model taking over: the failed turn already stored the user's
 /// request in the session, so the next model is asked to finish it rather than sent a
 /// second copy.
-async fn continued(chat: &Chat, prompt: &str) -> String {
-    let stored = match &chat.id {
-        Some(id) => chat.store.load(id).await.is_ok_and(|messages| asks(&messages, prompt)),
-        None => false,
+async fn continued(chat: &Chat, prompt: &str) -> Result<String> {
+    let Some(id) = &chat.id else { return Ok(prompt.to_owned()); };
+    match chat.store.continuation_eligible(id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            // An uncommitted tool call or an active turn budget must be reconciled
+            // before another model can continue this session.
+            return Err("上一条回合尚未完成提交（存在未确认工具或进行中的回合预算），拒绝自动切换模型继续；请先恢复并核对会话".into());
+        }
+        Err(error) => return Err(format!("无法核对上一条回合的提交边界，拒绝自动切换模型继续: {error}").into()),
+    }
+    let stored = match chat.store.load(id).await {
+        Ok(messages) => asks(&messages, prompt),
+        Err(error) => return Err(format!("无法读取会话历史，拒绝自动切换模型继续: {error}").into()),
     };
-    if stored {
+    Ok(if stored {
         crate::t!("继续完成上一条任务").to_owned()
     } else {
         prompt.to_owned()
-    }
+    })
 }
 
 /// One `-p` turn on the session's model, then on each fallback while the failure is one
@@ -1845,12 +1952,7 @@ async fn ask_with_fallback(
     }
     loop {
         chat.engine.outer_fallback = !fallbacks.is_empty();
-        // A switch builds a fresh engine. Only the remaining chain can supply its image reviewer.
-        let options = VERIFICATION.get();
-        if let Some(vision) = fallback_vision(&chat.engine.model(), &fallbacks, options, vision::cached) {
-            let review = options.and_then(|options| options.review.clone());
-            chat.engine = chat.engine.with_review_models(Some(vision.clone()), review);
-        }
+        // Vision never inherits an execution fallback: it keeps its own configured model.
         // A failure the next model may survive is reported by the turn that ends the run.
         let mut refused = None;
         let result = {
@@ -1892,7 +1994,7 @@ async fn ask_with_fallback(
             }
             result => return result,
         };
-        let reason = model::switchable(&error.to_string()).filter(|_| !fallbacks.is_empty());
+        let reason = model::switchable_error(&*error).filter(|_| !fallbacks.is_empty());
         let Some(reason) = reason else {
             // Nothing takes over, so the run ends here: a first request refused for quota
             // or authentication also names the models a recent probe found ok.
@@ -1921,7 +2023,7 @@ async fn ask_with_fallback(
                 ),
             }
         );
-        prompt = continued(&chat, &prompt).await;
+        prompt = continued(&chat, &prompt).await?;
         chat = switched(&chat, next, max_tool_calls).await?;
     }
 }
@@ -2056,6 +2158,11 @@ async fn ask_turn(
     let (answer, output) = tokio::join!(answer, async {
         // A single slow-start notice, not model content or proof of progress.
         let mut first = matches!(format, Some(Output::Text | Output::StreamJson));
+        // Every event of this turn carries the same task id and an increasing task_seq,
+        // so a piped stream-json consumer and an attached terminal replay the same trace.
+        let mut envelope = progress::Envelope::default();
+        let stamp0 = envelope.begin_for(&prompt);
+        let task_id = stamp0.task_id.clone().unwrap_or_default();
         loop {
             let event = if first {
                 first = false;
@@ -2077,7 +2184,7 @@ async fn ask_turn(
                             "type":"progress", "source":"system", "phase":"waiting",
                             "goal":"respond_to_request", "step":"first_response", "waiting_for":"model", "next":"continue_turn",
                             "elapsed_ms":started.elapsed().as_millis(), "action_required":false,
-                            "session":id, "text":text,
+                            "session":id, "text":text, "category":"meta", "task_id":task_id, "task_seq":envelope.stamp().task_seq,
                         });
                         if let Err(error) = writeln!(io::stdout(), "{notice}") {
                             chat.engine.try_cancel();
@@ -2106,7 +2213,7 @@ async fn ask_turn(
                     // confirmed final answer instead, never the unconfirmed stream.
                     progress::Event::PollWarning => writeln!(io::stderr(), "{}", progress::poll_label()),
                     progress::Event::Checking => writeln!(io::stderr(), "{}", progress::checking_label()),
-                    progress::Event::Steered { text, mode, skipped_tools } => {
+                    progress::Event::Steered { text, mode, skipped_tools, .. } => {
                         let skip_note = if *skipped_tools > 0 {
                             format!(", skipped={skipped_tools}")
                         } else {
@@ -2153,7 +2260,7 @@ async fn ask_turn(
                     _ => continue,
                 }
             } else if format == Some(Output::StreamJson) {
-                writeln!(io::stdout(), "{}", event.json(&id))
+                writeln!(io::stdout(), "{}", event.stamped_json(&id, &envelope.stamp()))
             } else {
                 continue;
             };
@@ -2162,8 +2269,12 @@ async fn ask_turn(
                 return Err(error);
             }
         }
-        Ok(())
+        // The terminal records below close the same stamped trace: the last
+        // per-task sequence the stream emitted, so `task_seq` stays monotonic.
+        Ok(envelope.stamp())
     });
+    // The stamp of the stream's last record, for the terminal `error`/`result` payloads.
+    let stamp = output.as_ref().map(|s| s.clone()).unwrap_or_default();
     let background = if tools.detached && answer.is_ok() && output.is_ok() {
         match tokio::time::timeout(std::time::Duration::from_secs(3600), chat.engine.drain_tasks(&id)).await {
             Ok(tasks) => write_background_finals(io::stdout().lock(), &id, tasks),
@@ -2200,12 +2311,14 @@ async fn ask_turn(
                 "turn_failed",
                 serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "error": msg}),
             );
-            let handed_over = can_switch && model::switchable(&msg).is_some();
+            let handed_over = can_switch && model::switchable_error(&*err).is_some();
             if !handed_over && matches!(format, Some(Output::Json | Output::StreamJson)) {
                 let mut payload = serde_json::json!({
                     "type": "error",
                     "session": id,
                     "ok": false,
+                    "task_id": stamp.task_id.clone().unwrap_or_default(),
+                    "task_seq": stamp.task_seq,
                     "tools": tools.to_json(),
                     "model": model_name,
                     "elapsed_ms": elapsed_ms,
@@ -2254,6 +2367,8 @@ async fn ask_turn(
                 "type": "result",
                 "session": id,
                 "ok": stop_reason.is_none(),
+                "task_id": stamp.task_id.clone().unwrap_or_default(),
+                "task_seq": stamp.task_seq,
                 "stop_reason": stop_reason,
                 "verification": tools.verdict,
                 "tools": tools.to_json(),
@@ -2424,7 +2539,7 @@ fn format_tokens_short(n: u64) -> String {
 
 fn active_model_label(chat: &Chat) -> String {
     let model = chat.engine.model();
-    let spec = model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.origin()));
+    let spec = model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.endpoint_scope()), &model.account_scope());
     if !spec.is_configurable() {
         return model.name.clone();
     }
@@ -2490,7 +2605,43 @@ fn permissions(s: &Settings) -> String {
     )
 }
 
+
+fn run_acp_stdio(args: &Args) -> Result<()> {
+    let db_path = match args.db.clone().or_else(|| args.store.clone()) {
+        Some(path) => path,
+        None => {
+            let dir = platform::data_root()?;
+            std::fs::create_dir_all(&dir)?;
+            dir.join("sessions.db")
+        }
+    };
+    let model = if args.base_url.is_some() || args.model.is_some() || args.profile.is_some() {
+        selected_model(args)?
+    } else {
+        None
+    };
+    let change = permission_cli(args);
+    let perms = permissions::Permissions::default().apply(&change);
+    acp::run_stdio(db_path, model, perms)
+}
+
+struct DesktopdExitGuard;
+
+impl Drop for DesktopdExitGuard {
+    fn drop(&mut self) {
+        p5_runtime::shutdown_p5_runtime();
+        p4_runtime::shutdown_p4_runtime();
+        if let Err(e) = codeintel::shutdown_global_lsp_pool() {
+            eprintln!("Lyon: codeintel LSP shutdown error: {e}");
+        }
+        if let Err(e) = desktop::shutdown_desktopd_client() {
+            eprintln!("Lyon: desktopd shutdown error: {e}");
+        }
+    }
+}
+
 fn main() {
+    let _desktopd_guard = DesktopdExitGuard;
     if let Ok(exe) = std::env::current_exe() {
         update::cleanup(&exe);
     }
@@ -2502,6 +2653,14 @@ fn main() {
             return;
         }
         report_error(&format!("Lyon: {error}"));
+        p5_runtime::shutdown_p5_runtime();
+        p4_runtime::shutdown_p4_runtime();
+        if let Err(e) = codeintel::shutdown_global_lsp_pool() {
+            eprintln!("Lyon: codeintel LSP shutdown error: {e}");
+        }
+        if let Err(e) = desktop::shutdown_desktopd_client() {
+            eprintln!("Lyon: desktopd shutdown error: {e}");
+        }
         std::process::exit(1);
     }
 }
@@ -2883,80 +3042,30 @@ mod tests {
     }
 
     #[test]
-    fn print_vision_uses_only_verified_models_on_the_current_service_in_order() -> Result<()> {
+    fn print_vision_never_inherits_execution_fallbacks() -> Result<()> {
         use vision::Status;
         let base = "https://example.org/v1";
         let mut primary = model::Model::new(base, None, "main")?;
         primary.profile = Some("local".into());
-        let named = |name: &str| {
-            let mut model = primary.clone();
-            model.name = name.into();
-            model
-        };
-        let mut other_profile = named("other-profile");
-        other_profile.profile = Some("remote".into());
-        let mut other_path = model::Model::new("https://example.org/v2", None, "other-path")?;
-        other_path.profile = primary.profile.clone();
-        let mut responses = named("responses");
-        responses.set_api(model::Api::Responses).unwrap();
-        let chain = [
-            other_profile, other_path, responses, named("unknown"), named("backup"),
-            named("first"), named("second"),
-        ];
-        let cached = |model: &model::Model| match model.name.as_str() {
-            "main" | "backup" => Status::Mismatch,
-            "unknown" => Status::Unknown,
-            _ => Status::Verified,
-        };
-        let selected = fallback_vision(&primary, &chain, None, cached).unwrap();
-        assert_eq!(selected.name, "first");
-        assert!(fallback_vision(&chain[0], &chain[1..], None, cached).is_none());
-        let selected = fallback_vision(&chain[4], &chain[5..], None, cached).unwrap();
-        assert_eq!(selected.name, "first");
-        Ok(())
-    }
-
-    #[test]
-    fn print_vision_requires_a_mismatch_and_never_overrides_explicit_vision() -> Result<()> {
-        use vision::Status;
-        let primary = model::Model::new("https://example.org/v1", None, "main")?;
-        let chain = fallback_models(
-            Some("backup"),
-            &primary,
-            Some("https://example.org/v1"),
-            &Overrides::default(),
-            None,
-        )?;
-        for status in [
-            Status::Unknown,
-            Status::Verified,
-            Status::Timeout,
-            Status::Error,
-        ] {
-            assert!(
-                fallback_vision(&primary, &chain, None, |model| {
-                    if model.name == "main" {
-                        status
-                    } else {
-                        Status::Verified
-                    }
-                })
-                .is_none()
-            );
-        }
-        let mut options = Verification {
+        let mut backup = primary.clone();
+        backup.name = "backup".into();
+        let chain = [backup];
+        let cached = |_model: &model::Model| Status::Mismatch;
+        assert!(fallback_vision(&primary, &chain, None, cached).is_none());
+        let options = Verification {
             vision: None,
             review: Some(primary.clone()),
             quality: String::new(),
             verify: String::new(),
         };
-        let cached = |model: &model::Model| {
-            if model.name == "main" { Status::Mismatch } else { Status::Verified }
+        assert!(fallback_vision(&primary, &chain, Some(&options), |_| Status::Verified).is_none());
+        let explicit = Verification {
+            vision: Some(primary.clone()),
+            review: Some(primary.clone()),
+            quality: String::new(),
+            verify: String::new(),
         };
-        let selected = fallback_vision(&primary, &chain, Some(&options), cached).unwrap();
-        assert_eq!(selected.name, "backup");
-        options.vision = Some(primary.clone());
-        assert!(fallback_vision(&primary, &chain, Some(&options), |_| panic!("unexpected cache read")).is_none());
+        assert!(fallback_vision(&primary, &chain, Some(&explicit), |_| Status::Verified).is_none());
         Ok(())
     }
 
@@ -3029,6 +3138,23 @@ mod tests {
         assert!(asks(&[user(json!("fix")), json!({"role":"system","content":"note"})], "fix"));
         // No user message at all: nothing is asked.
         assert!(!asks(&[json!({"role":"assistant","content":"fix"})], "fix"));
+        // Persisted synthetic user messages (steering/notices) are not genuine requests.
+        let synthetic = |content: serde_json::Value| {
+            json!({"role":"user", "content":content, "lyon_user_turn":false})
+        };
+        assert!(!asks(&[synthetic(json!("fix"))], "fix"));
+        assert!(!asks(
+            &[
+                user(json!("fix")),
+                json!({"role":"assistant","content":"done"}),
+                synthetic(json!("fix")),
+            ],
+            "fix"
+        ));
+        assert!(asks(
+            &[user(json!("fix")), synthetic(json!("a stored notice"))],
+            "fix"
+        ));
     }
 
     #[test]
@@ -3054,7 +3180,8 @@ mod tests {
             ("200 OK", recovered()),
         ]);
         let (rt, chat, root) = print_chat(&base, "quota")?;
-        let fallback = model::Model::new(&base, None, "backup")?;
+        let mut fallback = model::Model::new(&base, None, "backup")?;
+        fallback.effort = crate::Effort::High;
         let (id, text) = rt.block_on(ask_with_fallback(
             &chat,
             "summarize the repo".into(),
@@ -3072,6 +3199,9 @@ mod tests {
             second.contains(r#""model":"backup""#) && second.contains("继续完成上一条任务"),
             "the fallback is asked to finish the stored request: {second}"
         );
+        assert!(second.contains(r#""reasoning_effort":"high""#), "fallback keeps its configured effort: {second}");
+        let budget = chat.store.load_turn_budget(&id)?.expect("shared fallback budget");
+        assert_eq!((budget.requests, budget.state.as_str()), (2, "settled"), "terminal refund must not reset fallback accounting");
         assert!(requests.try_recv().is_err(), "no third request");
         let messages = rt.block_on(chat.store.load(&id))?;
         assert!(asks(&messages, "summarize the repo"));
@@ -3079,6 +3209,63 @@ mod tests {
         drop((chat, rt));
         std::fs::remove_dir_all(&root)?;
         handle.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn continued_refuses_uncommitted_tool_calls_and_active_budget() -> Result<()> {
+        use serde_json::json;
+        let (base, _requests, _handle) = serve(vec![]);
+        let (rt, mut chat, root) = print_chat(&base, "continued")?;
+        let id = rt.block_on(chat.store.create("continued-check"))?;
+        chat.id = Some(id.clone());
+        assert_eq!(rt.block_on(continued(&chat, "summarize"))?, "summarize");
+        rt.block_on(chat.store.append(&id, 0, &[json!({"role":"user","content":"summarize"})]))?;
+        let prompt = rt.block_on(continued(&chat, "summarize"))?;
+        assert!(prompt.contains("继续完成上一条任务"), "{prompt}");
+        rt.block_on(chat.store.append(&id, 1, &[json!({
+            "role":"assistant","content":"","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}}]
+        })]))?;
+        let error = rt.block_on(continued(&chat, "summarize")).unwrap_err().to_string();
+        assert!(error.contains("尚未完成提交"), "{error}");
+
+        let active = rt.block_on(chat.store.create("continued-budget"))?;
+        rt.block_on(chat.store.append(&active, 0, &[json!({"role":"user","content":"finish"})]))?;
+        chat.store.save_turn_budget(&active, 1, "reserved", 1, 10, 10, 10, 100)?;
+        chat.id = Some(active);
+        let error = rt.block_on(continued(&chat, "finish")).unwrap_err().to_string();
+        assert!(error.contains("尚未完成提交"), "{error}");
+        drop((chat, rt));
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// A checkpointed tool exchange followed by an interruption left the request open: the
+    /// intermediate assistant record proposed tools, it did not answer the user, so the
+    /// fallback must continue the work instead of resubmitting the original prompt.
+    #[test]
+    fn continued_continues_after_a_checkpointed_tool_exchange_and_interruption() -> Result<()> {
+        use serde_json::json;
+        let (base, _requests, _handle) = serve(vec![]);
+        let (rt, mut chat, root) = print_chat(&base, "tool-continued")?;
+        let id = rt.block_on(chat.store.create("tool-exchange"))?;
+        chat.id = Some(id.clone());
+        rt.block_on(chat.store.append(&id, 0, &[json!({"role":"user","content":"refactor the parser"})]))?;
+        rt.block_on(chat.store.append(&id, 1, &[json!({
+            "role":"assistant",
+            "content":"",
+            "tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}}]
+        })]))?;
+        rt.block_on(chat.store.append(&id, 2, &[json!({"role":"tool","tool_call_id":"call-1","content":"fn main() {}"})]))?;
+        rt.block_on(chat.store.append(&id, 3, &[json!({
+            "role":"assistant","content":"工具执行后回合中止。","lyon_interruption":"cancelled"
+        })]))?;
+        let prompt = rt.block_on(continued(&chat, "refactor the parser"))?;
+        assert!(prompt.contains("继续完成上一条任务"), "the interrupted tool turn is unfinished: {prompt}");
+        rt.block_on(chat.store.append(&id, 4, &[json!({"role":"assistant","content":"done"})]))?;
+        assert_eq!(rt.block_on(continued(&chat, "refactor the parser"))?, "refactor the parser");
+        drop((chat, rt));
+        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 
@@ -3325,6 +3512,42 @@ mod tests {
         assert_eq!(info["sandbox_assurance"], if backend == "unavailable" { "UNAVAILABLE" } else { "PARTIAL" });
         assert_eq!(info["permissions"]["write"], "deny");
         assert_eq!(info["permissions"]["shell"], "deny");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readonly_report_uses_effective_network_denial() -> Result<()> {
+        let marker = "LYON_TEST_READONLY_NETWORK_CHILD";
+        if std::env::var_os(marker).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::readonly_report_uses_effective_network_denial"])
+                .env("LYON_SHELL_NETWORK", "allow")
+                .env(marker, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return Ok(());
+        }
+        assert_eq!(sandbox::SandboxPolicy::network_policy(), "allow");
+        let options = Verification::resolve(None, None, "standard".into(), "auto".into(), true)?;
+        let read_only = permissions::Permissions {
+            sandbox: sandbox::SandboxPolicy::ReadOnly,
+            ..permissions::Permissions::default()
+        };
+        let report = execution_report(read_only, std::path::Path::new("/"), Execution::Auto, Origin::default());
+        assert_eq!(report["network"], "deny");
+        let info = runtime_json(None, &options, read_only, Execution::Auto, vision::Status::Unknown, Origin::default());
+        assert_eq!(info["shell_network_policy"], "deny");
+        assert_eq!(info["execution_report"]["network"], "deny");
+        let off = permissions::Permissions {
+            sandbox: sandbox::SandboxPolicy::Off,
+            ..permissions::Permissions::default()
+        };
+        assert_eq!(
+            execution_report(off, std::path::Path::new("/"), Execution::Auto, Origin::default())["network"],
+            "allow"
+        );
         Ok(())
     }
 

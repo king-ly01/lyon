@@ -1,0 +1,16 @@
+{
+  "contract": "codeintel",
+  "payload": {
+    "files": [
+      "src/lib.rs",
+      "src/engine.rs"
+    ],
+    "injection_position": "tail",
+    "kv_cache_prefix_preserved": true,
+    "map_text": "src/lib.rs: fn main\nsrc/engine.rs: struct Engine",
+    "token_budget": 1200,
+    "token_count": 812,
+    "truncated": false
+  },
+  "type": "RepoMapResponse"
+}

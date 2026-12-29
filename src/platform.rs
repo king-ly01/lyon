@@ -3,8 +3,9 @@
 //! below it is reached with `openat` and `NOFOLLOW`, so no link on the way is followed and
 //! no listing is redirected. On Windows a directory is a canonical path, and every
 //! component of a chain is opened by path with `FILE_FLAG_OPEN_REPARSE_POINT`, then the
-//! handle is asked what it is: a reparse point (a symbolic link or junction) or anything
-//! but the expected kind of entry is refused.
+//! handle is asked what it is: only ordinary entries and explicit Cloud Files reparse
+//! tags are accepted; symbolic links, junctions/mount points, unknown tags and anything
+//! but the expected kind of entry are refused.
 //!
 //! The process layer lives here as well: the shell a command runs through, the tree a
 //! child leads, and the signal that ends this program. The Unix arm of each is the system
@@ -58,9 +59,84 @@ fn temporary_name() -> String {
     format!(".lyon-{}-{}", std::process::id(), serial())
 }
 
+/// Windows transient policy: a scanner/process hold is access denied (5), sharing
+/// violation (32) or lock violation (33). A destination collision (80/183) is never
+/// transient. Kept separate from native classification so Unix raw codes are not read
+/// through the Win32 table.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_transient_io(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+        || (error.raw_os_error().is_none()
+            && error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Native classifier: only Windows reads the Win32 transient table. Unix keeps the
+/// installer's original rule and retries a genuine permission denial however it was
+/// classified; no errno is ever read through the Win32 table, so EIO (5) on Unix is not
+/// mistaken for a scanner hold.
+pub(crate) fn transient_io(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        windows_transient_io(error)
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+    }
+}
+
+/// Bounded transient retry shared by updater and publication paths. Sleeps are
+/// injected so tests observe the exact policy and attempts without waiting.
+pub(crate) fn retry_transient_with<T, F, S>(op: F, sleep: S) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+    S: FnMut(std::time::Duration),
+{
+    retry_transient_with_policy(op, sleep, transient_io)
+}
+
+pub(crate) fn retry_transient_with_policy<T, F, S, P>(
+    mut op: F,
+    mut sleep: S,
+    transient: P,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+    S: FnMut(std::time::Duration),
+    P: Fn(&std::io::Error) -> bool,
+{
+    const DELAYS: [u64; 5] = [100, 200, 400, 800, 1000];
+    let mut last = None;
+    for (i, ms) in std::iter::once(&0u64).chain(DELAYS.iter()).enumerate() {
+        if i > 0 {
+            sleep(std::time::Duration::from_millis(*ms));
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if transient(&error) => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "transient filesystem operation failed",
+        )
+    }))
+}
+
+pub(crate) fn retry_transient<T, F>(op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    retry_transient_with(op, std::thread::sleep)
+}
+
 // The Win32 values, which `std` keeps to itself; the `windows` crate is not a dependency.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
 /// Opens the entry itself, never what it points to.
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -141,6 +217,57 @@ mod raw {
         index_low: u32,
     }
 
+    /// `FILE_ATTRIBUTE_TAG_INFO`.
+    #[repr(C)]
+    struct FILE_ATTRIBUTE_TAG_INFO {
+        attributes: u32,
+        reparse_tag: u32,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        #[link_name = "SHGetFolderPathW"]
+        fn sh_get_folder_path(
+            hwnd: *mut c_void,
+            csidl: i32,
+            token: *mut c_void,
+            flags: u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+
+    /// The user's local application data directory, as the system's own configuration
+    /// names it. Reading it from the environment instead would let two processes of one
+    /// user that were started with different `TEMP` values disagree about a lock.
+    pub(super) fn local_app_data() -> std::io::Result<std::ffi::OsString> {
+        use std::os::windows::ffi::OsStringExt;
+        const CSIDL_LOCAL_APPDATA: i32 = 0x001c;
+        const CSIDL_FLAG_CREATE: i32 = 0x8000;
+        const MAX_PATH: usize = 260;
+        let mut buffer = [0u16; MAX_PATH + 1];
+        // SAFETY: `buffer` holds `MAX_PATH + 1` units and the call writes at most
+        // `MAX_PATH` of them, terminating the path with NUL.
+        let code = unsafe {
+            sh_get_folder_path(
+                std::ptr::null_mut(),
+                CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE,
+                std::ptr::null_mut(),
+                0,
+                buffer.as_mut_ptr(),
+            )
+        };
+        if code < 0 {
+            return Err(std::io::Error::other(format!(
+                "no local application data directory: {code:#x}"
+            )));
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        Ok(std::ffi::OsString::from_wide(&buffer[..end]))
+    }
+
     unsafe extern "system" {
         #[link_name = "MoveFileW"]
         pub(super) fn move_file(from: *const u16, to: *const u16) -> i32;
@@ -150,6 +277,37 @@ mod raw {
             handle: *mut c_void,
             info: *mut BY_HANDLE_FILE_INFORMATION,
         ) -> i32;
+
+        #[link_name = "GetFileInformationByHandleEx"]
+        fn get_file_information_by_handle_ex(
+            handle: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+
+        #[link_name = "GetSystemDirectoryW"]
+        fn get_system_directory_w(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    /// The Windows system directory (`C:\Windows\System32`), via the wide API.
+    pub(super) fn system_directory() -> std::io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = vec![0u16; 261];
+        loop {
+            let written = unsafe {
+                get_system_directory_w(buffer.as_mut_ptr(), buffer.len() as u32)
+            } as usize;
+            if written == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if written < buffer.len() {
+                return Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                    &buffer[..written],
+                )));
+            }
+            buffer.resize(written + 1, 0);
+        }
     }
 
     fn file_info(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -184,6 +342,28 @@ mod raw {
             u64::from(info.volume),
             (u64::from(info.index_high) << 32) | u64::from(info.index_low),
         ))
+    }
+
+    pub(super) fn reparse_tag(file: &File) -> std::io::Result<u32> {
+        const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+        let mut info = FILE_ATTRIBUTE_TAG_INFO {
+            attributes: 0,
+            reparse_tag: 0,
+        };
+        // SAFETY: the handle is open for the call and the buffer is one whole
+        // `FILE_ATTRIBUTE_TAG_INFO`.
+        if unsafe {
+            get_file_information_by_handle_ex(
+                file.as_raw_handle(),
+                FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast::<c_void>(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.reparse_tag)
     }
 
     /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
@@ -264,46 +444,54 @@ mod raw {
     const HKEY_CURRENT_USER: isize = -2147483647; // 0x8000_0001
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
 
-    pub(super) fn system_proxy() -> Option<String> {
-        let wide = |s: &str| {
-            s.encode_utf16()
-                .chain(std::iter::once(0))
-                .collect::<Vec<u16>>()
-        };
-        let sub_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-        let enable_name = wide("ProxyEnable");
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    }
+
+    fn reg_dword(sub_key: &[u16], name: &str) -> Result<u32, ()> {
+        let value_name = wide(name);
         let mut enabled: u32 = 0;
         let mut len: u32 = std::mem::size_of::<u32>() as u32;
         let status = unsafe {
             reg_get_value_w(
                 HKEY_CURRENT_USER,
                 sub_key.as_ptr(),
-                enable_name.as_ptr(),
+                value_name.as_ptr(),
                 RRF_RT_REG_DWORD,
                 std::ptr::null_mut(),
                 (&mut enabled as *mut u32).cast::<c_void>(),
                 &mut len,
             )
         };
-        if status != 0 || enabled == 0 {
-            return None;
+        if status != 0 || len != std::mem::size_of::<u32>() as u32 {
+            return Err(());
         }
-        let server_name = wide("ProxyServer");
+        Ok(enabled)
+    }
+
+    fn reg_sz(sub_key: &[u16], name: &str, limit: u32) -> Result<Option<String>, ()> {
+        let value_name = wide(name);
         let mut bytes: u32 = 0;
         let status = unsafe {
             reg_get_value_w(
                 HKEY_CURRENT_USER,
                 sub_key.as_ptr(),
-                server_name.as_ptr(),
+                value_name.as_ptr(),
                 RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut bytes,
             )
         };
-        if status != 0 || bytes == 0 || bytes > 8192 {
-            return None;
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != 0 || bytes == 0 || bytes > limit {
+            return Err(());
         }
         let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         let mut out_bytes = (buf.len() * 2) as u32;
@@ -311,15 +499,15 @@ mod raw {
             reg_get_value_w(
                 HKEY_CURRENT_USER,
                 sub_key.as_ptr(),
-                server_name.as_ptr(),
+                value_name.as_ptr(),
                 RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
                 buf.as_mut_ptr().cast::<c_void>(),
                 &mut out_bytes,
             )
         };
-        if status != 0 {
-            return None;
+        if status != 0 || out_bytes as usize > buf.len() * 2 {
+            return Err(());
         }
         let units = (out_bytes as usize) / 2;
         let trimmed = buf
@@ -329,8 +517,18 @@ mod raw {
             .copied()
             .take_while(|&u| u != 0)
             .collect::<Vec<_>>();
-        let raw = String::from_utf16(&trimmed).ok()?;
-        super::parse_windows_proxy_server(&raw)
+        String::from_utf16(&trimmed).map(Some).map_err(|_| ())
+    }
+
+    pub(super) fn system_proxy_policy() -> Option<super::ProxyPolicy> {
+        let sub_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let enabled = reg_dword(&sub_key, "ProxyEnable").ok()?;
+        if enabled == 0 {
+            return None;
+        }
+        let server = reg_sz(&sub_key, "ProxyServer", 8192).ok()??;
+        let overrides = reg_sz(&sub_key, "ProxyOverride", 8192).ok()?;
+        super::windows_proxy_policy(true, Some(&server), overrides.as_deref())
     }
 
     /// A job object that ends every process in it once its last handle closes, with
@@ -750,12 +948,19 @@ impl Dir {
     #[cfg(unix)]
     pub(crate) fn lock_key(&self) -> Result<(u64, u64)> {
         let meta = self.file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        match usable_identity((meta.dev(), meta.ino())) {
+            Some(key) => Ok(key),
+            // Without a stable identity two directories could share a lock or patch-map
+            // entry. Names are not available through this descriptor, so fail closed.
+            None => Err("filesystem does not expose a usable directory identity".into()),
+        }
     }
 
     #[cfg(windows)]
     pub(crate) fn lock_key(&self) -> Result<(u64, u64)> {
-        Ok(raw::lock_key(&open_checked(&self.path, true)?)?)
+        let checked = open_checked(&self.path, true)?;
+        let identity = identity_query(raw::lock_key(&checked))?;
+        Ok(lock_hash(identity, &self.path))
     }
 
     /// Unlike child_or_create, never claims an existing directory for rollback.
@@ -843,8 +1048,9 @@ impl Dir {
     }
 
     /// Locks the directory for exclusive use until the guard is dropped. The lock is
-    /// advisory and sits on the directory itself, so every writer that reaches a file
-    /// through this directory agrees on it.
+    /// advisory: on Unix it sits on the directory itself, on Windows on one regular file
+    /// per directory in the shared per-user lock directory. Either way every writer that
+    /// reaches a file through this directory agrees on it.
     pub fn lock(&self) -> Result<LockGuard> {
         #[cfg(unix)]
         {
@@ -854,37 +1060,56 @@ impl Dir {
         }
         #[cfg(windows)]
         {
-            // Win32 LockFileEx does not support directory handles (returns ERROR_INVALID_PARAMETER,
-            // os error 87). Validate the target directory first, then lock a deterministic regular
-            // file in the per-user temp lock directory so workspaces and config dirs stay clean.
-            open_checked(&self.path, true)?;
-            let canonical = self
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| self.path.clone());
-            let mut hash_a: u64 = 0xcbf29ce484222325;
-            let mut hash_b: u64 = 0x100000001b3;
-            for unit in canonical.as_os_str().encode_wide() {
-                hash_a = (hash_a ^ u64::from(unit)).wrapping_mul(0x100000001b3);
-                hash_b = (hash_b ^ u64::from(unit).rotate_left(7)).wrapping_mul(0x9e3779b97f4a7c15);
-            }
-            let locks_dir = std::env::temp_dir().join("lyon-locks");
-            std::fs::create_dir_all(&locks_dir)?;
-            let lock_path = locks_dir.join(format!("{hash_a:016x}{hash_b:016x}.lock"));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&lock_path)?;
-            let metadata = file.metadata()?;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file()
-            {
-                return Err(Reparse.into());
-            }
+            let file = self.lock_file()?;
             file.lock()?;
             Ok(LockGuard { file })
         }
+    }
+
+    /// Takes the same lock as [`Dir::lock`] only when nothing else holds it: `None` when
+    /// another holder has it. A contender proves contention with it instead of racing for
+    /// it and hoping a sleep was long enough.
+    #[cfg(test)]
+    pub fn try_lock(&self) -> Result<Option<LockGuard>> {
+        #[cfg(unix)]
+        {
+            let dir = self.reopen()?;
+            match dir.file.try_lock() {
+                Ok(()) => Ok(Some(LockGuard { dir })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let file = self.lock_file()?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(LockGuard { file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            }
+        }
+    }
+
+    /// The regular file this directory's lock rides on. Win32 LockFileEx does not support
+    /// directory handles (it answers ERROR_INVALID_PARAMETER, os error 87), so the target
+    /// directory is validated first and the lock sits on a file named by its identity in
+    /// the one shared per-user lock directory, so workspaces and config dirs stay clean.
+    #[cfg(windows)]
+    fn lock_file(&self) -> Result<File> {
+        let (hash_a, hash_b) = self.lock_key()?;
+        let lock_path = shared_lock_dir()?.join(format!("{hash_a:016x}{hash_b:016x}.lock"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&lock_path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
+            return Err(Reparse.into());
+        }
+        Ok(file)
     }
 
     /// Flushes what was written below it: on Unix the directory's entries; on Windows the
@@ -934,6 +1159,70 @@ pub(crate) struct Staged<'a> {
     name: String,
 }
 
+/// An identity is usable only when both its volume/device and file index are nonzero:
+/// some filesystems report `(volume, 0)`, which would merge every directory on the volume.
+pub(crate) fn usable_identity(identity: (u64, u64)) -> Option<(u64, u64)> {
+    (identity.0 != 0 && identity.1 != 0).then_some(identity)
+}
+
+/// The one lock directory every process of this user shares. Its location comes from the
+/// system's per-user configuration, never from this process's environment, so two
+/// processes started with different TMP/TEMP still lock the same file for one directory.
+#[cfg(windows)]
+fn shared_lock_dir() -> Result<PathBuf> {
+    let dir = PathBuf::from(raw::local_app_data()?).join("lyon").join("locks");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Filesystems may report that identity queries are unsupported (or answer with zero
+/// indices). Those fall back to the path hash; genuine I/O errors stay errors.
+#[cfg(any(windows, test))]
+fn unsupported_identity_query(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1 | 50 | 120))
+}
+
+#[cfg(any(windows, test))]
+fn identity_query(
+    query: std::io::Result<(u64, u64)>,
+) -> std::io::Result<Option<(u64, u64)>> {
+    match query {
+        Ok(key) => Ok(usable_identity(key)),
+        Err(error) if unsupported_identity_query(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn path_lock_hash(path: &Path, fold_case: bool) -> (u64, u64) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let spelling = canonical.to_string_lossy();
+    let normalized = if fold_case {
+        spelling.to_lowercase()
+    } else {
+        spelling.into_owned()
+    };
+    let mut hash_a: u64 = 0xcbf29ce484222325;
+    let mut hash_b: u64 = 0x100000001b3;
+    for unit in normalized.encode_utf16() {
+        hash_a = (hash_a ^ u64::from(unit)).wrapping_mul(0x100000001b3);
+        hash_b = (hash_b ^ u64::from(unit).rotate_left(7)).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    (hash_a, hash_b)
+}
+
+/// Stable key for directory locking. The checked `(volume, file index)` identity is
+/// preferred because aliases and case variants of one directory agree on it. Filesystems
+/// without usable IDs fall back to a deterministic case-normalized path hash, never the
+/// case-sensitive UTF-16 spelling.
+#[cfg(any(windows, test))]
+fn lock_hash(identity: Option<(u64, u64)>, path: &Path) -> (u64, u64) {
+    if let Some(key) = identity.and_then(usable_identity) {
+        return key;
+    }
+    path_lock_hash(path, true)
+}
+
 impl Staged<'_> {
     pub(crate) fn keep(mut self) -> String {
         std::mem::take(&mut self.name)
@@ -960,19 +1249,9 @@ impl Staged<'_> {
             let from = self.dir.below(&self.name)?;
             let to = self.dir.below(target)?;
             if replace {
-                std::fs::rename(from, to)?;
+                retry_transient(|| std::fs::rename(&from, &to))?;
             } else {
-                let wide = |path: &Path| {
-                    path.as_os_str()
-                        .encode_wide()
-                        .chain([0])
-                        .collect::<Vec<_>>()
-                };
-                let (from, to) = (wide(&from), wide(&to));
-                // SAFETY: both paths are nul-terminated and alive for the call.
-                if unsafe { raw::move_file(from.as_ptr(), to.as_ptr()) } == 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
+                move_no_replace(&from, &to)?;
             }
         }
         self.name.clear();
@@ -1012,8 +1291,9 @@ pub struct LockGuard {
 
 /// Opens `path` by walking down from the root of the file system through plain
 /// directories only; a missing directory is created when `create` is set.
-pub(crate) fn descend(mut dir: Dir, parts: &[&str], create: bool) -> Result<Dir> {
+pub(crate) fn descend<S: AsRef<str>>(mut dir: Dir, parts: &[S], create: bool) -> Result<Dir> {
     for part in parts {
+        let part = part.as_ref();
         dir = match dir.child(part) {
             Ok(dir) => dir,
             Err(error) if create && missing(error.as_ref()) => dir.child_or_create(part)?,
@@ -1025,7 +1305,7 @@ pub(crate) fn descend(mut dir: Dir, parts: &[&str], create: bool) -> Result<Dir>
 
 /// The components of an absolute path without `..`, each UTF-8.
 #[cfg(unix)]
-fn absolute(path: &Path) -> Result<Vec<&str>> {
+fn absolute(path: &Path) -> Result<Vec<String>> {
     let mut components = path.components();
     if !matches!(components.next(), Some(Component::RootDir)) {
         return Err("path must be absolute".into());
@@ -1033,7 +1313,7 @@ fn absolute(path: &Path) -> Result<Vec<&str>> {
     let mut parts = Vec::new();
     for component in components {
         match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?.to_owned()),
             Component::CurDir => (),
             _ => return Err("path must be absolute and cannot traverse parents".into()),
         }
@@ -1044,7 +1324,7 @@ fn absolute(path: &Path) -> Result<Vec<&str>> {
 /// The drive or share root of an absolute path, and the components below it without `..`,
 /// each UTF-8. `path` is not resolved: a link stays a component to refuse.
 #[cfg(windows)]
-fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
+fn rooted(path: &Path) -> Result<(PathBuf, Vec<String>)> {
     let mut components = path.components();
     let prefix = match components.next() {
         Some(component @ Component::Prefix(_)) => component,
@@ -1059,7 +1339,7 @@ fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
     let mut parts = Vec::new();
     for component in components {
         match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?.to_owned()),
             Component::CurDir => (),
             _ => return Err("path must be absolute and cannot traverse parents".into()),
         }
@@ -1068,16 +1348,90 @@ fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
 }
 
 /// The root of the file system holding the absolute `path`, and the components below it.
-pub(crate) fn root_and_parts(path: &Path) -> Result<(Dir, Vec<&str>)> {
+pub(crate) fn root_and_parts(path: &Path) -> Result<(Dir, Vec<String>)> {
     #[cfg(unix)]
     {
-        Ok((root_dir()?, absolute(path)?))
+        let parts = absolute(path)?;
+        if let Ok(anchor) = trusted_anchor(path) {
+            return Ok(anchor);
+        }
+        Ok((root_dir()?, parts))
     }
     #[cfg(windows)]
     {
         let (root, parts) = rooted(path)?;
         Ok((Dir::open_root(root)?, parts))
     }
+}
+
+
+/// A trusted existing user anchor (HOME or an XDG base directory) reached through
+/// system-managed prefix links, with every component below it kept no-follow.
+#[cfg(unix)]
+fn trusted_anchor(path: &Path) -> Result<(Dir, Vec<String>)> {
+    let mut candidates = Vec::new();
+    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"] {
+        if let Some(root) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(root);
+            if root.is_absolute() && path.starts_with(&root) {
+                candidates.push(root);
+            }
+        }
+    }
+    trusted_anchor_with_candidates(path, candidates)
+}
+
+#[cfg(unix)]
+fn trusted_anchor_with_candidates(path: &Path, mut candidates: Vec<PathBuf>) -> Result<(Dir, Vec<String>)> {
+    use std::os::unix::fs::MetadataExt;
+    candidates.retain(|root| root.is_absolute() && path.starts_with(root));
+    candidates.sort_by_key(|root| usize::MAX - root.components().count());
+    for root in candidates {
+        let Ok(stripped) = path.strip_prefix(&root) else { continue };
+        let Ok(relative) = absolute_relative(stripped) else { continue };
+        let canonical = match root.canonicalize() {
+            Ok(canonical) if canonical.is_absolute() => canonical,
+            _ => continue,
+        };
+        let canonical_parts = absolute(&canonical)?;
+        let mut dir = root_dir()?;
+        let allowed = |meta: &std::fs::Metadata| -> bool {
+            let uid = meta.uid();
+            (uid == 0 || uid == rustix::process::geteuid().as_raw())
+                && (meta.mode() & 0o022 == 0 || (uid == 0 && meta.mode() & 0o1000 != 0))
+        };
+        if !allowed(&dir.file.metadata()?) {
+            return Err("untrusted home anchor ancestor".into());
+        }
+        for part in &canonical_parts {
+            dir = dir.child(part)?;
+            let meta = dir.file.metadata()?;
+            if !meta.is_dir() || !allowed(&meta) {
+                return Err("untrusted home anchor".into());
+            }
+        }
+        let home_uid = dir.file.metadata()?.uid();
+        if home_uid != 0 && home_uid != rustix::process::geteuid().as_raw() {
+            return Err("home anchor is not owned by the current user".into());
+        }
+        return Ok((dir, relative));
+    }
+    Err("no trusted anchor".into())
+}
+
+#[cfg(unix)]
+fn absolute_relative(path: &Path) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or("path must be UTF-8")?.to_owned())
+            }
+            Component::CurDir => (),
+            _ => return Err("path cannot traverse parents".into()),
+        }
+    }
+    Ok(parts)
 }
 
 #[cfg(unix)]
@@ -1087,9 +1441,26 @@ fn root_dir() -> Result<Dir> {
     })
 }
 
+#[cfg(any(windows, test))]
+fn is_supported_cloud_reparse_tag(tag: u32) -> bool {
+    tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+}
+
+#[cfg(any(windows, test))]
+fn cloud_reparse_allowed(attributes: u32, tag: Option<std::io::Result<u32>>) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        || matches!(tag, Some(Ok(tag)) if is_supported_cloud_reparse_tag(tag))
+}
+
+#[cfg(any(windows, test))]
+fn expected_directory(directory: bool, is_dir: bool) -> bool {
+    !directory || is_dir
+}
+
 /// Opens an entry by path without following a link: the handle is to the entry itself,
-/// and it says whether that is a reparse point. A directory is required when `directory`
-/// is set; the error is then the one the system gives for a file used as a directory.
+/// and it says whether that is a supported Cloud Files placeholder. A directory is
+/// required when `directory` is set; the error is then the one the system gives for a
+/// file used as a directory.
 #[cfg(windows)]
 fn open_checked(path: &Path, directory: bool) -> Result<File> {
     let file = OpenOptions::new()
@@ -1097,10 +1468,13 @@ fn open_checked(path: &Path, directory: bool) -> Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let metadata = file.metadata()?;
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let attributes = metadata.file_attributes();
+    let tag = (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .then(|| raw::reparse_tag(&file));
+    if !cloud_reparse_allowed(attributes, tag) {
         return Err(Reparse.into());
     }
-    if directory && !metadata.is_dir() {
+    if !expected_directory(directory, metadata.is_dir()) {
         return Err(std::io::Error::from_raw_os_error(ERROR_DIRECTORY).into());
     }
     Ok(file)
@@ -1208,13 +1582,13 @@ pub(crate) fn audit_principal() -> Option<String> {
 /// only. `None` when the path or the file does not exist.
 pub(crate) fn open_config(path: &Path) -> Result<Option<File>> {
     let (root, mut parts) = root_and_parts(path)?;
-    let name = parts.pop().unwrap_or(".").to_owned();
+    let name = parts.pop().unwrap_or_else(|| ".".to_owned());
     let dir = match descend(root, &parts, false) {
         Ok(dir) => dir,
         Err(error) if missing(error.as_ref()) => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(dir.open_file(name)?.map(|(file, _)| file))
+    Ok(dir.open_file(&name)?.map(|(file, _)| file))
 }
 
 /// A single-link regular file at the absolute `path`, reached through plain directories
@@ -1229,11 +1603,13 @@ pub(crate) fn file_key(file: &File) -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        usable_identity((meta.dev(), meta.ino()))
+            .ok_or_else(|| "filesystem does not expose a usable file identity".into())
     }
     #[cfg(windows)]
     {
-        Ok(raw::lock_key(file)?)
+        identity_query(raw::lock_key(file))?
+            .ok_or_else(|| "filesystem does not expose a usable file identity".into())
     }
 }
 
@@ -1415,28 +1791,309 @@ fn plain(text: &str) -> String {
     }
 }
 
-/// Returns the OS system proxy URL when enabled and no explicit proxy environment variable
-/// (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`) is set:
-/// - Windows: WinINET registry (`HKCU\...\Internet Settings`)
-/// - Linux: GNOME / desktop `gsettings` (`org.gnome.system.proxy`)
-/// - macOS: `scutil --proxy`
-pub fn system_proxy_url() -> Option<String> {
-    if [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+/// Resolved system proxy routing and bypass rules. Explicit proxy environment variables
+/// take precedence over the OS configuration; PAC/WPAD is not supported.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProxyPolicy {
+    http: Option<String>,
+    https: Option<String>,
+    socks: Option<String>,
+    bypass: Vec<String>,
+}
+
+impl ProxyPolicy {
+    fn from_parts(http: Option<String>, https: Option<String>, socks: Option<String>) -> Option<Self> {
+        (http.is_some() || https.is_some() || socks.is_some()).then_some(Self {
+            http,
+            https,
+            socks,
+            bypass: Vec::new(),
+        })
+    }
+
+    fn with_bypass(mut self, raw: &str) -> Self {
+        self.bypass.extend(
+            raw.split([';', ','])
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty() && !entry.chars().any(char::is_control))
+                .map(str::to_ascii_lowercase),
+        );
+        self
+    }
+
+    /// Desktop proxies have always carried both HTTP and HTTPS through the
+    /// configured HTTP(S) endpoint; Windows keeps its per-protocol registry forms.
+    fn desktop_fallback(mut self) -> Self {
+        if self.https.is_none() {
+            self.https = self.http.clone();
+        }
+        if self.http.is_none() {
+            self.http = self.https.clone();
+        }
+        self
+    }
+
+    fn proxy_for(&self, scheme: &str, host: &str, port: Option<u16>) -> Option<&str> {
+        if is_loopback_host(host) || self.bypasses(host, port) {
+            return None;
+        }
+        match scheme {
+            "http" => self.http.as_deref().or(self.socks.as_deref()),
+            "https" => self.https.as_deref().or(self.socks.as_deref()),
+            _ => None,
+        }
+    }
+
+    fn bypasses(&self, host: &str, port: Option<u16>) -> bool {
+        self.bypass
+            .iter()
+            .any(|entry| bypass_matches(entry, host, port))
+    }
+
+    fn into_reqwest_proxy(self) -> reqwest::Proxy {
+        reqwest::Proxy::custom(move |url| {
+            if !matches!(url.scheme(), "http" | "https") {
+                return None;
+            }
+            let host = url.host_str()?;
+            self.proxy_for(url.scheme(), host, url.port_or_known_default())
+                .map(str::to_owned)
+        })
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host = normalize_host(host);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn split_host_port(entry: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(rest) = entry.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let tail = &rest[end + 1..];
+        if tail.is_empty() {
+            return Some((host, None));
+        }
+        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if entry.matches(':').count() == 1 {
+        let (host, port) = entry.split_once(':')?;
+        if host.is_empty() {
+            return None;
+        }
+        return Some((host, Some(port.parse::<u16>().ok()?)));
+    }
+    (!entry.is_empty()).then_some((entry, None))
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if let Some(start) = star {
+            pi = start + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn bypass_matches(entry: &str, host: &str, port: Option<u16>) -> bool {
+    let host = normalize_host(host);
+    if entry.eq_ignore_ascii_case("<local>") {
+        return is_loopback_host(&host)
+            || (host.parse::<std::net::IpAddr>().is_err() && !host.contains('.'));
+    }
+    let Some((pattern_host, pattern_port)) = split_host_port(entry) else {
+        return false;
+    };
+    if let Some(expected) = pattern_port
+        && port != Some(expected)
+    {
+        return false;
+    }
+    let pattern_host = normalize_host(pattern_host);
+    if pattern_host.is_empty() {
+        return false;
+    }
+    if let Some((network, prefix)) = pattern_host.split_once('/') {
+        let (Ok(network), Ok(prefix)) = (
+            network.parse::<std::net::IpAddr>(),
+            prefix.parse::<u8>(),
+        ) else {
+            return false;
+        };
+        let Ok(host) = host.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        return ip_in_cidr(host, network, prefix);
+    }
+    if let (Ok(host), Ok(pattern)) = (
+        host.parse::<std::net::IpAddr>(),
+        pattern_host.parse::<std::net::IpAddr>(),
+    ) {
+        return canonical_ip(host) == canonical_ip(pattern);
+    }
+    if pattern_host.contains(['*', '?']) {
+        return glob_match(&pattern_host, &host);
+    }
+    if let Some(domain) = pattern_host.strip_prefix('.') {
+        return host.ends_with(&format!(".{domain}"));
+    }
+    host == pattern_host || host.ends_with(&format!(".{pattern_host}"))
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        ip => ip,
+    }
+}
+
+fn ip_in_cidr(host: std::net::IpAddr, network: std::net::IpAddr, prefix: u8) -> bool {
+    let (host, network, bits) = match (host, network) {
+        (std::net::IpAddr::V4(host), std::net::IpAddr::V4(network)) => {
+            (host.octets().to_vec(), network.octets().to_vec(), 32)
+        }
+        (std::net::IpAddr::V6(host), std::net::IpAddr::V6(network)) => {
+            (host.octets().to_vec(), network.octets().to_vec(), 128)
+        }
+        _ => return false,
+    };
+    if prefix > bits {
+        return false;
+    }
+    let full = usize::from(prefix / 8);
+    let rem = prefix % 8;
+    if host[..full] != network[..full] {
+        return false;
+    }
+    rem == 0 || ((host[full] ^ network[full]) & (0xff << (8 - rem))) == 0
+}
+
+fn normalize_proxy_addr(addr: &str, default_scheme: &str) -> Option<String> {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.chars().any(char::is_control) {
+        return None;
+    }
+    let text = if addr.contains("://") {
+        addr.to_owned()
+    } else {
+        format!("{default_scheme}://{addr}")
+    };
+    let parsed = reqwest::Url::parse(&text).ok()?;
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | "socks" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) || parsed.host_str().is_none_or(str::is_empty)
     {
         return None;
     }
+    Some(text)
+}
+
+const PROXY_ENV_NAMES: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+fn proxy_env_set(env: impl Fn(&str) -> bool) -> bool {
+    PROXY_ENV_NAMES.iter().any(|name| env(name))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_proxy_policy(
+    enabled: bool,
+    server: Option<&str>,
+    override_list: Option<&str>,
+) -> Option<ProxyPolicy> {
+    if !enabled {
+        return None;
+    }
+    let raw = server?.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut policy = if !raw.contains('=') {
+        let url = normalize_proxy_addr(raw, "http")?;
+        ProxyPolicy::from_parts(Some(url.clone()), Some(url), None)?
+    } else {
+        let (mut http, mut https, mut socks) = (None, None, None);
+        for part in raw.split(';') {
+            let Some((kind, addr)) = part.split_once('=') else {
+                continue;
+            };
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "https" => https = normalize_proxy_addr(addr, "http"),
+                "http" => http = normalize_proxy_addr(addr, "http"),
+                "socks" | "socks5" | "socks5h" => socks = normalize_proxy_addr(addr, "socks5h"),
+                "socks4" | "socks4a" => socks = normalize_proxy_addr(addr, "socks4"),
+                _ => (),
+            }
+        }
+        ProxyPolicy::from_parts(http, https, socks)?
+    };
+    if let Some(overrides) = override_list {
+        if overrides.chars().any(char::is_control) {
+            return None;
+        }
+        policy = policy.with_bypass(overrides);
+    }
+    Some(policy)
+}
+
+fn platform_proxy_policy() -> Option<ProxyPolicy> {
+    #[cfg(test)]
+    if let Some(policy) = injected_os_proxy_policy() {
+        return Some(policy);
+    }
     #[cfg(windows)]
     {
-        raw::system_proxy()
+        raw::system_proxy_policy()
     }
     #[cfg(target_os = "linux")]
     {
@@ -1452,8 +2109,51 @@ pub fn system_proxy_url() -> Option<String> {
     }
 }
 
+pub(crate) fn system_proxy_policy() -> Option<ProxyPolicy> {
+    if proxy_env_set(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty())) {
+        return None;
+    }
+    let mut policy = platform_proxy_policy()?;
+    if let Some(no_proxy) = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy")) {
+        policy = policy.with_bypass(&no_proxy.to_string_lossy());
+    }
+    Some(policy)
+}
+
+/// Applies the shared system proxy policy (including environment precedence and bypass
+/// rules) to a `reqwest` client builder. Without an OS proxy the builder keeps `reqwest`'s
+/// own environment-proxy handling.
+pub(crate) fn with_system_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match system_proxy_policy() {
+        Some(policy) => builder.proxy(policy.into_reqwest_proxy()),
+        None => builder,
+    }
+}
+
+#[cfg(test)]
+static TEST_OS_PROXY_POLICY: std::sync::Mutex<Option<ProxyPolicy>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn injected_os_proxy_policy() -> Option<ProxyPolicy> {
+    TEST_OS_PROXY_POLICY.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+fn set_injected_os_proxy_policy(policy: Option<ProxyPolicy>) {
+    *TEST_OS_PROXY_POLICY.lock().unwrap() = policy;
+}
+
+/// Returns the OS system proxy URL when enabled and no explicit proxy environment variable
+/// (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`) is set:
+/// - Windows: WinINET registry (`HKCU\...\Internet Settings`)
+/// - Linux: GNOME / desktop `gsettings` (`org.gnome.system.proxy`)
+/// - macOS: `scutil --proxy`
+pub fn system_proxy_url() -> Option<String> {
+    system_proxy_policy().and_then(|policy| policy.https.or(policy.http).or(policy.socks))
+}
+
 #[cfg(target_os = "linux")]
-fn linux_system_proxy() -> Option<String> {
+fn linux_system_proxy() -> Option<ProxyPolicy> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::time::{Duration, Instant};
@@ -1488,29 +2188,45 @@ fn linux_system_proxy() -> Option<String> {
         std::io::Read::by_ref(&mut pipe).take(4097).read_to_string(&mut text).ok()?;
         (text.len() <= 4096).then(|| text.trim().trim_matches('\'').to_owned())
     };
-    if read("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
-        return None;
-    }
-    for (sub, scheme) in [
-        ("org.gnome.system.proxy.https", "http"),
-        ("org.gnome.system.proxy.http", "http"),
-        ("org.gnome.system.proxy.socks", "socks5h"),
-    ] {
+    let mode = read("org.gnome.system.proxy", "mode");
+    let pick = |sub: &str, scheme: &str| -> Option<String> {
         let host = read(sub, "host").unwrap_or_default();
         let port: u16 = read(sub, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
-        if !host.is_empty() && !host.chars().any(char::is_control) && port > 0 {
-            let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-                format!("[{ip}]")
-            } else if host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) { host }
-            else { continue };
-            return Some(format!("{scheme}://{host}:{port}"));
+        if host.is_empty() || host.chars().any(char::is_control) || port == 0 {
+            return None;
         }
+        let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+            format!("[{ip}]")
+        } else if host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) {
+            host
+        } else {
+            return None;
+        };
+        Some(format!("{scheme}://{host}:{port}"))
+    };
+    gnome_proxy_policy(
+        mode.as_deref(),
+        pick("org.gnome.system.proxy.http", "http"),
+        pick("org.gnome.system.proxy.https", "http"),
+        pick("org.gnome.system.proxy.socks", "socks5h"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_proxy_policy(
+    mode: Option<&str>,
+    http: Option<String>,
+    https: Option<String>,
+    socks: Option<String>,
+) -> Option<ProxyPolicy> {
+    if mode != Some("manual") {
+        return None;
     }
-    None
+    ProxyPolicy::from_parts(http, https, socks).map(ProxyPolicy::desktop_fallback)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_system_proxy() -> Option<String> {
+fn macos_system_proxy() -> Option<ProxyPolicy> {
     let out = std::process::Command::new("scutil")
         .arg("--proxy")
         .stdin(std::process::Stdio::null())
@@ -1520,11 +2236,11 @@ fn macos_system_proxy() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+    parse_macos_scutil_proxy_policy(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_macos_scutil_proxy(raw: &str) -> Option<String> {
+pub(crate) fn parse_macos_scutil_proxy_policy(raw: &str) -> Option<ProxyPolicy> {
     let mut map = std::collections::HashMap::new();
     for line in raw.lines() {
         if let Some((k, v)) = line.split_once(':') {
@@ -1537,50 +2253,29 @@ pub(crate) fn parse_macos_scutil_proxy(raw: &str) -> Option<String> {
         }
         let host = map.get(host_key).copied().filter(|h| !h.is_empty())?;
         let port: u16 = map.get(port_key)?.parse().ok()?;
-        (port > 0).then(|| format!("{scheme}://{host}:{port}"))
+        (port > 0 && !host.chars().any(char::is_control)).then(|| format!("{scheme}://{host}:{port}"))
     };
-    pick("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http")
-        .or_else(|| pick("HTTPEnable", "HTTPProxy", "HTTPPort", "http"))
-        .or_else(|| pick("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h"))
+    ProxyPolicy::from_parts(
+        pick("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        pick("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        pick("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h"),
+    )
+    .map(ProxyPolicy::desktop_fallback)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_scutil_proxy(raw: &str) -> Option<String> {
+    parse_macos_scutil_proxy_policy(raw)
+        .and_then(|policy| policy.https.or(policy.http).or(policy.socks))
 }
 
 /// Parses a Windows `ProxyServer` registry value (`host:port`, `http://host:port`, or
-/// `http=host:port;https=host:port;socks=host:port`) into a proxy URL suitable for `reqwest`.
+/// `http=host:port;https=host:port;socks=host:port`) into a single proxy URL. Protocol
+/// routing and bypass matching use [`windows_proxy_policy`].
 #[cfg(any(windows, test))]
 pub(crate) fn parse_windows_proxy_server(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return None;
-    }
-    let normalize = |addr: &str, default_scheme: &str| -> Option<String> {
-        let addr = addr.trim();
-        if addr.is_empty() {
-            return None;
-        }
-        if addr.contains("://") {
-            Some(addr.to_owned())
-        } else {
-            Some(format!("{default_scheme}://{addr}"))
-        }
-    };
-    if !raw.contains('=') {
-        return normalize(raw, "http");
-    }
-    let mut https = None;
-    let mut http = None;
-    let mut socks = None;
-    for part in raw.split(';') {
-        let Some((scheme, addr)) = part.split_once('=') else {
-            continue;
-        };
-        match scheme.trim().to_ascii_lowercase().as_str() {
-            "https" => https = normalize(addr, "http"),
-            "http" => http = normalize(addr, "http"),
-            "socks" | "socks5" => socks = normalize(addr, "socks5h"),
-            _ => (),
-        }
-    }
-    https.or(http).or(socks)
+    windows_proxy_policy(true, Some(raw), None)
+        .and_then(|policy| policy.https.or(policy.http).or(policy.socks))
 }
 
 /// The user's home directory.
@@ -1736,10 +2431,23 @@ fn cmd_line(command: &str) -> String {
         .filter(|c| *c == '\t' || !c.is_control())
         .collect();
     if joined.is_empty() {
-        "/D /S /C \"chcp 65001 >nul\"".into()
+        raw_cmd_line("chcp 65001 >nul")
     } else {
-        format!("/D /S /C \"chcp 65001 >nul & {joined}\"")
+        raw_cmd_line(&format!("chcp 65001 >nul & {joined}"))
     }
+}
+
+#[cfg(any(windows, test))]
+fn raw_cmd_line(body: &str) -> String {
+    format!("/D /S /C \"{body}\"")
+}
+
+/// Hook command line handed to `cmd.exe` unchanged as one raw argument. Hooks keep
+/// their own shell selection, multiline body and exit status; only the outer quoting
+/// and AutoRun suppression are shared with the general shell constructor.
+#[cfg(any(windows, test))]
+pub(crate) fn hook_cmd_line(command: &str) -> String {
+    raw_cmd_line(command)
 }
 
 /// Whether a line is nothing but a comment under cmd.exe: `rem`, `@rem`, or a label,
@@ -2141,7 +2849,7 @@ mod session_tmp {
             #[cfg(test)]
             let (mut dir, parts) = (
                 open_absolute_dir(config.parent().ok_or("no fixture")?)?,
-                vec!["config"],
+                vec!["config".to_owned()],
             );
             #[cfg(not(test))]
             let (mut dir, parts) = (root_dir()?, absolute(config)?);
@@ -2149,14 +2857,14 @@ mod session_tmp {
             let first_private = parts.len();
             for (index, part) in parts
                 .into_iter()
-                .chain(["session-tmp-v1", &key])
+                .chain(["session-tmp-v1".to_owned(), key])
                 .enumerate()
             {
-                dir = match dir.child(part) {
+                dir = match dir.child(&part) {
                     Ok(child) => child,
                     Err(e) if missing(e.as_ref()) => {
-                        mkdirat(&dir.file, part, Mode::RWXU)?;
-                        dir.child(part)?
+                        mkdirat(&dir.file, &part, Mode::RWXU)?;
+                        dir.child(&part)?
                     }
                     Err(e) => return Err(e),
                 };
@@ -2585,14 +3293,40 @@ pub fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        // A second name for the same file, refused when the name is taken; the temporary
-        // name goes away with the caller's cleanup and leaves a single link behind.
-        match std::fs::hard_link(temporary, path) {
+        // Same non-overwriting move as staged publication: the caller's cleanup removes
+        // the temporary name on either outcome, leaving one complete destination.
+        match move_no_replace(temporary, path) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if already_exists(&error) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// A destination collision is a real result, never a transient scanner hold.
+#[cfg(any(windows, test))]
+fn already_exists(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(error.raw_os_error(), Some(80 | 183))
+}
+
+#[cfg(windows)]
+pub(crate) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
+    let (from, to) = (wide(from), wide(to));
+    retry_transient(|| {
+        // SAFETY: both paths are nul-terminated and live for the call.
+        if unsafe { raw::move_file(from.as_ptr(), to.as_ptr()) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// The tree a child started through [`own_group`] leads, ended with everything in it
@@ -2653,7 +3387,171 @@ impl Drop for Group {
     }
 }
 
-/// Ends the process `pid` at once, whatever state it is in.
+/// How long `taskkill.exe` may take to end a process tree before the helper itself
+/// is killed and the operation reported as failed.
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Exact executable and arguments for ending a Windows process tree. Portable so
+/// the argument order and fail-closed PID validation are unit-tested on Linux.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskkillInvocation {
+    exe: std::path::PathBuf,
+    args: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+fn taskkill_invocation(
+    system_dir: &std::path::Path,
+    pid: u32,
+) -> std::result::Result<TaskkillInvocation, String> {
+    if pid == 0 {
+        return Err("refusing to terminate pid 0".into());
+    }
+    if !system_dir.is_absolute() {
+        return Err(format!(
+            "system directory is not absolute: {}",
+            system_dir.display()
+        ));
+    }
+    Ok(TaskkillInvocation {
+        exe: system_dir.join("taskkill.exe"),
+        args: vec!["/PID".into(), pid.to_string(), "/T".into(), "/F".into()],
+    })
+}
+
+#[cfg(any(windows, test))]
+fn build_taskkill_invocation(
+    resolve_system_dir: impl FnOnce() -> std::result::Result<std::path::PathBuf, String>,
+    pid: u32,
+) -> std::result::Result<TaskkillInvocation, String> {
+    if pid == 0 {
+        return Err("refusing to terminate pid 0".into());
+    }
+    let system_dir = resolve_system_dir()?;
+    taskkill_invocation(&system_dir, pid)
+}
+
+/// Waits for a bounded helper process, killing it on timeout, and reports a
+/// nonzero exit as a helper failure distinct from a successful termination.
+#[cfg(any(windows, test))]
+fn wait_taskkill_child(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> std::result::Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!("taskkill helper failed (exit status {status})"));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let cleanup = terminate_taskkill_child(&mut child, deadline, timeout);
+                let mut message = format!(
+                    "taskkill helper timed out after {} ms",
+                    timeout.as_millis()
+                );
+                if let Err(error) = cleanup {
+                    message.push_str(&format!("; {error}"));
+                }
+                return Err(message);
+            }
+            Err(error) => {
+                let cleanup = terminate_taskkill_child(&mut child, deadline, timeout);
+                let mut message = format!("taskkill helper wait failed: {error}");
+                if let Err(cleanup_error) = cleanup {
+                    message.push_str(&format!("; {cleanup_error}"));
+                }
+                return Err(message);
+            }
+        }
+    }
+}
+
+/// Kills a helper and reaps it before the one absolute `deadline` the caller has
+/// already waited to, reporting either a failed kill (when the child is still
+/// running) or a reap that could not finish in the time left.
+#[cfg(any(windows, test))]
+fn terminate_taskkill_child(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+    timeout: std::time::Duration,
+) -> std::result::Result<(), String> {
+    let kill_error = child.kill().err();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if let Some(error) = kill_error {
+                    return Err(format!("kill reported failure: {error}"));
+                }
+                return Ok(());
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                return Err(match kill_error {
+                    Some(error) => format!(
+                        "kill failed ({error}) and helper did not exit before the {} ms deadline",
+                        timeout.as_millis()
+                    ),
+                    None => format!(
+                        "helper did not exit before the {} ms deadline after kill",
+                        timeout.as_millis()
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(match kill_error {
+                    Some(kill_error) => {
+                        format!("wait failed ({error}) after kill failed ({kill_error})")
+                    }
+                    None => format!("wait failed after kill: {error}"),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_windows_tree(pid: u32) -> std::result::Result<(), String> {
+    let invocation = build_taskkill_invocation(
+        || {
+            raw::system_directory()
+                .map_err(|error| format!("GetSystemDirectoryW failed: {error}"))
+        },
+        pid,
+    )?;
+    let metadata = std::fs::metadata(&invocation.exe)
+        .map_err(|error| format!("cannot resolve {}: {error}", invocation.exe.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(format!(
+            "resolved taskkill helper is not an executable file: {}",
+            invocation.exe.display()
+        ));
+    }
+    use std::os::windows::process::CommandExt;
+    let child = std::process::Command::new(&invocation.exe)
+        .args(&invocation.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("cannot start {}: {error}", invocation.exe.display()))?;
+    wait_taskkill_child(child, TASKKILL_TIMEOUT)
+}
+
+/// Ends the process `pid` and its descendants at once, whatever state it is in.
+/// On Windows this resolves the absolute system `taskkill.exe` via the wide API
+/// and fails closed: it never falls back to PATH, the current directory or the
+/// executable's tree flag alone. Managed job objects (`Group::kill`) remain the
+/// path for children Lyon launches itself.
 pub fn kill(pid: u32) {
     #[cfg(unix)]
     if let Some(pid) = Pid::from_raw(pid as i32) {
@@ -2661,11 +3559,110 @@ pub fn kill(pid: u32) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", pid.to_string().as_str(), "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        if let Err(error) = kill_windows_tree(pid) {
+            eprintln!("cannot terminate process tree {pid}: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod taskkill_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_uses_absolute_system_taskkill_and_tree_force_flags() {
+        #[cfg(windows)]
+        let system_dir = std::path::Path::new(r"C:\Windows\System32");
+        #[cfg(not(windows))]
+        let system_dir = std::path::Path::new("/Windows/System32");
+        let invocation = taskkill_invocation(system_dir, 4321).unwrap();
+        assert_eq!(invocation.exe, system_dir.join("taskkill.exe"));
+        assert_eq!(invocation.args, ["/PID", "4321", "/T", "/F"]);
+
+        let error = taskkill_invocation(system_dir, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pid 0"), "{error}");
+        let error = taskkill_invocation(std::path::Path::new("Windows/System32"), 7)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absolute"), "{error}");
+        let error = taskkill_invocation(std::path::Path::new(""), 7)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn invalid_pid_and_resolver_failure_are_fail_closed() {
+        let error = build_taskkill_invocation(
+            || panic!("resolver must not run for pid 0"),
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("pid 0"), "{error}");
+
+        let error =
+            build_taskkill_invocation(|| Err("GetSystemDirectoryW failed: 5".into()), 99)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("GetSystemDirectoryW"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_nonzero_exit_and_timeout_are_reported_as_failures() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let error = wait_taskkill_child(child, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exit status"), "{error}");
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let error = wait_taskkill_child(child, Duration::from_millis(200))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "cleanup must share the one deadline, took {:?}",
+            started.elapsed()
+        );
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_taskkill_child(child, Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn source_never_invokes_bare_taskkill_from_path() {
+        let source = include_str!("platform.rs");
+        let bare = format!("Command::new({}taskkill{})", '"', '"');
+        assert!(!source.contains(&bare), "bare taskkill lookup would inherit CWD/PATH");
+        assert!(source.contains("get_system_directory_w"));
+        assert!(source.contains("\"/T\".into()"));
     }
 }
 
@@ -2869,6 +3866,87 @@ mod tests {
     /// LNX-P2-4: the `%XX` fallback is only ever a name, never a path. A decoded
     /// separator, `..`, NUL, or an empty decode is refused before `openat` sees it,
     /// so nothing outside the directory is reachable through a spelled component.
+    /// One directory lock is exclusive: a second holder waits for the first to release it
+    /// and only then takes it. The order is established by a probe and a condvar handshake,
+    /// never by sleeping — the contender proves the lock is still held before blocking.
+    #[test]
+    fn directory_lock_excludes_a_second_holder_until_release() {
+        use std::sync::{Arc, Condvar, Mutex};
+        #[derive(Default)]
+        struct Probe {
+            contended: Option<bool>,
+            acquired: bool,
+        }
+
+        let scratch = Scratch::new();
+        let workspace = scratch.0.join("locked");
+        std::fs::create_dir(&workspace).unwrap();
+        let held = Dir::open_absolute(&workspace).unwrap().lock().unwrap();
+        assert!(
+            Dir::open_absolute(&workspace).unwrap().try_lock().unwrap().is_none(),
+            "a held lock is not handed to a second opener"
+        );
+
+        let state = Arc::new((Mutex::new(Probe::default()), Condvar::new()));
+        let waiting = std::thread::spawn({
+            let state = state.clone();
+            let workspace = workspace.clone();
+            move || {
+                let dir = Dir::open_absolute(&workspace).unwrap();
+                let contended = dir.try_lock().unwrap().is_none();
+                let (probe, changed) = &*state;
+                *probe.lock().unwrap() = Probe {
+                    contended: Some(contended),
+                    acquired: false,
+                };
+                changed.notify_all();
+                let guard = dir.lock().unwrap();
+                *probe.lock().unwrap() = Probe {
+                    contended: Some(contended),
+                    acquired: true,
+                };
+                changed.notify_all();
+                drop(guard);
+            }
+        });
+
+        let (probe, changed) = &*state;
+        let (reached, reaching) = changed
+            .wait_timeout_while(probe.lock().unwrap(), Duration::from_secs(10), |probe| {
+                probe.contended.is_none()
+            })
+            .unwrap();
+        assert!(!reaching.timed_out(), "the contender reached the lock");
+        assert_eq!(
+            reached.contended,
+            Some(true),
+            "the contender meets the lock while it is held"
+        );
+        assert!(!reached.acquired, "a held lock cannot be taken");
+        drop(reached);
+
+        drop(held);
+        let (reacquired, reacquiring) = changed
+            .wait_timeout_while(probe.lock().unwrap(), Duration::from_secs(10), |probe| {
+                !probe.acquired
+            })
+            .unwrap();
+        assert!(
+            !reacquiring.timed_out(),
+            "the contender takes the lock once it is released"
+        );
+        drop(reacquired);
+        waiting.join().unwrap();
+        assert!(
+            Dir::open_absolute(&workspace)
+                .unwrap()
+                .try_lock()
+                .unwrap()
+                .is_some(),
+            "the guard leaves with the thread"
+        );
+    }
+
     #[test]
     fn lnx_p2_4_decoded_component_cannot_escape_the_directory() {
         use std::ffi::OsStr;
@@ -3255,6 +4333,165 @@ mod tests {
     }
 
     #[test]
+    fn retry_transient_policy_retries_only_scanner_holds() {
+        let mut sleeps = Vec::new();
+        let mut attempts = 0;
+        retry_transient_with_policy(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(7)
+                }
+            },
+            |delay| sleeps.push(delay),
+            windows_transient_io,
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, [Duration::from_millis(100), Duration::from_millis(200)]);
+
+        for code in [5, 32, 33] {
+            let mut attempts = 0;
+            let error = retry_transient_with_policy::<(), _, _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| {},
+                windows_transient_io,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 6, "initial try plus five bounded retries");
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+        for code in [80, 183, 2] {
+            let mut attempts = 0;
+            let error = retry_transient_with_policy::<(), _, _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| panic!("non-transient error must not sleep"),
+                windows_transient_io,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+            assert!(!windows_transient_io(&error));
+        }
+        #[cfg(unix)]
+        for code in [5, 32, 33] {
+            assert!(!transient_io(&std::io::Error::from_raw_os_error(code)));
+            let mut attempts = 0;
+            retry_transient_with::<(), _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| panic!("Unix raw codes are not Windows scanner holds"),
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+        }
+        // A genuine permission denial keeps the installer's bounded retry on Unix; only the
+        // Windows scanner table stays out of it.
+        #[cfg(unix)]
+        {
+            let error = std::io::Error::from_raw_os_error(13);
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(transient_io(&error), "unix access denied stays transient");
+            let mut attempts = 0;
+            let error = retry_transient_with_policy::<(), _, _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(13))
+                },
+                |_| {},
+                transient_io,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 6, "initial try plus five bounded retries");
+            assert_eq!(error.raw_os_error(), Some(13));
+        }
+    }
+
+    #[test]
+    fn destination_collision_is_not_transient() {
+        for code in [80, 183] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(already_exists(&error));
+            assert!(!transient_io(&error));
+        }
+        assert!(already_exists(&std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists
+        )));
+        for code in [5, 32, 33] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!already_exists(&error));
+            assert!(windows_transient_io(&error));
+        }
+    }
+
+    #[test]
+    fn lock_key_prefers_identity_and_falls_back_case_insensitively() {
+        assert_eq!(
+            lock_hash(Some((9, 42)), std::path::Path::new("C:/A")),
+            (9, 42)
+        );
+        let upper = std::path::PathBuf::from("/nonexistent/Lyon-Case-Test/Sub");
+        let lower = std::path::PathBuf::from("/nonexistent/lyon-case-test/sub");
+        assert_eq!(lock_hash(None, &upper), lock_hash(None, &lower));
+        assert_eq!(lock_hash(None, &upper), lock_hash(None, &upper));
+        assert_ne!(
+            lock_hash(None, &upper),
+            lock_hash(None, std::path::Path::new("/nonexistent/other"))
+        );
+        let volume_only = (9, 0);
+        let second_path = std::path::Path::new("/nonexistent/second");
+        assert_ne!(
+            lock_hash(Some(volume_only), &upper),
+            lock_hash(Some(volume_only), second_path),
+            "distinct directories sharing a volume with zero indices must not merge"
+        );
+        assert_eq!(
+            lock_hash(Some((0, 42)), &upper),
+            lock_hash(None, &upper),
+            "zero volume falls back to the path hash"
+        );
+        assert_eq!(lock_hash(Some((9, 42)), &upper), (9, 42));
+        assert_eq!(
+            identity_query(Ok(volume_only)).unwrap(),
+            None,
+            "zero index is unusable"
+        );
+        assert_eq!(identity_query(Ok((9, 42))).unwrap(), Some((9, 42)));
+        assert!(identity_query(Err(std::io::Error::from_raw_os_error(1))).is_ok());
+        assert_eq!(
+            identity_query(Err(std::io::Error::from_raw_os_error(5)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(5),
+            "genuine I/O errors are not hidden by the fallback"
+        );
+    }
+
+    #[test]
+    fn hook_cmd_line_preserves_the_whole_command_as_one_raw_argument() {
+        let command = "\"C:\\Program Files\\工具\\hook.exe\" --flag \"a b\" | findstr 中文 > out.txt & echo ^& 100% \\path";
+        assert_eq!(
+            hook_cmd_line(command),
+            format!("/D /S /C \"{command}\"")
+        );
+        let multiline = "echo first\r\necho second\necho \"quoted\"";
+        assert_eq!(
+            hook_cmd_line(multiline),
+            format!("/D /S /C \"{multiline}\"")
+        );
+        assert_eq!(hook_cmd_line("echo (x) & echo )"), "/D /S /C \"echo (x) & echo )\"");
+    }
+
+    #[test]
     fn cmd_line_keeps_quotes_and_selects_the_utf8_code_page() {
         assert_eq!(
             cmd_line("curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid"),
@@ -3264,6 +4501,19 @@ mod tests {
             cmd_line("dir 中文"),
             "/D /S /C \"chcp 65001 >nul & dir 中文\""
         );
+    }
+
+    #[test]
+    fn cmd_line_preserves_quoted_paths_and_empty_arguments_verbatim() {
+        let expected = |command: &str| format!("/D /S /C \"chcp 65001 >nul & {command}\"");
+        for command in [
+            r#""C:\Program Files\Lyon\lyon.exe" --version"#,
+            r#"helper.exe "" "two words" """#,
+            r#""C:\Program Files\Lyon\" --out "D:\Output Folder\""#,
+            r#"helper.exe --label "two words" --path "C:\Path With Space\file.txt" --empty "" "raw \"quoted\" pair""#,
+        ] {
+            assert_eq!(cmd_line(command), expected(command), "{command}");
+        }
     }
 
     #[test]
@@ -3366,6 +4616,106 @@ mod tests {
         assert_eq!(status.code(), None, "the shell was killed");
         assert!(gone(started), "the program the shell started survived");
     }
+
+    #[test]
+    fn cloud_reparse_classifier_accepts_only_documented_cloud_tags() {
+        assert!(cloud_reparse_allowed(0x80, None));
+        assert!(cloud_reparse_allowed(0, None));
+        for variant in 0..16u32 {
+            let tag = IO_REPARSE_TAG_CLOUD | (variant << 12);
+            assert!(
+                cloud_reparse_allowed(FILE_ATTRIBUTE_REPARSE_POINT | 0x80, Some(Ok(tag))),
+                "{tag:#x}"
+            );
+        }
+        let reparse = FILE_ATTRIBUTE_REPARSE_POINT | 0x80;
+        assert!(!cloud_reparse_allowed(reparse, Some(Ok(0xA000_000C))), "symlink");
+        assert!(!cloud_reparse_allowed(reparse, Some(Ok(0xA000_0003))), "junction");
+        assert!(!cloud_reparse_allowed(reparse, Some(Ok(0x8000_0000))), "unknown");
+        assert!(!cloud_reparse_allowed(reparse, Some(Ok(0x9000_011A))), "extra bits");
+        assert!(!cloud_reparse_allowed(reparse, Some(Ok(0x9000_001B))), "other low bits");
+        assert!(!cloud_reparse_allowed(reparse, None));
+        assert!(!cloud_reparse_allowed(
+            reparse,
+            Some(Err(std::io::Error::other("tag query failed")))
+        ));
+        assert!(expected_directory(true, true));
+        assert!(!expected_directory(true, false));
+        assert!(expected_directory(false, false));
+        assert!(expected_directory(false, true));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// A fresh directory below the system temp, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lyon-platform-{}-{}",
+                std::process::id(),
+                serial()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn windows_paths_keep_native_sharing_and_long_unicode_names() {
+        let scratch = Scratch::new();
+        let shared = scratch.0.join("shared.txt");
+        std::fs::write(&shared, "one").unwrap();
+        let mut compatible = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shared)
+            .unwrap();
+        compatible.write_all(b"!").unwrap();
+        compatible.flush().unwrap();
+        let opened = open_checked(&shared, false).unwrap();
+        assert!(opened.metadata().unwrap().is_file());
+        drop(opened);
+        drop(compatible);
+
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&shared)
+            .unwrap();
+        assert!(open_checked(&shared, false).is_err());
+        drop(exclusive);
+
+        let mut deep = scratch.0.clone();
+        deep.push("语音-测试");
+        for i in 0..8 {
+            deep.push(format!("segment-{i}-0123456789abcdef"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("数据.txt");
+        assert!(file.display().to_string().encode_utf16().count() > 260);
+        std::fs::write(&file, "ok").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ok");
+        let prefixed = PathBuf::from(format!(r"\\?\{}", file.display()));
+        assert_eq!(std::fs::read_to_string(&prefixed).unwrap(), "ok");
+        let opened = open_checked(&file, false).unwrap();
+        assert!(opened.metadata().unwrap().is_file());
+        let opened = open_checked(&prefixed, false).unwrap();
+        assert!(opened.metadata().unwrap().is_file());
+        let opened = open_checked(&deep, true).unwrap();
+        assert!(opened.metadata().unwrap().is_dir());
+    }
 }
 
 #[cfg(test)]
@@ -3415,5 +4765,809 @@ mod display_tests {
             .as_deref(),
             Some("http://127.0.0.1:7890")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_anchor_allows_system_prefix_link_but_no_descendant_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("lyon-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data/home");
+        let linked = base.join("home-link");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        // Host umask may be 0002 (group-writable); pin fixture dirs to 0700.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(base.join("data"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&base.join("data/home"), &linked).unwrap();
+        let target = linked.join(".config/lyon-rust/settings.json");
+        let (anchor, parts) = trusted_anchor_with_candidates(&target, vec![linked.clone()]).unwrap();
+        assert_eq!(parts, vec![".config", "lyon-rust", "settings.json"]);
+        // Missing suffix is created below the pinned anchor.
+        let dir = descend(anchor, &parts[..2], true).unwrap();
+        assert!(dir.file.metadata().unwrap().is_dir());
+        // A descendant symlink is still refused.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let cfg = linked.join(".config/lyon-rust");
+        std::fs::remove_dir_all(&cfg).unwrap();
+        symlink(&outside, &cfg).unwrap();
+        let (anchor2, parts2) = trusted_anchor_with_candidates(&target, vec![linked.clone()]).unwrap();
+        assert!(descend(anchor2, &parts2[..2], false).is_err());
+        // Writable anchor target is rejected.
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_anchor_with_candidates(&target, vec![linked.clone()]).is_err());
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Symlink loop and missing anchor are not trusted.
+        let loop_root = base.join("loop");
+        symlink(&loop_root, &loop_root).unwrap();
+        assert!(trusted_anchor_with_candidates(&loop_root.join("x"), vec![loop_root.clone()]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_proxy_policy_routes_bypasses_and_rejects_malformed() {
+        let policy = windows_proxy_policy(
+            true,
+            Some("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080"),
+            Some(
+                "<local>;*.internal;EXAMPLE.com;example.org:8080;[2001:db8::1];10.0.0.5;.corp.example;bad:port",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            policy.proxy_for("http", "example.net", Some(80)),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            policy.proxy_for("https", "example.net", Some(443)),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(policy.proxy_for("http", "example.net", None), Some("http://127.0.0.1:7890"));
+        assert_eq!(policy.proxy_for("http", "api.internal", Some(80)), None);
+        assert_eq!(policy.proxy_for("https", "SUB.EXAMPLE.COM", Some(443)), None);
+        assert_eq!(policy.proxy_for("http", "example.org", Some(8080)), None);
+        assert_eq!(
+            policy.proxy_for("http", "example.org", Some(80)),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(policy.proxy_for("https", "[2001:db8::1]", Some(443)), None);
+        assert_eq!(policy.proxy_for("https", "10.0.0.5", Some(443)), None);
+        assert_eq!(policy.proxy_for("https", "db.corp.example", Some(443)), None);
+        assert_eq!(policy.proxy_for("http", "intranet", Some(80)), None);
+        assert_eq!(policy.proxy_for("http", "localhost", Some(80)), None);
+        assert_eq!(policy.proxy_for("http", "127.0.0.1", Some(80)), None);
+
+        let socks = windows_proxy_policy(true, Some("socks=127.0.0.1:1080"), None).unwrap();
+        assert_eq!(
+            socks.proxy_for("http", "example.net", Some(80)),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(
+            socks.proxy_for("https", "example.net", Some(443)),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        let plain = windows_proxy_policy(true, Some("127.0.0.1:7890"), None).unwrap();
+        assert_eq!(
+            plain.proxy_for("https", "example.net", Some(443)),
+            Some("http://127.0.0.1:7890")
+        );
+        let http_only =
+            windows_proxy_policy(true, Some("http=127.0.0.1:7890"), None).unwrap();
+        assert_eq!(http_only.proxy_for("https", "example.net", Some(443)), None);
+        assert_eq!(
+            http_only.proxy_for("http", "example.net", Some(80)),
+            Some("http://127.0.0.1:7890")
+        );
+
+        let bypassed = http_only.with_bypass("internal.example, 10.1.2.3;[2001:db8::2]");
+        assert_eq!(bypassed.proxy_for("http", "internal.example", Some(80)), None);
+        assert_eq!(bypassed.proxy_for("http", "10.1.2.3", Some(80)), None);
+        assert_eq!(bypassed.proxy_for("http", "[2001:db8::2]", Some(80)), None);
+        assert_eq!(
+            bypassed.proxy_for("http", "public.example", Some(80)),
+            Some("http://127.0.0.1:7890")
+        );
+
+        for malformed in [
+            "",
+            " ",
+            "http=",
+            "http= bad value",
+            "socks5h://",
+            "http=127.0.0.1:99999",
+            "ftp=127.0.0.1:21",
+        ] {
+            assert!(
+                windows_proxy_policy(true, Some(malformed), None).is_none(),
+                "{malformed:?}"
+            );
+        }
+        assert!(windows_proxy_policy(false, Some("127.0.0.1:7890"), None).is_none());
+        assert!(windows_proxy_policy(true, None, None).is_none());
+        assert!(
+            windows_proxy_policy(true, Some("127.0.0.1:7890"), Some("bad\0override")).is_none()
+        );
+        assert!(proxy_env_set(|name| name == "HTTPS_PROXY"));
+        assert!(proxy_env_set(|name| name == "all_proxy"));
+        assert!(!proxy_env_set(|name| name == "NO_PROXY"));
+    }
+
+    async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut byte = [0u8; 1];
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut byte).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            bytes.push(byte[0]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn test_policy(http: Option<&str>, https: Option<&str>, socks: Option<&str>) -> ProxyPolicy {
+        ProxyPolicy {
+            http: http.map(str::to_owned),
+            https: https.map(str::to_owned),
+            socks: socks.map(str::to_owned),
+            bypass: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_proxy_fixture_handles_redirects() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_head(&mut stream).await;
+                let response = if request.starts_with("GET http://example.invalid/start ") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+                };
+                tx.send(request).unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let policy = test_policy(Some(&format!("http://{addr}")), None, None);
+        let client = reqwest::Client::builder()
+            .proxy(policy.into_reqwest_proxy())
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get("http://example.invalid/start").send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "done");
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert!(
+            first.starts_with("GET http://example.invalid/start HTTP/1.1"),
+            "{first}"
+        );
+        assert!(
+            second.starts_with("GET http://example.invalid/final HTTP/1.1"),
+            "{second}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bypassed_destination_connects_directly_without_proxy_hit() {
+        use tokio::io::AsyncWriteExt;
+        let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct.local_addr().unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = direct.accept().await.unwrap();
+            let request = read_http_head(&mut stream).await;
+            assert!(request.starts_with("GET / HTTP/1.1"), "{request}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect")
+                .await
+                .unwrap();
+        });
+        let policy = test_policy(Some(&format!("http://{proxy_addr}")), None, None)
+            .with_bypass("example.invalid");
+        let client = reqwest::Client::builder()
+            .resolve("example.invalid", direct_addr)
+            .proxy(policy.into_reqwest_proxy())
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get("http://example.invalid/").send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "direct");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                proxy.accept()
+            )
+            .await
+            .is_err(),
+            "a bypassed destination must not reach the proxy"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_proxy_fixture_receives_connect_without_credentials() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_head(&mut stream).await;
+            tx.send(request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let policy = test_policy(None, Some(&format!("http://{addr}")), None);
+        let client = reqwest::Client::builder()
+            .proxy(policy.into_reqwest_proxy())
+            .build()
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client
+                .get("https://example.invalid/private")
+                .bearer_auth("top-secret-token")
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        let request = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            request.starts_with("CONNECT example.invalid:443 HTTP/1.1"),
+            "{request}"
+        );
+        assert!(!request.to_ascii_lowercase().contains("authorization"), "{request}");
+        assert!(!request.contains("top-secret-token"), "{request}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks_proxy_fixture_resolves_destination_and_carries_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 2];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting[0], 5);
+            let mut methods = vec![0u8; usize::from(greeting[1])];
+            stream.read_exact(&mut methods).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut head = [0u8; 4];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..3], &[5, 1, 0]);
+            let host = match head[3] {
+                3 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len).await.unwrap();
+                    let mut host = vec![0u8; usize::from(len[0])];
+                    stream.read_exact(&mut host).await.unwrap();
+                    String::from_utf8(host).unwrap()
+                }
+                1 => {
+                    let mut host = [0u8; 4];
+                    stream.read_exact(&mut host).await.unwrap();
+                    std::net::Ipv4Addr::from(host).to_string()
+                }
+                other => panic!("unexpected SOCKS address type {other}"),
+            };
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).await.unwrap();
+            let port = u16::from_be_bytes(port);
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let request = read_http_head(&mut stream).await;
+            assert!(request.starts_with("GET /path HTTP/1.1"), "{request}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            tx.send((host, port)).unwrap();
+        });
+        let policy = test_policy(None, None, Some(&format!("socks5h://{addr}")));
+        let client = reqwest::Client::builder()
+            .proxy(policy.into_reqwest_proxy())
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get("http://example.invalid/path").send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        let (host, port) = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(host, "example.invalid");
+        assert_eq!(port, 80);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn desktop_http_only_policy_carries_https_and_windows_stays_protocol_specific() {
+        let raw = "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7890\nHTTPSEnable : 0\n";
+        let mac = parse_macos_scutil_proxy_policy(raw).unwrap();
+        assert_eq!(mac.http.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(mac.https.as_deref(), Some("http://127.0.0.1:7890"));
+
+        let win = windows_proxy_policy(true, Some("http=127.0.0.1:7890"), None).unwrap();
+        assert_eq!(win.http.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(win.https.is_none());
+        assert!(win.proxy_for("https", "example.invalid", None).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_http_only_fallback_routes_https() {
+        let policy = gnome_proxy_policy(
+            Some("manual"),
+            Some("http://127.0.0.1:7890".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(policy.https.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(gnome_proxy_policy(Some("none"), Some("http://127.0.0.1:7890".into()), None, None).is_none());
+    }
+
+    #[test]
+    fn bypass_compares_ip_literals_and_cidr_numerically() {
+        let literal = windows_proxy_policy(true, Some("127.0.0.1:7890"), Some("2001:db8::1")).unwrap();
+        assert!(literal.proxy_for("https", "2001:0db8:0:0:0:0:0:1", None).is_none());
+        assert!(literal.proxy_for("https", "2001:db8::2", None).is_some());
+
+        let cidr = windows_proxy_policy(
+            true,
+            Some("127.0.0.1:7890"),
+            Some("10.0.0.0/8,2001:db8::/32"),
+        )
+        .unwrap();
+        assert!(cidr.proxy_for("https", "10.2.3.4", None).is_none());
+        assert!(cidr.proxy_for("https", "11.2.3.4", None).is_some());
+        assert!(cidr.proxy_for("https", "2001:0db8:ffff::1", None).is_none());
+        assert!(cidr.proxy_for("https", "2001:db9::1", None).is_some());
+    }
+
+    #[test]
+    fn bypass_preserves_address_family_for_ipv4_mapped_cidr() {
+        let mapped = windows_proxy_policy(
+            true,
+            Some("127.0.0.1:7890"),
+            Some("::ffff:192.0.2.0/120"),
+        )
+        .unwrap();
+        assert!(mapped.proxy_for("https", "::ffff:192.0.2.1", None).is_none());
+        assert!(mapped.proxy_for("https", "::ffff:c000:201", None).is_none());
+        assert!(mapped.proxy_for("https", "::ffff:192.0.3.1", None).is_some());
+        assert!(mapped.proxy_for("https", "192.0.2.1", None).is_some());
+
+        let v4 = windows_proxy_policy(true, Some("127.0.0.1:7890"), Some("192.0.2.0/24")).unwrap();
+        assert!(v4.proxy_for("https", "192.0.2.1", None).is_none());
+        assert!(v4.proxy_for("https", "::ffff:192.0.2.1", None).is_some());
+
+        let literal = windows_proxy_policy(true, Some("127.0.0.1:7890"), Some("::ffff:192.0.2.1")).unwrap();
+        assert!(literal.proxy_for("https", "192.0.2.1", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn desktop_http_only_https_request_selects_proxy_connect() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tx.send(request).unwrap();
+        });
+        let raw = format!("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : {}\n", addr.port());
+        let policy = parse_macos_scutil_proxy_policy(&raw).unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(policy.into_reqwest_proxy())
+            .build()
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get("https://example.invalid/update").send(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        let request = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1"), "{request}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gnome_http_only_https_request_selects_proxy_connect() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tx.send(request).unwrap();
+        });
+        let policy = gnome_proxy_policy(
+            Some("manual"),
+            Some(format!("http://127.0.0.1:{}", addr.port())),
+            None,
+            None,
+        )
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(policy.into_reqwest_proxy())
+            .build()
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get("https://example.invalid/update").send(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        let request = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1"), "{request}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn spawn_http_fixture(
+        response: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hits_task = hits.clone();
+        let logs_task = logs.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let head = read_http_head(&mut stream).await;
+                logs_task.lock().unwrap().push(head);
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits, logs, task)
+    }
+
+    async fn run_proxy_child(
+        mode: &str,
+        proxy: Option<&str>,
+        origin: Option<&str>,
+        extra: &[(&str, &str)],
+    ) {
+        run_proxy_child_with(mode, proxy, None, origin, extra).await;
+    }
+
+    async fn run_os_proxy_child(
+        mode: &str,
+        os_policy: &str,
+        origin: Option<&str>,
+        extra: &[(&str, &str)],
+    ) {
+        run_proxy_child_with(mode, None, Some(os_policy), origin, extra).await;
+    }
+
+    async fn run_proxy_child_with(
+        mode: &str,
+        proxy: Option<&str>,
+        os_policy: Option<&str>,
+        origin: Option<&str>,
+        extra: &[(&str, &str)],
+    ) {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("--exact")
+            .arg("platform::display_tests::proxy_production_child")
+            .arg("--nocapture");
+        for key in [
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "LYON_AWS_REGION",
+            "LYON_MCP_TOKEN", "LYON_TEST_OS_PROXY_POLICY",
+        ] {
+            command.env_remove(key);
+        }
+        command.env("LYON_TEST_PROXY_CHILD", mode);
+        if let Some(proxy) = proxy {
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                command.env(key, proxy);
+            }
+        }
+        if let Some(os_policy) = os_policy {
+            command.env("LYON_TEST_OS_PROXY_POLICY", os_policy);
+        }
+        if let Some(origin) = origin {
+            command.env("LYON_TEST_ORIGIN_URL", origin);
+        }
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "proxy child {mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_production_child() {
+        let Ok(mode) = std::env::var("LYON_TEST_PROXY_CHILD") else { return };
+        if let Ok(url) = std::env::var("LYON_TEST_OS_PROXY_POLICY") {
+            let policy = ProxyPolicy::from_parts(Some(url), None, None)
+                .expect("injected OS proxy URL")
+                .desktop_fallback();
+            set_injected_os_proxy_policy(Some(policy));
+        }
+        let origin = std::env::var("LYON_TEST_ORIGIN_URL").ok();
+        match mode.as_str() {
+            "update_https_proxy" => {
+                let client = crate::update::client(true).unwrap();
+                assert!(client.get("https://example.invalid/update").send().await.is_err());
+            }
+            "update_redirect" => {
+                let client = crate::update::client(true).unwrap();
+                assert!(client.get("http://example.invalid/start").send().await.is_err());
+            }
+            "model_bearer" | "model_sigv4" => {
+                let model = crate::model::Model::configure_with(
+                    origin.as_deref().unwrap(),
+                    None,
+                    "bedrock-test",
+                    false,
+                    crate::model::Api::Bedrock,
+                    crate::model::Options::default(),
+                )
+                .unwrap();
+                let (tx, _rx) = tokio::sync::mpsc::channel(4);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    model.complete(&[serde_json::json!({"role":"user","content":"hi"})], &[], &tx),
+                )
+                .await;
+            }
+            "mcp_proxy" => {
+                assert!(crate::mcp::http_test_probe("https://example.invalid/mcp", Some("LYON_MCP_TOKEN")).await.is_err());
+            }
+            "mcp_direct" => {
+                let status = crate::mcp::http_test_probe(origin.as_deref().unwrap(), Some("LYON_MCP_TOKEN")).await.unwrap();
+                assert_eq!(status, 302);
+            }
+            "voice_download_proxy" => {
+                let client = crate::voice::download_client().unwrap();
+                assert!(client.get("https://example.invalid/model.bin").send().await.is_err());
+            }
+            "voice_transcription_proxy" => {
+                let client = crate::voice::transcription_client(None).unwrap();
+                assert!(client.get("https://example.invalid/audio").send().await.is_err());
+            }
+            "voice_active_model_direct" => {
+                let model = crate::model::Model::configure_with(
+                    origin.as_deref().unwrap(),
+                    None,
+                    "bedrock-test",
+                    false,
+                    crate::model::Api::Bedrock,
+                    crate::model::Options::default(),
+                )
+                .unwrap();
+                let client = crate::voice::transcription_client(Some(&model)).unwrap();
+                let status = client.get(format!("{}/audio", origin.as_deref().unwrap())).send().await.unwrap().status();
+                assert_eq!(status, 400);
+            }
+            other => panic!("unknown proxy child mode {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn production_clients_use_proxy_direct_exclusions_and_reject_redirects() {
+        let (proxy_url, proxy_hits, proxy_logs, proxy) = spawn_http_fixture(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        for mode in ["update_https_proxy", "mcp_proxy", "voice_download_proxy", "voice_transcription_proxy"] {
+            proxy_hits.store(0, std::sync::atomic::Ordering::SeqCst);
+            proxy_logs.lock().unwrap().clear();
+            let extra: &[(&str, &str)] = if mode == "mcp_proxy" {
+                &[("LYON_MCP_TOKEN", "mcp-secret-value")]
+            } else {
+                &[]
+            };
+            run_proxy_child(mode, Some(&proxy_url), None, extra).await;
+            assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{mode}");
+            let logs = proxy_logs.lock().unwrap();
+            let head = logs.first().expect("proxy request");
+            assert!(head.starts_with("CONNECT example.invalid:443 HTTP/1.1"), "{mode}: {head}");
+            assert!(!head.contains("mcp-secret-value"), "{mode}: {head}");
+        }
+        proxy.abort();
+
+        let (proxy_url, proxy_hits, proxy_logs, proxy) = spawn_http_fixture(
+            "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        run_proxy_child("update_redirect", Some(&proxy_url), None, &[]).await;
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(proxy_logs.lock().unwrap()[0].starts_with("GET http://example.invalid/start HTTP/1.1"));
+        proxy.abort();
+
+        let (origin_url, origin_hits, origin_logs, origin) = spawn_http_fixture(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (proxy_url, proxy_hits, _, proxy) = spawn_http_fixture(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        run_proxy_child(
+            "mcp_direct",
+            Some(&proxy_url),
+            Some(&origin_url),
+            &[("LYON_MCP_TOKEN", "mcp-secret-value")],
+        )
+        .await;
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(origin_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let head = origin_logs.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer mcp-secret-value"), "{head}");
+        proxy.abort();
+        origin.abort();
+
+        let (origin_url, origin_hits, origin_logs, origin) = spawn_http_fixture(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (proxy_url, proxy_hits, _, proxy) = spawn_http_fixture(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        for (mode, extra, needle) in [
+            (
+                "model_bearer",
+                vec![("AWS_BEARER_TOKEN_BEDROCK", "ambient-bearer-secret")],
+                "authorization: bearer ambient-bearer-secret".to_owned(),
+            ),
+            (
+                "model_sigv4",
+                vec![
+                    ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+                    ("AWS_SECRET_ACCESS_KEY", "sigv4-secret"),
+                    ("AWS_REGION", "us-east-1"),
+                ],
+                "authorization: aws4-hmac-sha256 credential=akidexample/".to_owned(),
+            ),
+        ] {
+            origin_hits.store(0, std::sync::atomic::Ordering::SeqCst);
+            origin_logs.lock().unwrap().clear();
+            proxy_hits.store(0, std::sync::atomic::Ordering::SeqCst);
+            run_proxy_child(mode, Some(&proxy_url), Some(&origin_url), &extra).await;
+            assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "{mode}");
+            assert_eq!(origin_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{mode}");
+            let head = origin_logs.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(head.contains(&needle), "{mode}: {head}");
+        }
+        proxy_hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        run_proxy_child(
+            "voice_active_model_direct",
+            Some(&proxy_url),
+            Some(&origin_url),
+            &[("AWS_BEARER_TOKEN_BEDROCK", "ambient-bearer-secret")],
+        )
+        .await;
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        proxy.abort();
+        origin.abort();
+    }
+
+    #[tokio::test]
+    async fn production_clients_use_injected_os_policy_without_proxy_env() {
+        let (proxy_url, proxy_hits, _, proxy) = spawn_http_fixture(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        for (mode, extra) in [
+            ("update_https_proxy", vec![]),
+            ("mcp_proxy", vec![("LYON_MCP_TOKEN", "mcp-secret")]),
+            ("voice_download_proxy", vec![]),
+            ("voice_transcription_proxy", vec![]),
+        ] {
+            proxy_hits.store(0, std::sync::atomic::Ordering::SeqCst);
+            run_os_proxy_child(mode, &proxy_url, None, &extra).await;
+            assert_eq!(
+                proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{mode} must reach the OS-policy proxy without proxy env"
+            );
+        }
+        proxy.abort();
+
+        let (proxy_url, proxy_hits, proxy_logs, proxy) = spawn_http_fixture(
+            "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        run_os_proxy_child("update_redirect", &proxy_url, None, &[]).await;
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(proxy_logs.lock().unwrap()[0].starts_with("GET http://example.invalid/start HTTP/1.1"));
+        proxy.abort();
     }
 }

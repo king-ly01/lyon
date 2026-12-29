@@ -1,0 +1,18 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "kind": "action",
+    "lease_id": "lease_33",
+    "mtls": true,
+    "node_id": "node_7",
+    "os": "linux",
+    "payload": {
+      "primitive": "click"
+    },
+    "seq": 9,
+    "tenant_id": "lyon",
+    "transport": "quic",
+    "ts_ms": 1767225600900
+  },
+  "type": "RelayFrame"
+}

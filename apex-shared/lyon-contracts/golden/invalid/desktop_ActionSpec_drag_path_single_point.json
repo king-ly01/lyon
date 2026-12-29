@@ -1,0 +1,15 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_action_path",
+  "payload": {
+    "path": [
+      {
+        "x": 10,
+        "y": 10
+      }
+    ],
+    "primitive": "drag_path",
+    "ref_id": "@s1:e12"
+  },
+  "type": "ActionSpec"
+}

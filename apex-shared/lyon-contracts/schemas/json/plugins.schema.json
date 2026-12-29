@@ -1,0 +1,381 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/plugins.schema.json",
+  "title": "Lyon Contracts v2 - Out-of-Proc Plugins",
+  "description": "Out-of-process plugin protocol: JSON-RPC over stdio (or WASM host calls). Plugins never link into the agent; they register tools, hooks and UI widgets through capability declarations pinned by a lockfile (sha256 + git commit + permissions allowlist).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "plugins"
+    },
+    "type": {
+      "enum": [
+        "PluginRuntime",
+        "PluginManifest",
+        "PluginCapability",
+        "PluginLockEntry",
+        "PluginLockfile",
+        "PluginRpcHandshake",
+        "PluginToolInvoke"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "PluginRuntime"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginRuntime"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PluginManifest"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginManifest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PluginCapability"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginCapability"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PluginLockEntry"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginLockEntry"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PluginLockfile"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginLockfile"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PluginRpcHandshake"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginRpcHandshake"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PluginToolInvoke"
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginToolInvoke"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "PluginRuntime": {
+      "title": "PluginRuntime",
+      "type": "string",
+      "enum": [
+        "jsonrpc_stdio",
+        "wasm"
+      ]
+    },
+    "PluginHookType": {
+      "title": "PluginHookType",
+      "description": "Lifecycle hooks a plugin may attach. Exactly these 6 (the brief's list of 7 names resolves register_tool as a capability kind and the remaining 6 as hook types).",
+      "type": "string",
+      "enum": [
+        "on_context_build",
+        "on_before_tool",
+        "on_after_tool",
+        "on_steer",
+        "on_compact",
+        "register_ui_widget"
+      ]
+    },
+    "PluginCapability": {
+      "title": "PluginCapability",
+      "description": "A declared capability: either a tool registration or one of the 6 hook types.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "register_tool",
+            "on_context_build",
+            "on_before_tool",
+            "on_after_tool",
+            "on_steer",
+            "on_compact",
+            "register_ui_widget"
+          ]
+        },
+        "tool_name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{1,47}$"
+        },
+        "tool_description": {
+          "type": "string"
+        },
+        "input_schema": {
+          "type": "object"
+        },
+        "hook_priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "widget_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cluster": {
+          "type": "string",
+          "enum": [
+            "codeintel",
+            "desktop",
+            "browser",
+            "system_docs",
+            "swarm_compiler",
+            "automation_meeting",
+            "connectors",
+            "memory_timetravel"
+          ]
+        }
+      }
+    },
+    "PluginPermission": {
+      "type": "string",
+      "enum": [
+        "fs_read",
+        "fs_write",
+        "net",
+        "spawn",
+        "ui",
+        "clipboard",
+        "env_read",
+        "secrets"
+      ]
+    },
+    "PluginManifest": {
+      "title": "PluginManifest",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "runtime",
+        "capabilities"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+$"
+        },
+        "runtime": {
+          "$ref": "#/$defs/PluginRuntime"
+        },
+        "description": {
+          "type": "string"
+        },
+        "entrypoint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PluginCapability"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/PluginPermission"
+          }
+        }
+      }
+    },
+    "Sha256Hex": {
+      "description": "Lowercase hex SHA-256 digest, exactly 64 characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "GitCommit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "PluginLockEntry": {
+      "title": "PluginLockEntry",
+      "description": "Pins a plugin artifact by content hash, source commit and granted permissions.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sha256",
+        "git_commit",
+        "permissions"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+$"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "git_commit": {
+          "$ref": "#/$defs/GitCommit"
+        },
+        "permissions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/PluginPermission"
+          }
+        },
+        "runtime": {
+          "$ref": "#/$defs/PluginRuntime"
+        },
+        "source_url": {
+          "type": "string"
+        }
+      }
+    },
+    "PluginLockfile": {
+      "title": "PluginLockfile",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lockfile_version",
+        "plugins"
+      ],
+      "properties": {
+        "lockfile_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "plugins": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PluginLockEntry"
+          }
+        }
+      }
+    },
+    "PluginRpcHandshake": {
+      "title": "PluginRpcHandshake",
+      "description": "First exchange over stdio: host sends initialize, plugin answers with its manifest + protocol version. `protocol_version` MUST match the host's major.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "manifest"
+      ],
+      "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "manifest": {
+          "$ref": "#/$defs/PluginManifest"
+        },
+        "host_pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "plugin_pid": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "PluginToolInvoke": {
+      "title": "PluginToolInvoke",
+      "description": "Host -> plugin tool call over JSON-RPC (method tools/call).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "tool_name",
+        "arguments"
+      ],
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tool_name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{1,47}$"
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600000
+        },
+        "turn_id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {},
+        "error": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

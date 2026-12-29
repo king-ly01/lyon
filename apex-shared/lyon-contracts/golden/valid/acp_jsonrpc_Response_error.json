@@ -1,0 +1,12 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "error": {
+      "code": -32601,
+      "message": "method not found"
+    },
+    "id": "req-2",
+    "jsonrpc": "2.0"
+  },
+  "type": "Response"
+}

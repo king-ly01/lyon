@@ -1,0 +1,33 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "host_pid": 4242,
+    "manifest": {
+      "capabilities": [
+        {
+          "cluster": "codeintel",
+          "hook_priority": 50,
+          "kind": "register_tool",
+          "tool_description": "query the code graph",
+          "tool_name": "code_graph_query"
+        },
+        {
+          "hook_priority": 100,
+          "kind": "on_context_build"
+        }
+      ],
+      "description": "code graph plugin",
+      "entrypoint": "plugins/code_graph/main.py",
+      "name": "lyon-code-graph",
+      "permissions": [
+        "fs_read",
+        "net"
+      ],
+      "runtime": "jsonrpc_stdio",
+      "version": "1.4.2"
+    },
+    "plugin_pid": 4243,
+    "protocol_version": 1
+  },
+  "type": "PluginRpcHandshake"
+}

@@ -14,6 +14,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
 mod http;
+#[cfg(test)]
+pub(crate) use http::test_probe as http_test_probe;
 
 const CONFIG_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;

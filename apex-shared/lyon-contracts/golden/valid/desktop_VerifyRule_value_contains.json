@@ -1,0 +1,13 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "expected": {
+      "text": "hello"
+    },
+    "kind": "value_contains",
+    "ref_id": "@s1:e12",
+    "retry_interval_ms": 50,
+    "timeout_ms": 800
+  },
+  "type": "VerifyRule"
+}

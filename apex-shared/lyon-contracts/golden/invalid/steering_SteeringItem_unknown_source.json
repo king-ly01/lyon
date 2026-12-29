@@ -1,0 +1,12 @@
+{
+  "contract": "steering",
+  "type": "SteeringItem",
+  "payload": {
+    "id": 100,
+    "text": "switch branch",
+    "priority": 4,
+    "source": "unknown_origin",
+    "seq": 2
+  },
+  "expected_error": "deserialize"
+}

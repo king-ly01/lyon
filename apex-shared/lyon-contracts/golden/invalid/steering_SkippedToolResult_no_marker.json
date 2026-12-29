@@ -1,0 +1,10 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_skipped_pairing",
+  "payload": {
+    "content": "superseded by user steer",
+    "name": "search_code",
+    "tool_call_id": "call_9f2"
+  },
+  "type": "SkippedToolResult"
+}

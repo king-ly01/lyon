@@ -1,0 +1,16 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_receipt_stale_verified",
+  "payload": {
+    "action_id": "act_551",
+    "latency_ms": 42.5,
+    "micro_verify_ms": 11.25,
+    "ok": true,
+    "primitive": "click",
+    "ref_id": "@s1:e11",
+    "stale_ref": true,
+    "stealth_tier": "S1_semantic",
+    "verified": true
+  },
+  "type": "ActionReceipt"
+}

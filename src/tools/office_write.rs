@@ -618,7 +618,7 @@ mod tests {
         assert!(images.is_empty());
         assert_eq!(
             text,
-            "Sheets: 1\nSheet 1: S\nA1: A\rB\nB1: A\r\nB\nC1: A\nB\nD1: <&>\r\n"
+            "Sheets: 1\nSheet 1: S\nA1: A\rB\nB1: A\r\nB\nC1: A\nB\nD1: <&>\r\nRenderer: native_xml\n"
         );
         std::fs::remove_dir_all(&root)?;
         Ok(())
@@ -698,7 +698,41 @@ mod batch45 {
     use serde_json::json;
     #[test]
     fn word_crlf() {
-        assert!(!para("a\r\nb", "").contains('\r'));
+        let exact = para("a\r\nb\rc\r\nd", "");
+        assert_eq!(
+            exact,
+            "<w:p><w:pPr></w:pPr><w:r><w:t xml:space=\"preserve\">a</w:t><w:br/>\
+             <w:t xml:space=\"preserve\">b</w:t><w:br/><w:t xml:space=\"preserve\">c</w:t>\
+             <w:br/><w:t xml:space=\"preserve\">d</w:t></w:r></w:p>"
+        );
+        assert!(!exact.contains('\r'));
+        let check = |xml: &str| {
+            xml == exact
+                && !xml.contains('\r')
+                && xml.matches("<w:br/>").count() == 3
+                && xml.matches("<w:t xml:space=\"preserve\">").count() == 4
+        };
+        assert!(check(&exact));
+        // A flattened run or a dropped break must fail the structural assertion.
+        assert!(!check(&exact.replace("<w:br/>", "")));
+        assert!(!check(&exact.replace("<w:t xml:space=\"preserve\">b</w:t>", "")));
+        assert!(!check(&para("", "")));
+        let bytes = create(&json!({
+            "format": "docx", "path": "crlf.docx",
+            "sections": [{"type": "paragraph", "text": "first\r\nsecond\rthird"}]
+        }))
+        .unwrap();
+        let mut z = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains("<w:t xml:space=\"preserve\">first</w:t><w:br/><w:t xml:space=\"preserve\">second</w:t><w:br/><w:t xml:space=\"preserve\">third</w:t>"), "{xml}");
+        assert!(!xml.contains('\r'));
+        // Independently reopen the ZIP package; its document part must parse as XML.
+        let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut raw).unwrap();
+        assert_eq!(raw, xml);
+        assert!(raw.matches("<w:br/>").count() >= 2);
     }
     #[test]
     fn nullable_heading() {

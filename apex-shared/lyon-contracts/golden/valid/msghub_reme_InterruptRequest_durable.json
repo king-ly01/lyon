@@ -1,0 +1,15 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "deadline_ms": 60000,
+    "durable": true,
+    "interrupt_id": "int_1",
+    "reason": "user asked to stop",
+    "requested_by": "actor_qa",
+    "session_id": "ses_1",
+    "snapshot_ref": "367d9c538bccd1d2f559344f1b718aba1a6329bf567056f3a0c481cc0307d871",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "InterruptRequest"
+}

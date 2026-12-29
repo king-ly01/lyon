@@ -1,0 +1,11 @@
+{
+  "contract": "plugins",
+  "expected_error": "plugins_invoke_ok_missing_result",
+  "payload": {
+    "arguments": {},
+    "ok": true,
+    "request_id": "req_88",
+    "tool_name": "code_graph_query"
+  },
+  "type": "PluginToolInvoke"
+}

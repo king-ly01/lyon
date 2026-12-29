@@ -1,0 +1,14 @@
+{
+  "contract": "memory_dag",
+  "expected_error": "memory_root_parent",
+  "payload": {
+    "branch_id": "b_main",
+    "content": "start",
+    "depth": 0,
+    "node_id": "n_root01",
+    "parent_id": "n_ab12cd",
+    "role": "root",
+    "snapshot_ref": "947c6182d7ddd25461e8d808db02827cf91a9458908fd791902e478a2458af97"
+  },
+  "type": "DagNode"
+}

@@ -1,0 +1,14 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "effect_id": "eff_7",
+    "kind": "browser_tab",
+    "opened_at_ms": 1767225600000,
+    "release_fn": "browser.close_tab",
+    "released": true,
+    "residue_check": "browser_tab_count == baseline",
+    "tool_name": "browser_open",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "EffectRegistration"
+}

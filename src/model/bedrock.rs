@@ -451,7 +451,7 @@ impl<'a> State<'a> {
 
     /// `inputTokens` excludes the cached tokens unless `totalTokens` says it
     /// already counts them: then the inclusive figure stays as it is.
-    fn usage(&self) -> Usage {
+    pub(super) fn usage(&self) -> Usage {
         let [input, output, total, cached, written] = self.usage.values();
         let cache = cached.saturating_add(written);
         let prompt = if cache > 0 && total == input.saturating_add(output) { input } else { input.saturating_add(cache) };

@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "button": "left",
+    "x": 120.5,
+    "y": 64.25
+  },
+  "type": "Point"
+}

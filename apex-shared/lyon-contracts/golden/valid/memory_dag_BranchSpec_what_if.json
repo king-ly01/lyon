@@ -1,0 +1,11 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "active": true,
+    "branch_id": "b_alt",
+    "created_at_ms": 1767225601000,
+    "from_node": "n_ab12cd",
+    "name": "what-if branch"
+  },
+  "type": "BranchSpec"
+}

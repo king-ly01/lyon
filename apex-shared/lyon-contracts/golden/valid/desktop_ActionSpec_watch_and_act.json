@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "watch_and_act",
+    "ref_id": "@s1:e10",
+    "stealth_tier": "S1_semantic",
+    "watch": {
+      "until": "node_gone"
+    }
+  },
+  "type": "ActionSpec"
+}

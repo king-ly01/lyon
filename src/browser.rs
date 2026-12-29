@@ -187,14 +187,42 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
+fn remove_profile_dir_with<R>(
+    path: &Path,
+    attempts: usize,
+    retry_delay: Duration,
+    mut remove: R,
+) -> std::io::Result<()>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+{
+    let mut last = None;
+    for attempt in 0..attempts.max(1) {
+        match remove(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                if matches!(path.try_exists(), Ok(false)) {
+                    return Ok(());
+                }
+                last = Some(error);
+            }
+        }
+        if attempt + 1 < attempts.max(1) && !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("profile removal failed")))
+}
+
 fn remove_profile_dir(path: &Path) {
-    for attempt in 0..10 {
-        if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
-            return;
-        }
-        if attempt < 9 {
-            std::thread::sleep(Duration::from_millis(25));
-        }
+    if let Err(error) = remove_profile_dir_with(path, 10, Duration::from_millis(25), |p| {
+        std::fs::remove_dir_all(p)
+    }) {
+        eprintln!(
+            "browser: failed to remove profile directory {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -736,63 +764,182 @@ fn decode_chunked(mut data: &[u8]) -> crate::Result<Vec<u8>> {
 // Binary discovery
 // ---------------------------------------------------------------------------
 
+/// Injectable discovery inputs; tests construct Windows layouts on any host without
+/// touching the process environment.
+#[derive(Default)]
+struct DiscoveryInputs {
+    env_bin: Option<PathBuf>,
+    path_var: Option<OsString>,
+    installed: Vec<PathBuf>,
+    playwright_dirs: Vec<PathBuf>,
+    windows: bool,
+}
+
+#[cfg(any(windows, test))]
+fn windows_installed_candidates(
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> Vec<PathBuf> {
+    let roots: Vec<&Path> = [program_files, program_files_x86, local_appdata]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut out = Vec::new();
+    for root in &roots {
+        out.push(root.join("Google/Chrome/Application/chrome.exe"));
+    }
+    for root in &roots {
+        out.push(root.join("Microsoft/Edge/Application/msedge.exe"));
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn discover_windows(
+    env_bin: Option<PathBuf>,
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    path_var: Option<OsString>,
+) -> Option<PathBuf> {
+    let inputs = DiscoveryInputs {
+        env_bin,
+        path_var,
+        installed: windows_installed_candidates(program_files, program_files_x86, local_appdata),
+        playwright_dirs: local_appdata
+            .map(|root| root.join("ms-playwright"))
+            .into_iter()
+            .collect(),
+        windows: true,
+    };
+    discover_binary_from(&inputs)
+}
+
 pub(crate) fn discover_binary() -> Option<PathBuf> {
     let env_bin = std::env::var_os("LYON_CHROME_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
-    if env_bin.is_none() {
-        // Prefer sandbox-enabled OS installations over test browser caches.
-        let mut candidates = Vec::<PathBuf>::new();
-        if cfg!(target_os = "macos") {
-            candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
-            candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium".into());
-        } else if cfg!(windows) {
-            for dir in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-                if let Some(root) = std::env::var_os(dir).map(PathBuf::from).filter(|p| p.is_absolute()) {
-                    candidates.push(root.join("Google/Chrome/Application/chrome.exe"));
-                    candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
-                }
-            }
-        } else {
-            candidates.extend(["/usr/bin/chromium", "/usr/bin/google-chrome", "/snap/bin/chromium"].map(PathBuf::from));
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut inputs = DiscoveryInputs {
+        env_bin,
+        path_var,
+        windows: cfg!(windows),
+        ..DiscoveryInputs::default()
+    };
+    if cfg!(target_os = "macos") {
+        inputs.installed.extend(
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ]
+            .map(PathBuf::from),
+        );
+    } else if cfg!(windows) {
+        #[cfg(windows)]
+        {
+            let var = |name: &str| {
+                std::env::var_os(name)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            };
+            let pf = var("ProgramFiles");
+            let pf86 = var("ProgramFiles(x86)");
+            let local = var("LOCALAPPDATA");
+            inputs.installed = windows_installed_candidates(
+                pf.as_deref(),
+                pf86.as_deref(),
+                local.as_deref(),
+            );
+            inputs.playwright_dirs = local
+                .map(|root| root.join("ms-playwright"))
+                .into_iter()
+                .collect();
         }
-        if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
-            return Some(path);
-        }
+    } else {
+        inputs.installed.extend(
+            ["/usr/bin/chromium", "/usr/bin/google-chrome", "/snap/bin/chromium"]
+                .map(PathBuf::from),
+        );
     }
-    discover_binary_with(env_bin, home, path_var)
+    if !cfg!(windows)
+        && let Some(home) = home
+    {
+        inputs
+            .playwright_dirs
+            .push(home.join(".cache").join("ms-playwright"));
+    }
+    discover_binary_from(&inputs)
 }
 
-pub(crate) fn discover_binary_with(
+fn discover_binary_with_platform(
+    windows: bool,
     env_bin: Option<PathBuf>,
     home: Option<PathBuf>,
     path_var: Option<OsString>,
 ) -> Option<PathBuf> {
-    if let Some(path) = env_bin
-        && path.is_file()
-    {
-        return Some(path);
+    let inputs = DiscoveryInputs {
+        env_bin,
+        path_var,
+        playwright_dirs: (!windows)
+            .then_some(home)
+            .flatten()
+            .map(|home| home.join(".cache").join("ms-playwright"))
+            .into_iter()
+            .collect(),
+        windows,
+        ..DiscoveryInputs::default()
+    };
+    discover_binary_from(&inputs)
+}
+
+fn discover_binary_from(inputs: &DiscoveryInputs) -> Option<PathBuf> {
+    // An explicit override is a promise: an invalid path is rejected, never replaced by
+    // a browser the user did not choose.
+    if let Some(path) = &inputs.env_bin {
+        return path.is_file().then(|| path.clone());
     }
-    if let Some(home) = home {
-        let playwright = home.join(".cache").join("ms-playwright");
-        if let Some(found) = find_playwright_binary(
-            &playwright,
-            "chromium_headless_shell-",
-            "chrome-headless-shell-linux64/chrome-headless-shell",
-        ) {
-            return Some(found);
-        }
+    if let Some(path) = inputs.installed.iter().find(|path| path.is_file()) {
+        return Some(path.clone());
+    }
+    let layouts: (&[&str], &[&str]) = if inputs.windows {
+        (
+            &[
+                "chrome-headless-shell-win64/chrome-headless-shell.exe",
+                "chrome-win/chrome-headless-shell.exe",
+                "chrome-win/headless_shell.exe",
+                "chrome-win64/chrome-headless-shell.exe",
+            ],
+            &["chrome-win64/chrome.exe", "chrome-win/chrome.exe"],
+        )
+    } else {
+        (
+            &["chrome-headless-shell-linux64/chrome-headless-shell"],
+            &["chrome-linux64/chrome", "chrome-linux/chrome"],
+        )
+    };
+    for base in &inputs.playwright_dirs {
         if let Some(found) =
-            find_playwright_binary(&playwright, "chromium-", "chrome-linux64/chrome")
+            find_playwright_binary(base, "chromium_headless_shell-", layouts.0)
         {
             return Some(found);
         }
+        if let Some(found) = find_playwright_binary(base, "chromium-", layouts.1) {
+            return Some(found);
+        }
     }
-    if let Some(path_var) = path_var {
-        for name in ["chromium", "chromium-browser", "google-chrome"] {
-            for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = &inputs.path_var {
+        let names: &[&str] = if inputs.windows {
+            &["chrome.exe", "msedge.exe", "chromium.exe"]
+        } else {
+            &["chromium", "chromium-browser", "google-chrome"]
+        };
+        for name in names {
+            for dir in std::env::split_paths(path_var) {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
                     return Some(candidate);
@@ -803,22 +950,29 @@ pub(crate) fn discover_binary_with(
     None
 }
 
-fn find_playwright_binary(base: &Path, dir_prefix: &str, rel_bin: &str) -> Option<PathBuf> {
+fn find_playwright_binary(base: &Path, dir_prefix: &str, rel_bins: &[&str]) -> Option<PathBuf> {
     let entries = std::fs::read_dir(base).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(dir_prefix))
+    let revision = |name: &str| -> Option<u64> {
+        let rest = name.strip_prefix(dir_prefix)?;
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    };
+    let mut dirs: Vec<(u64, String, PathBuf)> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_owned();
+            let rev = revision(&name)?;
+            Some((rev, name, path))
         })
         .collect();
-    // Prefer the highest revision number / lexicographically latest directory.
-    dirs.sort();
-    for dir in dirs.into_iter().rev() {
-        let candidate = dir.join(rel_bin);
-        if candidate.is_file() {
-            return Some(candidate);
+    // Numeric revision order: 1000 is newer than 999, unlike lexical ordering.
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, dir) in dirs.into_iter().rev() {
+        for rel_bin in rel_bins {
+            let candidate = dir.join(rel_bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -1805,7 +1959,8 @@ mod tests {
 
         // 1. LYON_CHROME_BIN wins
         assert_eq!(
-            discover_binary_with(
+            discover_binary_with_platform(
+                false,
                 Some(env_bin.clone()),
                 Some(fake_home.clone()),
                 Some(fake_path_dir.as_os_str().to_owned())
@@ -1815,7 +1970,8 @@ mod tests {
 
         // 2. Latest playwright headless_shell wins over older & full chrome & PATH
         assert_eq!(
-            discover_binary_with(
+            discover_binary_with_platform(
+                false,
                 None,
                 Some(fake_home.clone()),
                 Some(fake_path_dir.as_os_str().to_owned())
@@ -1827,7 +1983,8 @@ mod tests {
         std::fs::remove_file(&headless_old).unwrap();
         std::fs::remove_file(&headless_new).unwrap();
         assert_eq!(
-            discover_binary_with(
+            discover_binary_with_platform(
+                false,
                 None,
                 Some(fake_home.clone()),
                 Some(fake_path_dir.as_os_str().to_owned())
@@ -1838,7 +1995,8 @@ mod tests {
         // 4. Removing playwright falls back to PATH
         std::fs::remove_file(&full_chrome).unwrap();
         assert_eq!(
-            discover_binary_with(
+            discover_binary_with_platform(
+                false,
                 None,
                 Some(fake_home),
                 Some(fake_path_dir.as_os_str().to_owned())
@@ -1846,6 +2004,142 @@ mod tests {
             Some(path_chrome)
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn touch(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"exe").unwrap();
+    }
+
+    #[test]
+    fn windows_discovery_ranks_revisions_and_skips_bad_candidates() {
+        let base = std::env::temp_dir().join(format!(
+            "lyon-win-discover-{}-",
+            std::process::id()
+        ))
+        .join("用户 Local App");
+        let _ = std::fs::remove_dir_all(&base);
+        let local = base.join("LocalAppData");
+        let pf = base.join("Program Files");
+        let pw = local.join("ms-playwright");
+        let old_full = pw.join("chromium-999/chrome-win/chrome.exe");
+        let new_full = pw.join("chromium-1000/chrome-win64/chrome.exe");
+        touch(&old_full);
+        touch(&new_full);
+        assert_eq!(
+            discover_windows(None, Some(&local), Some(&pf), None, None),
+            Some(new_full.clone()),
+            "numeric 1000 must beat 999"
+        );
+
+        // A non-file newer candidate is skipped.
+        std::fs::create_dir_all(pw.join("chromium-2000/chrome-win64/chrome.exe")).unwrap();
+        assert_eq!(
+            discover_windows(None, Some(&local), Some(&pf), None, None),
+            Some(new_full.clone())
+        );
+
+        // Legacy and current headless-shell layouts take precedence over full chromium.
+        let legacy = pw.join("chromium_headless_shell-50/chrome-win/headless_shell.exe");
+        touch(&legacy);
+        assert_eq!(
+            discover_windows(None, Some(&local), Some(&pf), None, None),
+            Some(legacy)
+        );
+        let current = pw.join(
+            "chromium_headless_shell-1000/chrome-headless-shell-win64/chrome-headless-shell.exe",
+        );
+        touch(&current);
+        assert_eq!(
+            discover_windows(None, Some(&local), Some(&pf), None, None),
+            Some(current)
+        );
+
+        // Installed browser beats Playwright; an invalid explicit override beats neither.
+        let installed = pf.join("Google/Chrome/Application/chrome.exe");
+        touch(&installed);
+        assert_eq!(
+            discover_windows(None, Some(&local), Some(&pf), None, None),
+            Some(installed.clone())
+        );
+        assert_eq!(
+            discover_windows(
+                Some(base.join("missing.exe")),
+                Some(&local),
+                Some(&pf),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            discover_windows(
+                Some(installed.clone()),
+                Some(&local),
+                Some(&pf),
+                None,
+                None
+            ),
+            Some(installed)
+        );
+
+        // PATH-only Edge and missing HOME.
+        let path_dir = base.join("path dir");
+        let edge = path_dir.join("msedge.exe");
+        touch(&edge);
+        let path_var = std::env::join_paths([&path_dir]).unwrap();
+        assert_eq!(
+            discover_windows(None, None, None, None, Some(path_var.clone())),
+            Some(edge.clone())
+        );
+        assert_eq!(
+            discover_binary_with_platform(false, None, None, Some(path_var.clone())),
+            None,
+            "Linux PATH lookup does not treat msedge.exe as a Linux browser"
+        );
+        assert_eq!(
+            discover_binary_with_platform(true, None, None, Some(path_var)),
+            Some(edge),
+            "Windows PATH lookup accepts msedge.exe"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_removal_retries_and_reports_exhaustion() {
+        let base = std::env::temp_dir().join(format!("lyon-profile-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let profile = base.join("profile");
+        let unrelated = base.join("unrelated");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(profile.join("Cookies"), b"x").unwrap();
+        std::fs::write(unrelated.join("keep"), b"y").unwrap();
+        let mut calls = 0;
+        remove_profile_dir_with(&profile, 4, Duration::ZERO, |path| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                std::fs::remove_dir_all(path)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(!profile.exists());
+        assert!(unrelated.join("keep").exists());
+
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut persistent_calls = 0;
+        let error = remove_profile_dir_with(&profile, 3, Duration::ZERO, |_| {
+            persistent_calls += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(persistent_calls, 3);
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(profile.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

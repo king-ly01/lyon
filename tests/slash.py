@@ -726,10 +726,10 @@ def check(binary, tmux, mode, live):
                 # is pending, and a cancelled prompt never reaches the model.
                 before = len(server.requests)
                 session_effort = server.requests[-1].get('reasoning_effort')
-                send('/schedule 2 你好', 'Enter')
-                wait('schedule confirms', lambda s: '· 已安排 #1：2 秒后发送 你好' in s and draft('')(s))
-                send('/schedule 60 x', 'Enter')
-                wait('second schedule confirms', lambda s: '· 已安排 #2：1 分钟后发送 x' in s and draft('')(s))
+                send('/schedule 1 你好', 'Enter')
+                wait('schedule confirms', lambda s: '· 已安排 #1：1 秒后发送 你好' in s and draft('')(s))
+                send('/schedule 1 x', 'Enter')
+                wait('second schedule confirms', lambda s: '· 已安排 #2：1 秒后发送 x' in s and draft('')(s))
                 send('/schedule list', 'Enter')
                 wait('schedule list', lambda s: '· 定时任务：' in s and '#1 · 剩余' in s and '#2 · 剩余' in s
                      and '秒 · x' in s and draft('')(s))
@@ -739,7 +739,8 @@ def check(binary, tmux, mode, live):
                 settled(before + 1, 'fired prompt goes out')
                 assert '· 定时任务 #1 触发' in frame(), frame()
                 assert server.requests[-1]['messages'][-1]['content'] == '你好', server.requests[-1]['messages'][-1]
-                time.sleep(3)
+                # The cancelled #2 deadline is actually crossed; no stale prompt may fire.
+                time.sleep(1.6)
                 assert len(server.requests) == before + 1, f"a cancelled prompt reached the model: {server.requests[before + 1:]}"
                 send('/schedule list', 'Enter')
                 wait('schedule list after cancel', lambda s: '· 暂无定时任务' in s and draft('')(s))

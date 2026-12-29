@@ -1,0 +1,17 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "arguments": {
+      "query": "build_graph"
+    },
+    "ok": true,
+    "request_id": "req_88",
+    "result": {
+      "nodes": 42
+    },
+    "timeout_ms": 15000,
+    "tool_name": "code_graph_query",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "PluginToolInvoke"
+}

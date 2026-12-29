@@ -1,0 +1,11 @@
+{
+  "contract": "desktop",
+  "type": "ActionSpec",
+  "payload": {
+    "action_id": "act-bad-tier",
+    "primitive": "invoke",
+    "ref_id": "@s1a2:e3",
+    "stealth_tier": "S9_nonexistent"
+  },
+  "expected_error": "deserialize"
+}

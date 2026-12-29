@@ -18,6 +18,24 @@ pub(crate) mod seccomp;
 pub(crate) mod trial;
 #[cfg(any(windows, test))]
 mod apply;
+#[cfg(any(windows, test))]
+mod boundary;
+#[cfg(any(windows, test))]
+pub(crate) use boundary::is_short_segment;
+mod approval;
+
+/// Expand and normalize a path supplied to an ordinary tool permission check, using the
+/// same short-name and boundary rules as the sandbox trial worker.
+#[cfg(windows)]
+pub(crate) fn normalize_permission_path(path: &Path) -> Result<std::path::PathBuf> {
+    boundary::guard(path)
+}
+
+/// Normalize a trusted root (workspace, attached directory or configuration directory).
+#[cfg(windows)]
+pub(crate) fn normalize_permission_root(path: &Path) -> Result<std::path::PathBuf> {
+    boundary::trusted(path)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum SandboxPolicy {
@@ -59,6 +77,21 @@ impl SandboxPolicy {
             Ok(s) if s.eq_ignore_ascii_case("allow") => "allow",
             Ok(s) if s.eq_ignore_ascii_case("deny") => "deny",
             _ => "invalid",
+        }
+    }
+    /// The network rule this policy actually applies. Read-only refuses the network even
+    /// when the environment asks to allow it; an unreadable setting stays invalid so
+    /// reports never hide the configuration error.
+    pub(crate) fn effective_network(self) -> &'static str {
+        self.effective_network_from(Self::network_policy())
+    }
+    fn effective_network_from(self, network: &'static str) -> &'static str {
+        if network == "invalid" {
+            network
+        } else if self == Self::ReadOnly || network == "deny" {
+            "deny"
+        } else {
+            network
         }
     }
     pub fn label(self) -> &'static str {
@@ -134,16 +167,22 @@ impl SandboxPolicy {
         root: Root<'a>,
         extra: impl Iterator<Item = Root<'a>>,
     ) -> Result<Command> {
-        let deny_network = match Self::network_policy() {
-            "default" | "allow" => false,
-            "deny" => true,
-            _ => return Err("LYON_SHELL_NETWORK must be deny, allow or empty".into()),
-        };
+        let network = Self::network_policy();
+        if network == "invalid" {
+            return Err("LYON_SHELL_NETWORK must be deny, allow or empty".into());
+        }
+        let deny_network = self.effective_network_from(network) == "deny";
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if deny_network {
+        if deny_network && self == Self::Off {
             return Err("LYON_SHELL_NETWORK=deny: network isolation unavailable".into());
         }
         self.filesystem_shell(text, root, extra, deny_network)
+    }
+
+    /// Whether a workspace-write shell on this host writes temporary files into a private
+    /// namespace `/tmp` rather than a directory inside the workspace.
+    pub(crate) fn private_tmp_namespace(self) -> bool {
+        self == Self::WorkspaceWrite && self.backend() == "bwrap"
     }
 
     fn filesystem_shell<'a>(self, text: &str, root: Root<'a>, extra: impl Iterator<Item = Root<'a>>, _deny_network: bool) -> Result<Command> {
@@ -389,12 +428,13 @@ mod linux {
         }
         cmd.args(["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]);
         if policy == SandboxPolicy::WorkspaceWrite {
-            if private_tmp()? {
-                if roots.iter().any(|(path, _)| Path::new("/tmp").starts_with(path)) {
-                    return Err("private /tmp conflicts with a writable root covering /tmp".into());
-                }
-                cmd.args(["--tmpfs", "/tmp"]);
+            // A private tmpfs mounted before the pinned workspace binds keeps temporary
+            // files out of host /tmp and out of the workspace. Host /tmp is never bound
+            // writable: any root covering /tmp conflicts with the mount.
+            if roots.iter().any(|(path, _)| Path::new("/tmp").starts_with(path)) {
+                return Err("private /tmp conflicts with a writable root covering /tmp".into());
             }
+            cmd.args(["--tmpfs", "/tmp"]);
             for &(path, dir) in roots {
                 // Keep the validated inode pinned until bwrap consumes the descriptor.
                 let file = dir.handle().try_clone()?;
@@ -417,14 +457,25 @@ mod linux {
 
     #[test]
     fn bwrap_only_grants_pinned_workspace_writes() {
-        let path = Path::new("/tmp");
-        let dir = crate::platform::open_absolute_dir(path).unwrap();
+        let (path, dir) = tests::temp_root("bwrap-args");
         for mode in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
-            let cmd = wrapped("bwrap", "true", mode, &[(path, &dir)], false).unwrap();
+            let cmd = wrapped("bwrap", "true", mode, &[(&path, &dir)], false).unwrap();
             let args: Vec<_> = cmd.get_args().collect();
             assert!(args.iter().any(|a| *a == "--ro-bind"));
             assert_eq!(args.iter().any(|a| *a == "--bind-fd"), mode == SandboxPolicy::WorkspaceWrite);
+            let tmpfs = args.iter().position(|a| *a == "--tmpfs");
+            assert_eq!(tmpfs.is_some(), mode == SandboxPolicy::WorkspaceWrite);
+            if let Some(tmpfs) = tmpfs {
+                assert_eq!(args[tmpfs + 1], "/tmp");
+                let bind = args.iter().position(|a| *a == "--bind-fd").unwrap();
+                assert!(tmpfs < bind, "tmpfs must be mounted before workspace binds");
+            }
         }
+        let root = platform::open_absolute_dir(Path::new("/")).unwrap();
+        assert!(wrapped("bwrap", "true", SandboxPolicy::WorkspaceWrite, &[(Path::new("/"), &root)], false).is_err());
+        let tmp = platform::open_absolute_dir(Path::new("/tmp")).unwrap();
+        assert!(wrapped("bwrap", "true", SandboxPolicy::WorkspaceWrite, &[(Path::new("/tmp"), &tmp)], false).is_err());
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// LNX-P0-5: the bwrap command, probe and session alike, enters with
@@ -793,15 +844,18 @@ else: raise AssertionError('network enabled')
             let (ok, output) = shell(SandboxPolicy::WorkspaceWrite, "echo ok > inside.txt".into());
             assert!(ok, "{output}");
             assert!(ws.join("inside.txt").exists());
-            if private_tmp().unwrap() {
-                let lock = format!("/tmp/.lyon-X{}-lock", std::process::id());
-                assert!(!Path::new(&lock).exists());
-                let (ok, output) = shell(SandboxPolicy::WorkspaceWrite,
-                    format!("test ! -e {outside} && echo lock > {lock} && test -s {lock}", outside=outside.display()));
-                assert!(ok, "{output}");
-                assert!(!Path::new(&lock).exists());
-                assert!(shell(SandboxPolicy::WorkspaceWrite, format!("test ! -e {lock}")).0);
-            }
+            // Workspace-write always gets a private tmpfs at /tmp; the host directory
+            // is untouched and a later launch sees none of the earlier files.
+            let lock = format!("/tmp/.lyon-X{}-lock", std::process::id());
+            assert!(!Path::new(&lock).exists());
+            let (ok, output) = shell(SandboxPolicy::WorkspaceWrite,
+                format!("test ! -e {outside} && echo lock > {lock} && test -s {lock}", outside=outside.display()));
+            assert!(ok, "{output}");
+            assert!(!Path::new(&lock).exists());
+            assert!(shell(SandboxPolicy::WorkspaceWrite, format!("test ! -e {lock}")).0);
+            let (ok, _) = shell(SandboxPolicy::ReadOnly, format!("touch {lock}"));
+            assert!(!ok);
+            assert!(!Path::new(&lock).exists());
             let (ok, output) = run(&mut wrapped(bin, "echo ok > offline.txt", SandboxPolicy::WorkspaceWrite, &roots, true).unwrap());
             assert!(ok && ws.join("offline.txt").exists(), "{output}");
             let (ok, _) = shell(
@@ -816,6 +870,195 @@ else: raise AssertionError('network enabled')
 
             let _ = std::fs::remove_dir_all(ws);
             let _ = std::fs::remove_dir_all(outside);
+        }
+
+        /// Loopback TCP, UDP and Unix listeners prove the boundary from both sides:
+        /// the allowed child reaches them, the denied children reach none and their
+        /// internal socketpair still works.
+        #[test]
+        fn network_boundary_allows_workspace_and_denies_readonly_and_explicit_deny() {
+            use std::io::Read;
+            use std::net::{TcpListener, UdpSocket};
+            use std::os::unix::net::UnixListener;
+            if SandboxPolicy::WorkspaceWrite.backend() == "unavailable" {
+                return;
+            }
+            let (ws, ws_dir) = temp_root("net");
+            let socket_path = ws.join("listener.sock");
+            let probe = ws.join("probe.py");
+            std::fs::write(
+                &probe,
+                r#"import socket, sys
+mode = sys.argv[1]
+tcp_port = int(sys.argv[2])
+udp_port = int(sys.argv[3])
+path = sys.argv[4]
+if mode == "allow":
+    s = socket.create_connection(("127.0.0.1", tcp_port), 2)
+    s.sendall(b"t")
+    s.close()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.sendto(b"u", ("127.0.0.1", udp_port))
+    u.close()
+    v = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    v.connect(path)
+    v.sendall(b"x")
+    v.close()
+else:
+    for family, kind, target in [
+        (socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", tcp_port)),
+        (socket.AF_INET, socket.SOCK_DGRAM, ("127.0.0.1", udp_port)),
+        (socket.AF_UNIX, socket.SOCK_STREAM, path),
+    ]:
+        s = None
+        try:
+            s = socket.socket(family, kind)
+            if kind == socket.SOCK_STREAM:
+                s.settimeout(2)
+                s.connect(target)
+            else:
+                s.sendto(b"u", target)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError(("connected under deny", family, kind))
+        finally:
+            if s is not None:
+                s.close()
+a, b = socket.socketpair()
+a.sendall(b"p")
+assert b.recv(1) == b"p"
+a.close()
+b.close()
+"#,
+            )
+            .unwrap();
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp_port = tcp.local_addr().unwrap().port();
+            tcp.set_nonblocking(true).unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let udp_port = udp.local_addr().unwrap().port();
+            udp.set_nonblocking(true).unwrap();
+            let unix = UnixListener::bind(&socket_path).unwrap();
+            unix.set_nonblocking(true).unwrap();
+            let command = |mode: &str| {
+                format!("python3 {} {mode} {tcp_port} {udp_port} {}", probe.display(), socket_path.display())
+            };
+            let (ok, text) = run(
+                &mut SandboxPolicy::WorkspaceWrite
+                    .shell(&command("allow"), (&ws, &ws_dir), std::iter::empty())
+                    .unwrap(),
+            );
+            assert!(ok, "allowed workspace cannot reach listeners: {text}");
+            let (mut stream, _) = tcp.accept().expect("tcp listener received nothing");
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"t");
+            let mut buffer = [0u8; 1];
+            let _ = udp.recv_from(&mut buffer).expect("udp listener received nothing");
+            assert_eq!(&buffer, b"u");
+            let (mut ustream, _) = unix.accept().expect("unix listener received nothing");
+            ustream.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"x");
+            let (ok, text) = run(
+                &mut SandboxPolicy::ReadOnly
+                    .shell(&command("deny"), (&ws, &ws_dir), std::iter::empty())
+                    .unwrap(),
+            );
+            assert!(ok, "read-only did not deny every network path: {text}");
+            let _ = std::fs::remove_dir_all(ws);
+        }
+
+        #[test]
+        fn effective_network_reports_readonly_denial() {
+            let from = |policy: SandboxPolicy, raw| policy.effective_network_from(raw);
+            for raw in ["default", "allow"] {
+                assert_eq!(from(SandboxPolicy::ReadOnly, raw), "deny");
+                assert_eq!(from(SandboxPolicy::WorkspaceWrite, raw), raw);
+                assert_eq!(from(SandboxPolicy::Off, raw), raw);
+            }
+            assert_eq!(from(SandboxPolicy::WorkspaceWrite, "deny"), "deny");
+            assert_eq!(from(SandboxPolicy::Off, "deny"), "deny");
+            assert_eq!(from(SandboxPolicy::ReadOnly, "invalid"), "invalid");
+        }
+
+        #[test]
+        fn network_explicit_deny_selects_policy_enforcement() {
+            use std::net::{TcpListener, UdpSocket};
+            use std::os::unix::net::UnixListener;
+            if SandboxPolicy::WorkspaceWrite.backend() == "unavailable" {
+                return;
+            }
+            let marker = "LYON_TEST_NETWORK_DENY_CHILD";
+            if std::env::var_os(marker).is_none() {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "sandbox::linux::tests::network_explicit_deny_selects_policy_enforcement"])
+                    .env("LYON_SHELL_NETWORK", "deny")
+                    .env(marker, "1")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                return;
+            }
+            assert_eq!(SandboxPolicy::network_policy(), "deny");
+            let (ws, ws_dir) = temp_root("net-explicit-deny");
+            let socket_path = ws.join("listener.sock");
+            let probe = ws.join("probe.py");
+            std::fs::write(
+                &probe,
+                r#"import socket, sys
+tcp_port, udp_port, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+for family, kind, target in [
+    (socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", tcp_port)),
+    (socket.AF_INET, socket.SOCK_DGRAM, ("127.0.0.1", udp_port)),
+    (socket.AF_UNIX, socket.SOCK_STREAM, path),
+]:
+    s = None
+    try:
+        s = socket.socket(family, kind)
+        if kind == socket.SOCK_STREAM:
+            s.settimeout(2)
+            s.connect(target)
+        else:
+            s.sendto(b"u", target)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(("connected under deny", family, kind))
+    finally:
+        if s is not None:
+            s.close()
+a, b = socket.socketpair()
+a.sendall(b"p")
+assert b.recv(1) == b"p"
+a.close()
+b.close()
+"#,
+            )
+            .unwrap();
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let unix = UnixListener::bind(&socket_path).unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            udp.set_nonblocking(true).unwrap();
+            unix.set_nonblocking(true).unwrap();
+            let text = format!(
+                "python3 {} {} {} {}",
+                probe.display(),
+                tcp.local_addr().unwrap().port(),
+                udp.local_addr().unwrap().port(),
+                socket_path.display()
+            );
+            let mut command = SandboxPolicy::WorkspaceWrite
+                .shell(&text, (&ws, &ws_dir), std::iter::empty())
+                .unwrap();
+            let (ok, output) = run(&mut command);
+            assert!(ok, "explicit deny did not deny every network path: {output}");
+            let mut buffer = [0u8; 1];
+            assert!(matches!(tcp.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(matches!(udp.recv_from(&mut buffer), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(matches!(unix.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+            let _ = std::fs::remove_dir_all(ws);
         }
     }
 }
@@ -852,4 +1095,18 @@ mod windows_tests {
         assert_eq!(std::fs::read_to_string(path.join("marker.txt")).unwrap().trim(), "ran");
         let _ = std::fs::remove_dir_all(&path);
     }
+}
+
+
+/// Returns the canonical 4-OS native sandbox profile from `lyon-sandbox`.
+#[allow(dead_code)]
+pub fn native_os_profile() -> Option<lyon_sandbox::SandboxProfile> {
+    lyon_sandbox::LocalSandboxSpec::for_current_os()
+}
+
+/// Classifies a shell command into the canonical `lyon-sandbox` risk tier.
+#[allow(dead_code)]
+pub fn classify_command_risk(command: &str) -> lyon_sandbox::RiskTier {
+    let argv: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+    lyon_sandbox::RiskPolicyEngine::classify(&lyon_sandbox::Operation::Shell { argv })
 }

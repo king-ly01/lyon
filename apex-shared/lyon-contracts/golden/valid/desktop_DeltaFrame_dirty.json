@@ -1,0 +1,32 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "ax_diff": [
+      {
+        "name": "Body",
+        "op": "update",
+        "ref_id": "@s1:e12",
+        "value": "hello world"
+      }
+    ],
+    "dirty_rects": [
+      {
+        "h": 480,
+        "logical_h": 320,
+        "logical_w": 426.67,
+        "logical_x": 6.67,
+        "logical_y": 13.33,
+        "scale": 1.5,
+        "w": 640,
+        "x": 10,
+        "y": 20
+      }
+    ],
+    "frame_ms": 16,
+    "prev_snapshot_id": "snap_1042",
+    "snapshot_id": "snap_1044",
+    "surface_id": "s1",
+    "zero_frame": false
+  },
+  "type": "DeltaFrame"
+}

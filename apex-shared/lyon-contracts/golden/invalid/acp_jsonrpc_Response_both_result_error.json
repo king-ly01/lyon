@@ -1,0 +1,16 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_response_exclusive",
+  "payload": {
+    "error": {
+      "code": -32000,
+      "message": "boom"
+    },
+    "id": "req-1",
+    "jsonrpc": "2.0",
+    "result": {
+      "ok": true
+    }
+  },
+  "type": "Response"
+}

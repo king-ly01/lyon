@@ -278,6 +278,12 @@ class Terminal:
         os.write(self.fd, keys.encode())
         return self.drain(delay)
 
+    def send_parts(self, parts, delay=.035):
+        for part in parts:
+            os.write(self.fd, part.encode() if isinstance(part, str) else part)
+            self.drain(delay)
+        return self.drain(.05)
+
     def wait(self, *tokens):
         stop = time.monotonic() + 6
         while not all(t in self.grid.text(True) for t in tokens):
@@ -408,11 +414,18 @@ def exercise(t, pinned):
     t.send('/verbose\r')
     t.wait('工具详情：折叠')
     check('/verbose', g.text().count('工具详情：折叠') == 1)
+    t.send('frag-enter')
+    t.send_parts([b'\x1b[', b'1;'])
+    t.send('\r', .25)
+    t.wait('DONE_frag-enter', '就绪')
+    check('interrupted CSI keeps enter', 'DONE_frag-enter' in g.text() and '[1;' not in g.text(True))
     t.send('cancel\r')
     t.wait('Waiting0')
     t.send('keep-input')
+    t.send_parts([b'\x1b[5'])
     t.send('\x03', .36)
-    check('cancel preserves draft', '› keep-input' in g.text(True))
+    tail = g.text(True).split('Waiting0')[-1]
+    check('cancel preserves draft', '› keep-input' in g.text(True) and '[5' not in tail)
     t.send('\x15')
     t.send('/new\r')
     t.wait('新会话：', '就绪')
@@ -433,14 +446,19 @@ def review(t):
     t.wait('就绪')
     t.send('markdown\r')
     t.wait('DONE_markdown', '就绪')
-    for key in ('\x1b[6~', END):
-        t.send('\x1b[5~')
-        t.wait('回看中', 'R040')
-        assert 'DONE_markdown' not in t.grid.text(True)
-        t.send(key)
-        t.wait('DONE_markdown', '就绪')
-        assert '回看中' not in t.grid.text(True)
-    print('PASS alternate PageUp PageDown End')
+    t.send_parts([b'\x1b', b'[', b'5', b'~'])
+    t.wait('回看中', 'R040')
+    assert 'DONE_markdown' not in t.grid.text(True) and '[5~' not in t.grid.text(True)
+    t.send_parts([b'\x1b', b'[', b'6', b'~'])
+    t.wait('DONE_markdown', '就绪')
+    assert '回看中' not in t.grid.text(True) and '[6~' not in t.grid.text(True)
+    t.send('\x1b[5~')
+    t.wait('回看中', 'R040')
+    assert 'DONE_markdown' not in t.grid.text(True)
+    t.send(END)
+    t.wait('DONE_markdown', '就绪')
+    assert '回看中' not in t.grid.text(True)
+    print('PASS alternate split PageUp PageDown End')
 
 
 def main():

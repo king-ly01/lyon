@@ -1,0 +1,20 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "confidence": 0.82,
+    "content": "QA uses cargo test --offline",
+    "dirty": false,
+    "expires_at": "2026-06-30T00:00:00Z",
+    "owner_actor": "actor_qa",
+    "record_id": "reme_1",
+    "scope": "department",
+    "source_files": [
+      "src/lib.rs"
+    ],
+    "tags": [
+      "build"
+    ],
+    "updated_at_ms": 1767225603000
+  },
+  "type": "RemeRecord"
+}

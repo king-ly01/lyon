@@ -1,0 +1,12 @@
+{
+  "contract": "tool_router",
+  "expected_error": "toolrouter_zero_residue",
+  "payload": {
+    "effect_id": "eff_7",
+    "kind": "browser_tab",
+    "release_fn": "browser.close_tab",
+    "released": true,
+    "turn_id": "turn_6f3a"
+  },
+  "type": "EffectRegistration"
+}

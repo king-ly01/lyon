@@ -303,7 +303,13 @@ fn spawn(program: &str, hook: &Hook, tool: &str) -> std::result::Result<Child, S
     #[cfg(unix)]
     command.args(["-c", &hook.command]).env_clear();
     #[cfg(windows)]
-    command.arg("/C").arg(&hook.command).env_clear();
+    {
+        use std::os::windows::process::CommandExt;
+        command
+            .as_std_mut()
+            .raw_arg(platform::hook_cmd_line(&hook.command));
+        command.env_clear();
+    }
     #[cfg(not(windows))]
     platform::apply_extra_env(command.as_std_mut());
     #[cfg(windows)]
@@ -776,16 +782,100 @@ mod tests {
         }
     }
 
+    fn counted_append(file: &str, deny: bool) -> String {
+        #[cfg(unix)]
+        {
+            let mut command = format!("printf x >> {file}");
+            if deny {
+                command.push_str("; exit 2");
+            }
+            command
+        }
+        #[cfg(windows)]
+        {
+            let mut command = format!("echo x>>{file}");
+            if deny {
+                command.push_str(" & exit 2");
+            }
+            command
+        }
+    }
+
+    fn count_byte(path: &Path, byte: u8) -> usize {
+        std::fs::read(path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| *b == byte)
+            .count()
+    }
+
+    fn gate_hooks(dir: &Path, deny: bool) -> Hooks {
+        let document = serde_json::json!({
+            "pre_tool": [{"tool": "shell", "command": counted_append("pre.log", deny)}],
+            "post_tool": [{"tool": "shell", "command": counted_append("post.log", false)}],
+        });
+        parsed(&document.to_string()).in_workspace(dir)
+    }
+
+    /// `run` is what the engine's tool dispatch calls before and after a tool, so the
+    /// contract the refusal gate rests on is its own: `Some(reason)` when a hook of that
+    /// event failed, with that one process having run exactly once, and a succeeding
+    /// post_tool hook reporting nothing back. Suppression of the denied tool and of its
+    /// matching post_tool hook by production dispatch is verified against a real engine
+    /// in `engine::tests::pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones`.
+    #[tokio::test]
+    async fn pre_tool_refusal_is_reported_once_and_post_tool_never_refuses() {
+        let dir = Dir::new("sentinel");
+        let allowed = gate_hooks(&dir.0, false);
+        assert_eq!(
+            allowed.run(HookEvent::PreTool, "shell", "{}", None).await,
+            None,
+            "an allowing pre_tool hook leaves the call to the dispatcher"
+        );
+        assert_eq!(
+            count_byte(&dir.0.join("pre.log"), b'x'),
+            1,
+            "the allowing hook process ran exactly once"
+        );
+        assert_eq!(
+            allowed
+                .run(HookEvent::PostTool, "shell", "{}", None)
+                .await,
+            None
+        );
+        assert_eq!(count_byte(&dir.0.join("post.log"), b'x'), 1);
+
+        let denied = gate_hooks(&dir.0, true);
+        assert_eq!(
+            denied.run(HookEvent::PreTool, "shell", "{}", None).await,
+            Some("exit code 2".into()),
+            "a refusing hook hands the dispatcher its reason"
+        );
+        assert_eq!(
+            count_byte(&dir.0.join("pre.log"), b'x'),
+            2,
+            "the refusing hook process itself ran exactly once"
+        );
+    }
+
+    #[cfg(unix)]
+    fn delayed_cancellation_command() -> String {
+        // `late.log` would gain one byte at 6 s if the whole group survived the 5 s timeout.
+        "printf x >> early.log; (sleep 6; printf x >> late.log) & sleep 30".to_owned()
+    }
+
+    #[cfg(windows)]
+    fn delayed_cancellation_command() -> String {
+        "echo x>>early.log & start /b cmd /c \"ping -n 7 127.0.0.1 >nul & echo x>>late.log\" & ping -n 31 127.0.0.1 >nul".to_owned()
+    }
+
     #[tokio::test]
     async fn sleeping_hooks_time_out_and_leave_nothing_behind() {
         let dir = Dir::new("sleep");
-        let (early, late) = (dir.0.join("early"), dir.0.join("late"));
-        // `late` would appear at 6 s if the whole group were not killed at the 5 s timeout.
-        let hooks = parsed(&format!(
-            r#"{{"pre_tool":[{{"tool":"shell","command":"touch {}; (sleep 6; touch {}) & sleep 30"}}]}}"#,
-            early.display(),
-            late.display()
-        ));
+        let document = serde_json::json!({
+            "pre_tool": [{"tool": "shell", "command": delayed_cancellation_command()}],
+        });
+        let hooks = parsed(&document.to_string()).in_workspace(&dir.0);
         let started = Instant::now();
         assert_eq!(
             hooks.run(HookEvent::PreTool, "shell", "{}", None).await,
@@ -793,11 +883,12 @@ mod tests {
         );
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(8));
-        assert!(early.exists());
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(
-            !late.exists(),
-            "background job of a timed-out hook was killed"
+        assert_eq!(count_byte(&dir.0.join("early.log"), b'x'), 1);
+        std::thread::sleep(Duration::from_millis(1800));
+        assert_eq!(
+            count_byte(&dir.0.join("late.log"), b'x'),
+            0,
+            "a descendant of a cancelled hook cannot produce delayed effects"
         );
     }
 }

@@ -1,0 +1,24 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "duration_ms": 250,
+    "path": [
+      {
+        "x": 10,
+        "y": 10
+      },
+      {
+        "x": 40,
+        "y": 60
+      },
+      {
+        "x": 120,
+        "y": 90
+      }
+    ],
+    "primitive": "drag_path",
+    "ref_id": "@s1:e12",
+    "stealth_tier": "S3_hardware_input"
+  },
+  "type": "ActionSpec"
+}

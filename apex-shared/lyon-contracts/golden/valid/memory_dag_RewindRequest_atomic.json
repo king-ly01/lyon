@@ -1,0 +1,12 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "expected_current_node": "n_ef34gh",
+    "restore_files": true,
+    "restore_messages": true,
+    "restore_tasks": true,
+    "session_id": "ses_1",
+    "target_node": "n_ab12cd"
+  },
+  "type": "RewindRequest"
+}

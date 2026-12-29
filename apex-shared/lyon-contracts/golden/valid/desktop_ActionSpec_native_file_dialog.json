@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "file_path": "/tmp/report.pdf",
+    "primitive": "native_file_dialog",
+    "stealth_tier": "S2_virtual_desktop"
+  },
+  "type": "ActionSpec"
+}

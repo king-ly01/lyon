@@ -1,0 +1,17 @@
+{
+  "contract": "tool_router",
+  "expected_error": "toolrouter_denied_overlap",
+  "payload": {
+    "active_tools": [
+      "code_search"
+    ],
+    "clusters": [
+      "codeintel"
+    ],
+    "denied_tools": [
+      "code_search"
+    ],
+    "turn_id": "turn_6f3a"
+  },
+  "type": "ToolRouteResponse"
+}

@@ -1,0 +1,11 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "jsonrpc": "2.0",
+    "method": "session/stream",
+    "params": {
+      "seq": 12
+    }
+  },
+  "type": "Notification"
+}

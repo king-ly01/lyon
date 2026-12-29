@@ -1,0 +1,26 @@
+{
+  "contract": "steering",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "delivered": [
+      {
+        "id": 9,
+        "priority": 4,
+        "seq": 1,
+        "source": "voice",
+        "text": "use the cached build"
+      },
+      {
+        "id": 8,
+        "priority": 1,
+        "seq": 2,
+        "source": "broker",
+        "text": "then summarise"
+      }
+    ],
+    "mode": "one-at-a-time",
+    "queue_depth_after": 3,
+    "turn_id": "turn_6f3a"
+  },
+  "type": "SteeredEvent"
+}

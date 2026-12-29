@@ -1,0 +1,15 @@
+{
+  "contract": "msghub_reme",
+  "expected_error": "msghub_confidence",
+  "payload": {
+    "confidence": 1.5,
+    "content": "x",
+    "dirty": false,
+    "record_id": "reme_1",
+    "scope": "department",
+    "source_files": [
+      "src/lib.rs"
+    ]
+  },
+  "type": "RemeRecord"
+}

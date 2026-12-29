@@ -1,0 +1,23 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "click_through": true,
+    "exclude_from_capture": true,
+    "opacity": 0.4,
+    "overlay_id": "ov_1",
+    "rect": {
+      "h": 480,
+      "logical_h": 320,
+      "logical_w": 426.67,
+      "logical_x": 6.67,
+      "logical_y": 13.33,
+      "scale": 1.5,
+      "w": 640,
+      "x": 10,
+      "y": 20
+    },
+    "text": "recording",
+    "virtual_desktop": true
+  },
+  "type": "OverlayConfig"
+}

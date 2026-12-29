@@ -1,0 +1,16 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "inject_text": "continue with cached tools",
+    "interrupt_id": "int_1",
+    "resumed_at_ms": 1767225605000,
+    "resumed_by": "actor_qa",
+    "session_id": "ses_1",
+    "snapshot_ref": "367d9c538bccd1d2f559344f1b718aba1a6329bf567056f3a0c481cc0307d871",
+    "state_persisted": true,
+    "suspended_at_ms": 1767225600000,
+    "turn_id": "turn_6f3a"
+  },
+  "type": "InterruptResume"
+}

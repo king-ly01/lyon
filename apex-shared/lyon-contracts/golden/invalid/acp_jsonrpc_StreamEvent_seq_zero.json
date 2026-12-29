@@ -1,0 +1,10 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_stream_seq",
+  "payload": {
+    "event": "turn_delta",
+    "seq": 0,
+    "stream_id": "str_77"
+  },
+  "type": "StreamEvent"
+}

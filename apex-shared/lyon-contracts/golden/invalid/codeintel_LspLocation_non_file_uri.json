@@ -1,0 +1,18 @@
+{
+  "contract": "codeintel",
+  "expected_error": "codeintel_uri",
+  "payload": {
+    "range": {
+      "end": {
+        "character": 14,
+        "line": 42
+      },
+      "start": {
+        "character": 8,
+        "line": 42
+      }
+    },
+    "uri": "https://example.com/lib.rs"
+  },
+  "type": "LspLocation"
+}

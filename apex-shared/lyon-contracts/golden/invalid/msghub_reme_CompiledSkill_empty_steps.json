@@ -1,0 +1,13 @@
+{
+  "contract": "msghub_reme",
+  "expected_error": "msghub_skill_steps",
+  "payload": {
+    "fallback_node": "n_ab12cd",
+    "micro_verify": [],
+    "name": "Export invoice to PDF",
+    "skill_id": "skill_export_pdf",
+    "steps": [],
+    "token_cost": 0
+  },
+  "type": "CompiledSkill"
+}

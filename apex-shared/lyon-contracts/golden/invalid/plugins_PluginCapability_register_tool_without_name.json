@@ -1,0 +1,9 @@
+{
+  "contract": "plugins",
+  "expected_error": "plugins_register_tool_missing_name",
+  "payload": {
+    "hook_priority": 10,
+    "kind": "register_tool"
+  },
+  "type": "PluginCapability"
+}

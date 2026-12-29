@@ -1,0 +1,11 @@
+{
+  "contract": "codeintel",
+  "expected_error": "codeintel_repomap_tail",
+  "payload": {
+    "injection_position": "head",
+    "map_text": "src/lib.rs: fn main",
+    "token_budget": 1200,
+    "token_count": 812
+  },
+  "type": "RepoMapResponse"
+}

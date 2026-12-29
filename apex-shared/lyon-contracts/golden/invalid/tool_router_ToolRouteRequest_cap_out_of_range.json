@@ -1,0 +1,13 @@
+{
+  "contract": "tool_router",
+  "expected_error": "toolrouter_cap",
+  "payload": {
+    "active_tools_cap": 20,
+    "candidate_tools": [
+      "code_search"
+    ],
+    "intent": "find the failing test",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "ToolRouteRequest"
+}

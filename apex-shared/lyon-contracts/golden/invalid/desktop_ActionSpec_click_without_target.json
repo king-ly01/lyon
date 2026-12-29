@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_action_target",
+  "payload": {
+    "primitive": "click",
+    "stealth_tier": "S1_semantic"
+  },
+  "type": "ActionSpec"
+}

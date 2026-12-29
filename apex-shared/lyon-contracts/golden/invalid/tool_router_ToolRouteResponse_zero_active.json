@@ -1,0 +1,12 @@
+{
+  "contract": "tool_router",
+  "expected_error": "toolrouter_active_tools_bounds",
+  "payload": {
+    "active_tools": [],
+    "clusters": [
+      "codeintel"
+    ],
+    "turn_id": "turn_6f3a"
+  },
+  "type": "ToolRouteResponse"
+}

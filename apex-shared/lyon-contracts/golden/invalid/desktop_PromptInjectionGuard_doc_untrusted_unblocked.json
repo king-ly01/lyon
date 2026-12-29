@@ -1,0 +1,11 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_injection_blocked",
+  "payload": {
+    "blocked": false,
+    "intent_provenance": "doc_untrusted",
+    "risk": "irreversible_commit",
+    "untrusted_envelope": true
+  },
+  "type": "PromptInjectionGuard"
+}

@@ -1,0 +1,11 @@
+{
+  "contract": "desktop",
+  "type": "PromptInjectionGuard",
+  "payload": {
+    "untrusted_envelope": true,
+    "intent_provenance": "screen_untrusted",
+    "blocked": true,
+    "reason": "missing risk"
+  },
+  "expected_error": "deserialize"
+}

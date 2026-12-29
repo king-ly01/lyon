@@ -1,0 +1,12 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "answers": [
+      "a",
+      "b"
+    ],
+    "request_id": "req-10",
+    "session_id": "ses_1"
+  },
+  "type": "AnswerCommand"
+}

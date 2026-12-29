@@ -1,0 +1,9 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "node_id": "n_1a2b",
+    "restore_files": true,
+    "session_id": "ses_1"
+  },
+  "type": "RewindCommand"
+}

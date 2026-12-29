@@ -59,6 +59,13 @@ mod abort_restore {
         pub(super) fn arm(&self, active: bool) {
             self.active.store(active, Ordering::Release);
         }
+
+        /// A guard that owns no hook and is never armed: for tests that build a `Terminal`
+        /// without a tty, where the real one has nothing to restore.
+        #[cfg(test)]
+        pub(super) fn disarmed() -> Self {
+            Self { previous: None, active: Arc::new(AtomicBool::new(false)) }
+        }
     }
 
     impl Drop for Guard {
@@ -80,6 +87,8 @@ pub(super) struct Terminal {
     pub(super) mode: Mode,
     pub(super) color: bool,
     pub(super) paste_wanted: bool,
+    /// Whether raw escape sequences may be written at all (see `vt_sequences`).
+    pub(super) vt: bool,
     pub(super) paste_active: std::cell::Cell<bool>,
 }
 
@@ -213,8 +222,75 @@ fn reset_terminal_on_exit(
     Ok(())
 }
 
+/// Whether the console parses ANSI escape sequences itself. A raw sequence written outside a
+/// crossterm command needs this (crossterm's own commands fall back to the Win32 console API
+/// without it, consulting the same `supports_ansi`); a legacy console (`cmd` or Windows
+/// PowerShell 5.1 without VT processing) would print one as text.
+#[cfg(not(windows))]
+pub(super) fn vt_sequences() -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub(super) fn vt_sequences() -> bool {
+    crossterm::ansi_support::supports_ansi()
+}
+
+/// What `enter` keeps of the caller's wishes on a console without VT processing: no color
+/// (every color frame is raw escape sequences) and the setup that color would have written.
+/// Bracketed paste stays wanted: crossterm reports it unsupported there and it is left off.
+fn plan(color: bool, live: bool, vt: bool) -> (bool, bool) {
+    (color && vt, (color && vt) || live)
+}
+
+/// `setup` on a given writer. The raw sequences (`?7h`, the scroll-region reservation)
+/// are written only where the console parses escape sequences: `enter` turns color off
+/// on a console without VT processing, and this keeps the promise even for a caller that
+/// asked for color anyway. crossterm's commands are written either way; they fall back to
+/// the console API themselves.
+fn write_setup(
+    out: &mut impl Write,
+    mode: Mode,
+    color: bool,
+    paste_wanted: bool,
+    vt: bool,
+    paste_active: &std::cell::Cell<bool>,
+) -> io::Result<()> {
+    if !color {
+        if paste_wanted {
+            paste_active.set(try_enable_bracketed_paste(out)?);
+        }
+        return Ok(());
+    }
+    if mode == Mode::Alternate {
+        execute!(out, EnterAlternateScreen, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::Hide)?;
+        paste_active.set(try_enable_bracketed_paste(out)?);
+        if vt {
+            write!(out, "\x1b[?7h")?;
+            reserve_prompt(out)?;
+        }
+        execute!(out, cursor::SavePosition)?;
+    } else if pinned_dock_enabled() {
+        // Primary-screen DECSTBM bottom-pinned dock: keeps native scrollback
+        // (top margin = 1 pushes scrolled lines into terminal scrollback)
+        // while locking the input/status/task dock strictly to the bottom rows.
+        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::Hide)?;
+        paste_active.set(try_enable_bracketed_paste(out)?);
+        if vt {
+            reserve_prompt(out)?;
+        }
+        execute!(out, cursor::SavePosition)?;
+    } else {
+        execute!(out, cursor::Hide)?;
+        paste_active.set(try_enable_bracketed_paste(out)?);
+    }
+    Ok(())
+}
+
 impl Terminal {
     pub(super) fn enter(mode: Mode, color: bool, live: bool) -> io::Result<Self> {
+        let vt = vt_sequences();
+        let (color, paste_wanted) = plan(color, live, vt);
         #[cfg(all(unix, any(panic = "abort", test)))]
         let abort_restore = abort_restore::Guard::install(mode, color)?;
         terminal::enable_raw_mode()?;
@@ -223,7 +299,8 @@ impl Terminal {
             abort_restore,
             mode,
             color,
-            paste_wanted: color || live,
+            paste_wanted,
+            vt,
             paste_active: std::cell::Cell::new(false),
         };
         guard.setup()?;
@@ -243,45 +320,17 @@ impl Terminal {
     /// The sequences that put the terminal in Lyon's hands: `enter` and the return
     /// from `suspend` both go through here.
     pub(super) fn setup(&self) -> io::Result<()> {
-        if !self.color {
-            if self.paste_wanted {
-                let mut stdout = io::stdout();
-                self.paste_active
-                    .set(try_enable_bracketed_paste(&mut stdout)?);
-            }
-            return Ok(());
-        }
         let mut out = io::stdout();
-        if self.mode == Mode::Alternate {
-            execute!(
-                out,
-                EnterAlternateScreen,
-                Clear(ClearType::All),
-                cursor::MoveTo(0, 0),
-                cursor::Hide
-            )?;
-            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
-            write!(out, "\x1b[?7h")?;
-            reserve_prompt(&mut out)?;
-            execute!(out, cursor::SavePosition)?;
-        } else if pinned_dock_enabled() {
-            // Primary-screen DECSTBM bottom-pinned dock: keeps native scrollback
-            // (top margin = 1 pushes scrolled lines into terminal scrollback)
-            // while locking the input/status/task dock strictly to the bottom rows.
-            execute!(
-                out,
-                Clear(ClearType::All),
-                cursor::MoveTo(0, 0),
-                cursor::Hide
-            )?;
-            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
-            reserve_prompt(&mut out)?;
-            execute!(out, cursor::SavePosition)?;
-        } else {
-            execute!(out, cursor::Hide)?;
-            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
-        }
-        Ok(())
+        self.setup_into(&mut out)
+    }
+
+    /// `setup` on a given writer. The raw sequences (`?7h`, the scroll-region reservation)
+    /// are written only where the console parses escape sequences: `enter` turns color off
+    /// on a console without VT processing, and this keeps the promise even for a caller that
+    /// asked for color anyway. crossterm's commands are written either way; they fall back to
+    /// the console API themselves.
+    fn setup_into(&self, out: &mut impl Write) -> io::Result<()> {
+        write_setup(out, self.mode, self.color, self.paste_wanted, self.vt, &self.paste_active)
     }
 
     /// Hands the terminal to a child for `run`: the prompt row is cleared and the
@@ -294,56 +343,130 @@ impl Terminal {
         state: &mut State,
         run: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
-        // Leaving a scroll view: the child prints below the transcript's end.
-        state.scroll = None;
-        out.held = false;
-        out.restore()?;
-        clear_for_child(out, self.mode, self.color)?;
-        out.flush()?;
-        if self.color {
-            let mut stdout = io::stdout();
-            if self.paste_active.replace(false) {
-                let _ = execute!(stdout, DisableBracketedPaste);
-            }
-            disable_mouse_capture(&mut stdout)?;
-            execute!(stdout, cursor::Show)?;
-            if self.mode == Mode::Alternate {
-                execute!(stdout, LeaveAlternateScreen)?;
-            }
-        } else if self.paste_active.replace(false) {
-            let _ = execute!(io::stdout(), DisableBracketedPaste);
-        }
-        terminal::disable_raw_mode()?;
+        suspend_with(&mut StdSuspendHost { terminal: self }, out, state, run)
+    }
+}
+
+/// External effects of `Terminal::suspend`, separated so tests can observe the
+/// production release/restore order with an injected, platform-independent host.
+trait SuspendHost {
+    fn mode(&self) -> Mode;
+    fn color(&self) -> bool;
+    fn take_paste(&self) -> bool;
+    fn disable_paste(&mut self);
+    fn clear_for_child<W: Write>(&mut self, out: &mut Screen<W>) -> io::Result<()>;
+    fn disable_mouse_capture(&mut self) -> io::Result<()>;
+    fn show_cursor(&mut self) -> io::Result<()>;
+    fn leave_alternate_screen(&mut self) -> io::Result<()>;
+    fn disable_raw_mode(&mut self) -> io::Result<()>;
+    fn arm_abort(&mut self, armed: bool);
+    fn write_newline(&mut self) -> io::Result<()>;
+    fn enable_raw_mode(&mut self) -> io::Result<()>;
+    fn setup(&mut self) -> io::Result<()>;
+    fn resume_mouse_capture(&self, scrollable: bool) -> bool;
+    fn enable_mouse_capture(&mut self) -> io::Result<()>;
+    fn repaint<W: Write>(&mut self, out: &mut Screen<W>, state: &mut State) -> io::Result<()>;
+}
+
+struct StdSuspendHost<'a> {
+    terminal: &'a Terminal,
+}
+
+impl SuspendHost for StdSuspendHost<'_> {
+    fn mode(&self) -> Mode { self.terminal.mode }
+    fn color(&self) -> bool { self.terminal.color }
+    fn take_paste(&self) -> bool { self.terminal.paste_active.replace(false) }
+    fn disable_paste(&mut self) { let _ = execute!(io::stdout(), DisableBracketedPaste); }
+    fn clear_for_child<W: Write>(&mut self, out: &mut Screen<W>) -> io::Result<()> {
+        clear_for_child(out, self.terminal.mode, self.terminal.color)
+    }
+    fn disable_mouse_capture(&mut self) -> io::Result<()> {
+        disable_mouse_capture(&mut io::stdout())
+    }
+    fn show_cursor(&mut self) -> io::Result<()> { execute!(io::stdout(), cursor::Show) }
+    fn leave_alternate_screen(&mut self) -> io::Result<()> {
+        execute!(io::stdout(), LeaveAlternateScreen)
+    }
+    fn disable_raw_mode(&mut self) -> io::Result<()> { terminal::disable_raw_mode() }
+    fn arm_abort(&mut self, armed: bool) {
         #[cfg(all(unix, any(panic = "abort", test)))]
-        self.abort_restore.arm(false);
-        let result = run();
-        // Inline and plain modes keep the transcript on the same screen as the child:
-        // whatever line the child left, the next line starts fresh.
-        if !self.color || self.mode == Mode::Inline {
-            write!(io::stdout(), "\r\n")?;
+        self.terminal.abort_restore.arm(armed);
+        #[cfg(not(all(unix, any(panic = "abort", test))))]
+        let _ = armed;
+    }
+    fn write_newline(&mut self) -> io::Result<()> { write!(io::stdout(), "\r\n") }
+    fn enable_raw_mode(&mut self) -> io::Result<()> { terminal::enable_raw_mode() }
+    fn setup(&mut self) -> io::Result<()> { self.terminal.setup() }
+    fn resume_mouse_capture(&self, scrollable: bool) -> bool { resume_mouse_capture(scrollable) }
+    fn enable_mouse_capture(&mut self) -> io::Result<()> {
+        enable_mouse_capture(&mut io::stdout())
+    }
+    fn repaint<W: Write>(&mut self, out: &mut Screen<W>, state: &mut State) -> io::Result<()> {
+        repaint(out, state)
+    }
+}
+
+/// Hands the terminal to a child for `run`: the prompt row is cleared and the
+/// terminal released the way `Drop` releases it, `run` gets the foreground, and on
+/// the way back the terminal is set up again as `enter` did and the transcript
+/// repainted. The child's own error wins over one that happens on the way back.
+fn suspend_with<T>(
+    host: &mut impl SuspendHost,
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    run: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    // Leaving a scroll view: the child prints below the transcript's end.
+    state.scroll = None;
+    out.held = false;
+    out.restore()?;
+    host.clear_for_child(out)?;
+    out.flush()?;
+    let color = host.color();
+    if color {
+        if host.take_paste() {
+            host.disable_paste();
         }
-        let back = (|| -> io::Result<()> {
-            #[cfg(all(unix, any(panic = "abort", test)))]
-            self.abort_restore.arm(true);
-            terminal::enable_raw_mode()?;
-            self.setup()?;
-            if resume_mouse_capture(state.scrollable) {
-                enable_mouse_capture(&mut io::stdout())?;
-            }
-            if self.color {
-                repaint(out, state)?;
-            }
-            Ok(())
-        })();
-        match (result, back) {
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-            (Ok(value), Ok(())) => Ok(value),
+        host.disable_mouse_capture()?;
+        host.show_cursor()?;
+        if host.mode() == Mode::Alternate {
+            host.leave_alternate_screen()?;
         }
+    } else if host.take_paste() {
+        host.disable_paste();
+    }
+    host.disable_raw_mode()?;
+    host.arm_abort(false);
+    let result = run();
+    // Inline and plain modes keep the transcript on the same screen as the child:
+    // whatever line the child left, the next line starts fresh.
+    if !color || host.mode() == Mode::Inline {
+        host.write_newline()?;
+    }
+    let back = (|| -> io::Result<()> {
+        host.arm_abort(true);
+        host.enable_raw_mode()?;
+        host.setup()?;
+        if host.resume_mouse_capture(state.scrollable) {
+            host.enable_mouse_capture()?;
+        }
+        if color {
+            host.repaint(out, state)?;
+        }
+        Ok(())
+    })();
+    match (result, back) {
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
     }
 }
 
 fn resume_mouse_capture(scrollable: bool) -> bool {
-    scrollable && alt_mouse_enabled()
+    resume_mouse_capture_for(scrollable, alt_mouse_enabled())
+}
+
+pub(super) fn resume_mouse_capture_for(scrollable: bool, alt_enabled: bool) -> bool {
+    scrollable && alt_enabled
 }
 
 #[cfg(test)]
@@ -351,6 +474,10 @@ fn resume_mouse_capture(scrollable: bool) -> bool {
 fn terminal_recovery_mouse_policy() {
     assert!(!resume_mouse_capture(false)); // Inline or plain mode.
     assert_eq!(resume_mouse_capture(true), alt_mouse_enabled());
+    assert!(!resume_mouse_capture_for(false, true));
+    assert!(resume_mouse_capture_for(true, true));
+    assert!(!resume_mouse_capture_for(true, false));
+    assert!(!resume_mouse_capture_for(false, false));
 }
 
 #[cfg(test)]
@@ -1557,5 +1684,339 @@ impl Drop for Terminal {
             let _ = execute!(out, LeaveAlternateScreen);
         }
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+// Runs on every platform, Windows included: the decision and the bytes are the same
+// code paths there (`vt_sequences` is `supports_ansi()` on Windows, which is what a
+// legacy `cmd` or Windows PowerShell 5.1 console answers).
+#[cfg(test)]
+mod vt_fallback_tests {
+    use super::*;
+
+    // [WIN-P0-1] A console without VT processing (`cmd`, Windows PowerShell 5.1 on a legacy
+    // host) prints a raw escape sequence as text. The setup must then write none of Lyon's
+    // own: color is dropped on entry, and even a caller that keeps it gets only crossterm's
+    // commands (which fall back to the console API there), never `?7h` nor a scroll region.
+    #[test]
+    fn win_p0_1_setup_without_vt_writes_no_raw_escape_sequences() {
+        assert_eq!(plan(true, false, false), (false, false));
+        assert_eq!(plan(true, true, false), (false, true));
+        assert_eq!(plan(true, false, true), (true, true));
+        for (mode, color) in [(Mode::Alternate, false), (Mode::Alternate, true), (Mode::Inline, true)] {
+            let mut out: Vec<u8> = Vec::new();
+            let paste_active = std::cell::Cell::new(false);
+            write_setup(&mut out, mode, color, color, false, &paste_active).unwrap();
+            let text = String::from_utf8_lossy(&out);
+            let inline = matches!(mode, Mode::Inline);
+            assert!(!text.contains("\x1b[?7h"), "inline={inline} color={color}: {text:?}");
+            let decstbm = regex::Regex::new(r"\x1b\[(?:1;\d+)?r").unwrap();
+            assert!(!decstbm.is_match(&text), "scroll region: {text:?}");
+            if !color {
+                assert!(out.is_empty(), "inline={inline}: {text:?}");
+            } else {
+                assert!(text.contains("\x1b[?1049h") || text.contains("\x1b[2J") || text.contains("\x1b[?25l"), "{text:?}");
+            }
+        }
+        // With VT the same setup writes them: `reserve_prompt` reads the real terminal size,
+        // so that half is exercised through `Terminal::enter` by the tty tests above.
+    }
+
+    // [WIN-P0-1] The same promise through the real `Terminal` path `enter` and `suspend`
+    // use (`setup_into`), not only through `write_setup` directly: a guard built the way
+    // `enter` builds one on a console without VT processing writes no raw sequence, in
+    // every mode, however the caller set color. On Windows this is exactly the guard
+    // `enter` builds when `supports_ansi()` is false.
+    #[test]
+    fn win_p0_1_terminal_setup_without_vt_writes_no_raw_escape_sequences() {
+        for mode in [Mode::Alternate, Mode::Inline] {
+            for caller_color in [false, true] {
+                let (color, paste_wanted) = plan(caller_color, false, false);
+                assert!(!color, "color is dropped on entry without VT");
+                let guard = Terminal {
+                    #[cfg(all(unix, any(panic = "abort", test)))]
+                    abort_restore: abort_restore::Guard::disarmed(),
+                    mode,
+                    color,
+                    paste_wanted,
+                    vt: false,
+                    paste_active: std::cell::Cell::new(false),
+                };
+                let mut out: Vec<u8> = Vec::new();
+                guard.setup_into(&mut out).unwrap();
+                assert!(out.is_empty(), "mode {} caller_color {caller_color}: {:?}", if matches!(mode, Mode::Alternate) { "alternate" } else { "inline" }, String::from_utf8_lossy(&out));
+            }
+        }
+        // A guard that kept color on a console without VT (the way `suspend` rebuilds one
+        // from `self.color`) still writes none of the sequences that console would print as
+        // text; what it does write is crossterm's, which the console API carries there.
+        let guard = Terminal {
+            #[cfg(all(unix, any(panic = "abort", test)))]
+            abort_restore: abort_restore::Guard::disarmed(),
+            mode: Mode::Alternate,
+            color: true,
+            paste_wanted: true,
+            vt: false,
+            paste_active: std::cell::Cell::new(false),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        guard.setup_into(&mut out).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("\x1b[?7h"), "autowrap is Lyon's own and VT-only: {text:?}");
+        assert!(!regex::Regex::new(r"\x1b\[(?:1;\d+)?r").unwrap().is_match(&text), "scroll region: {text:?}");
+    }
+
+    // [WIN-P0-1] The decision table itself, platform-independent, so the Windows branch of
+    // `vt_sequences` (`supports_ansi`) is the only thing left to the host and the fallback
+    // it selects is pinned here: without VT, color is always dropped; `live` still asks for
+    // bracketed paste, which crossterm then refuses through the console API on a legacy
+    // host (see `win_p0_1_terminal_setup_without_vt_writes_no_raw_escape_sequences`).
+    #[test]
+    fn win_p0_1_plan_drops_color_and_live_setup_without_vt() {
+        assert_eq!(plan(true, true, false), (false, true));
+        assert_eq!(plan(false, true, false), (false, true));
+        assert_eq!(plan(false, false, false), (false, false));
+        assert_eq!(plan(true, false, false), (false, false));
+        assert_eq!(plan(true, false, true), (true, true));
+        assert_eq!(plan(true, true, true), (true, true));
+        assert_eq!(plan(false, true, true), (false, true));
+        assert_eq!(plan(false, false, true), (false, false));
+    }
+
+    // [WIN-P0-1] On Windows the decision is the host's answer, and a legacy `cmd` or
+    // Windows PowerShell 5.1 console answers false. `vt_sequences` must agree with
+    // `supports_ansi` exactly, so the fallback above is the one that console gets.
+    #[cfg(windows)]
+    #[test]
+    fn win_p0_1_windows_vt_sequences_follows_ansi_support() {
+        assert_eq!(vt_sequences(), crossterm::ansi_support::supports_ansi());
+        let (color, _) = plan(true, false, vt_sequences());
+        assert_eq!(color, crossterm::ansi_support::supports_ansi());
+    }
+}
+
+#[cfg(test)]
+mod suspend_capture_tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        io::{self, Write},
+        rc::Rc,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    struct RecordingHost {
+        mode: Mode,
+        color: bool,
+        alt_enabled: bool,
+        paste: Cell<bool>,
+        active: AtomicBool,
+        trace: Rc<RefCell<Vec<&'static str>>>,
+        bytes: Vec<u8>,
+        fail_disable: Option<io::ErrorKind>,
+        fail_enable: Option<io::ErrorKind>,
+    }
+
+    impl RecordingHost {
+        fn new(mode: Mode, alt_enabled: bool) -> Self {
+            Self {
+                mode,
+                color: true,
+                alt_enabled,
+                paste: Cell::new(false),
+                active: AtomicBool::new(false),
+                trace: Rc::new(RefCell::new(Vec::new())),
+                bytes: Vec::new(),
+                fail_disable: None,
+                fail_enable: None,
+            }
+        }
+
+        fn note(&self, event: &'static str) {
+            self.trace.borrow_mut().push(event);
+        }
+
+        fn capture(&mut self, enable: bool) -> io::Result<()> {
+            self.note(if enable { "enable-capture" } else { "disable-capture" });
+            let Self { active, bytes, fail_enable, fail_disable, .. } = self;
+            let fail = if enable { fail_enable.take() } else { fail_disable.take() };
+            mouse_capture_transition(active, enable, || {
+                if let Some(kind) = fail {
+                    return Err(io::Error::new(kind, "injected capture failure"));
+                }
+                bytes.write_all(if enable { b"<enable>" } else { b"<disable>" })
+            })
+        }
+    }
+
+    impl SuspendHost for RecordingHost {
+        fn mode(&self) -> Mode { self.mode }
+        fn color(&self) -> bool { self.color }
+        fn take_paste(&self) -> bool { self.paste.replace(false) }
+        fn disable_paste(&mut self) { self.note("disable-paste"); }
+        fn clear_for_child<W: Write>(&mut self, _out: &mut Screen<W>) -> io::Result<()> {
+            self.note("clear-for-child");
+            Ok(())
+        }
+        fn disable_mouse_capture(&mut self) -> io::Result<()> { self.capture(false) }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.note("show-cursor");
+            Ok(())
+        }
+        fn leave_alternate_screen(&mut self) -> io::Result<()> {
+            self.note("leave-alternate");
+            Ok(())
+        }
+        fn disable_raw_mode(&mut self) -> io::Result<()> {
+            self.note("disable-raw");
+            Ok(())
+        }
+        fn arm_abort(&mut self, armed: bool) {
+            self.note(if armed { "arm-abort" } else { "disarm-abort" });
+        }
+        fn write_newline(&mut self) -> io::Result<()> {
+            self.note("newline");
+            Ok(())
+        }
+        fn enable_raw_mode(&mut self) -> io::Result<()> {
+            self.note("enable-raw");
+            Ok(())
+        }
+        fn setup(&mut self) -> io::Result<()> {
+            self.note("setup");
+            Ok(())
+        }
+        fn resume_mouse_capture(&self, scrollable: bool) -> bool {
+            resume_mouse_capture_for(scrollable, self.alt_enabled)
+        }
+        fn enable_mouse_capture(&mut self) -> io::Result<()> { self.capture(true) }
+        fn repaint<W: Write>(&mut self, _out: &mut Screen<W>, _state: &mut State) -> io::Result<()> {
+            self.note("repaint");
+            Ok(())
+        }
+    }
+
+    fn run_suspend(host: &mut RecordingHost, scrollable: bool) -> io::Result<()> {
+        let mut out = Screen::new(Vec::new(), host.color);
+        let mut state = State { scrollable, ..State::default() };
+        let trace = host.trace.clone();
+        suspend_with(host, &mut out, &mut state, || {
+            trace.borrow_mut().push("run");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn suspend_capture_release_and_restore_follow_production_order() {
+        let mut host = RecordingHost::new(Mode::Alternate, true);
+        host.active.store(true, Ordering::Relaxed);
+        run_suspend(&mut host, true).unwrap();
+        assert_eq!(
+            *host.trace.borrow(),
+            [
+                "clear-for-child",
+                "disable-capture",
+                "show-cursor",
+                "leave-alternate",
+                "disable-raw",
+                "disarm-abort",
+                "run",
+                "arm-abort",
+                "enable-raw",
+                "setup",
+                "enable-capture",
+                "repaint",
+            ],
+            "capture must be released before the child and restored after setup"
+        );
+        assert_eq!(host.bytes, b"<disable><enable>".to_vec());
+        assert!(host.active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn suspend_inline_releases_active_capture_and_does_not_restore_it() {
+        let mut host = RecordingHost::new(Mode::Inline, true);
+        host.active.store(true, Ordering::Relaxed);
+        run_suspend(&mut host, false).unwrap();
+        assert_eq!(
+            *host.trace.borrow(),
+            [
+                "clear-for-child",
+                "disable-capture",
+                "show-cursor",
+                "disable-raw",
+                "disarm-abort",
+                "run",
+                "newline",
+                "arm-abort",
+                "enable-raw",
+                "setup",
+                "repaint",
+            ]
+        );
+        assert_eq!(host.bytes, b"<disable>".to_vec());
+        assert!(!host.active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn suspend_scrollable_resume_obeys_mouse_policy_and_color_gate() {
+        // Opted out of alternate mouse capture: release is a guarded no-op and
+        // resume must not re-enable capture.
+        let mut host = RecordingHost::new(Mode::Alternate, false);
+        run_suspend(&mut host, true).unwrap();
+        let trace = host.trace.borrow();
+        assert!(trace.contains(&"disable-capture"), "release is still attempted: {:?}", *trace);
+        assert!(!trace.contains(&"enable-capture"), "resume must follow policy: {:?}", *trace);
+        assert!(host.bytes.is_empty(), "inactive release emits nothing");
+        assert!(!host.active.load(Ordering::Relaxed));
+
+        // Without color (and the non-scrollable state that implies) neither
+        // release nor resume touches capture.
+        drop(trace);
+        let mut host = RecordingHost::new(Mode::Alternate, true);
+        host.color = false;
+        host.active.store(true, Ordering::Relaxed);
+        run_suspend(&mut host, false).unwrap();
+        let trace = host.trace.borrow();
+        assert!(!trace.contains(&"disable-capture"));
+        assert!(!trace.contains(&"enable-capture"));
+        assert!(host.active.load(Ordering::Relaxed), "colorless suspend leaves capture untouched");
+        assert!(host.bytes.is_empty());
+    }
+
+    #[test]
+    fn suspend_disable_failure_stops_before_child_and_retains_capture() {
+        let mut host = RecordingHost::new(Mode::Alternate, true);
+        host.active.store(true, Ordering::Relaxed);
+        host.fail_disable = Some(io::ErrorKind::PermissionDenied);
+        let error = run_suspend(&mut host, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            *host.trace.borrow(),
+            ["clear-for-child", "disable-capture"],
+            "child must not run after a failed release"
+        );
+        assert!(host.active.load(Ordering::Relaxed), "failed release retains ownership");
+        assert!(host.bytes.is_empty());
+
+        host.trace.borrow_mut().clear();
+        run_suspend(&mut host, true).unwrap();
+        assert!(host.trace.borrow().contains(&"run"));
+        assert!(host.trace.borrow().contains(&"enable-capture"));
+        assert!(host.active.load(Ordering::Relaxed));
+        assert_eq!(host.bytes, b"<disable><enable>".to_vec());
+    }
+
+    #[test]
+    fn suspend_enable_failure_surfaces_from_resume_without_ownership() {
+        let mut host = RecordingHost::new(Mode::Alternate, true);
+        host.active.store(true, Ordering::Relaxed);
+        host.fail_enable = Some(io::ErrorKind::BrokenPipe);
+        let error = run_suspend(&mut host, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(host.trace.borrow().contains(&"run"), "child still runs before restore");
+        assert_eq!(host.trace.borrow().last(), Some(&"enable-capture"));
+        assert!(!host.active.load(Ordering::Relaxed), "failed restore must not claim ownership");
+        assert_eq!(host.bytes, b"<disable>".to_vec());
     }
 }

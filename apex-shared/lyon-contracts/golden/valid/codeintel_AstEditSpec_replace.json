@@ -1,0 +1,21 @@
+{
+  "contract": "codeintel",
+  "payload": {
+    "expected_text": "let total = add(&xs);",
+    "new_text": "let total = sum(&xs);",
+    "node_kind": "expr",
+    "op": "replace",
+    "range": {
+      "end": {
+        "character": 14,
+        "line": 42
+      },
+      "start": {
+        "character": 8,
+        "line": 42
+      }
+    },
+    "uri": "file:///home/linyang/proj/src/lib.rs"
+  },
+  "type": "AstEditSpec"
+}

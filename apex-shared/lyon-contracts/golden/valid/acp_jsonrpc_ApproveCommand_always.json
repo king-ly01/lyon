@@ -1,0 +1,10 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "allow_raw": true,
+    "decision": "always",
+    "request_id": "req-9",
+    "session_id": "ses_1"
+  },
+  "type": "ApproveCommand"
+}

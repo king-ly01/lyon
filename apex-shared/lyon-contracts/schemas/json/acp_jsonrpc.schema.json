@@ -1,0 +1,506 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/acp_jsonrpc.schema.json",
+  "title": "Lyon Contracts v2 - ACP JSON-RPC 2.0",
+  "description": "JSON-RPC 2.0 framing for the Agent Client Protocol (ACP) between UI clients (desktop, TUI, ACP peers) and the agent runtime. Requests carry an id; notifications do not. Stream events are wrapped in a monotonic-seq envelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "acp_jsonrpc"
+    },
+    "type": {
+      "enum": [
+        "Request",
+        "Response",
+        "Notification",
+        "Error",
+        "StreamEvent",
+        "SubmitCommand",
+        "SteerCommand",
+        "FollowUpCommand",
+        "ApproveCommand",
+        "AnswerCommand",
+        "CancelCommand",
+        "RewindCommand"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "Request"
+        },
+        "payload": {
+          "$ref": "#/$defs/Request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "Response"
+        },
+        "payload": {
+          "$ref": "#/$defs/Response"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "Notification"
+        },
+        "payload": {
+          "$ref": "#/$defs/Notification"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "Error"
+        },
+        "payload": {
+          "$ref": "#/$defs/Error"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "StreamEvent"
+        },
+        "payload": {
+          "$ref": "#/$defs/StreamEvent"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "SubmitCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/SubmitCommand"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "SteerCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/SteerCommand"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "FollowUpCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/FollowUpCommand"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ApproveCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/ApproveCommand"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "AnswerCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/AnswerCommand"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "CancelCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/CancelCommand"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RewindCommand"
+        },
+        "payload": {
+          "$ref": "#/$defs/RewindCommand"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "RequestId": {
+      "description": "JSON-RPC 2.0 request id: string, integer or null. Fractional numbers are not allowed.",
+      "type": [
+        "string",
+        "integer",
+        "null"
+      ]
+    },
+    "Request": {
+      "title": "Request",
+      "description": "JSON-RPC 2.0 request: jsonrpc=2.0, method, params, and a non-null id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "method",
+        "id"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "type": "string",
+          "pattern": "^(session/|turn/|agent/|initialize|)[A-Za-z_/]*$",
+          "minLength": 1
+        },
+        "params": {
+          "type": "object"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      }
+    },
+    "Response": {
+      "title": "Response",
+      "description": "JSON-RPC 2.0 response: exactly one of `result` or `error` must be present alongside the id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "result": {},
+        "error": {
+          "$ref": "#/$defs/Error"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "JSON-RPC 2.0 notification: no id member is permitted.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "method"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "params": {
+          "type": "object"
+        }
+      }
+    },
+    "Error": {
+      "title": "Error",
+      "description": "JSON-RPC 2.0 error object. Reserved codes: -32700 parse, -32600 invalid request, -32601 method not found, -32602 invalid params, -32603 internal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "integer"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "data": {}
+      }
+    },
+    "StreamEvent": {
+      "title": "StreamEvent",
+      "description": "Server->client stream envelope. `seq` is strictly monotonic per stream (starts at 1, never repeats, never decreases).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stream_id",
+        "seq",
+        "event"
+      ],
+      "properties": {
+        "stream_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "event": {
+          "type": "string",
+          "minLength": 1
+        },
+        "data": {},
+        "ts_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SessionParams": {
+      "type": "object",
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SubmitCommand": {
+      "title": "SubmitCommand",
+      "description": "session/prompt: start a new turn in a session.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "prompt"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cwd": {
+          "type": "string"
+        }
+      }
+    },
+    "SteerCommand": {
+      "title": "SteerCommand",
+      "description": "Inject a mid-turn steering instruction (see steering.schema.json).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "turn_id",
+        "text"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "priority": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "terminal",
+            "voice",
+            "broker",
+            "sharing",
+            "subagent",
+            "system",
+            "acp"
+          ]
+        }
+      }
+    },
+    "FollowUpCommand": {
+      "title": "FollowUpCommand",
+      "description": "Queue a follow-up that runs after the current turn completes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "text"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ApproveCommand": {
+      "title": "ApproveCommand",
+      "description": "Resolve a pending tool permission request (optionally with a raw allowance payload).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "request_id",
+        "decision"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "always"
+          ]
+        },
+        "allow_raw": {
+          "type": "boolean"
+        }
+      }
+    },
+    "AnswerCommand": {
+      "title": "AnswerCommand",
+      "description": "Answer a pending agent question.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "request_id",
+        "answers"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "answers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "CancelCommand": {
+      "title": "CancelCommand",
+      "description": "Cancel the active turn; running tool subprocesses are killed.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      }
+    },
+    "RewindCommand": {
+      "title": "RewindCommand",
+      "description": "Rewind a session to a prior memory DAG node (atomic files + messages + tasks restore; see memory_dag.schema.json).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "node_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "restore_files": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

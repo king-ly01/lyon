@@ -78,7 +78,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     p = run('-p', 'read the notes', '--add-dir', 'extra')
     assert 'done' in p.stdout
     first, second, third = take(3)
-    assert outputs(third) == ['1: extra notes\n', 'tool error (read_file): path must be relative and cannot traverse parents']
+    hint = '\nhint: path is outside workspace; do not retry via shell, ask user to run /add-dir <dir>'
+    assert outputs(third) == ['1: extra notes\n', 'tool error (read_file): path must be relative and cannot traverse parents' + hint]
     assert 'tools' in first, 'an added directory brings read access along'
     assert first['messages'][-1] == dict(role='user', content='read the notes') and first['messages'][0]['role'] == 'system'
     assert outputs(second) == ['1: extra notes\n'], second
@@ -90,7 +91,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     server.script = [tool('read_file', dict(path='@extra/../secret'), 'a')]
     p = run('-p', 'traverse', '--add-dir', 'extra')
     assert 'done' in p.stdout and not (extra / 'notes.txt').is_symlink()
-    assert outputs(take(2)[1]) == ['tool error (read_file): path must be relative and cannot traverse parents']
+    assert outputs(take(2)[1]) == ['tool error (read_file): path must be relative and cannot traverse parents' + hint]
     # A symlinked target, a file, and a duplicate are refused at startup.
     for target, message in (('link', '附加目录不能是符号链接'), ('secret', '附加目录不存在或不是目录')):
         p = run('-p', 'x', '--add-dir', target, ok=False)
@@ -149,6 +150,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     for text in ('You are acting as the custom agent "reviewer".', '审查代码', 'GLOBAL REVIEWER BODY'):
         assert text in system['content'], system
     (root / '.lyon/agents').mkdir(parents=True)
+    (config / 'lyon-rust/trusted.json').write_text(json.dumps([str(root.resolve())]))
     (root / '.lyon/agents/reviewer.md').write_text('---\neffort: low\n---\nPROJECT REVIEWER BODY\n')
     run('-p', 'check', '--agent', 'reviewer')
     body = take(1)[0]

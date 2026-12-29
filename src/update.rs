@@ -11,7 +11,7 @@ use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -38,6 +38,20 @@ const SUMS_LIMIT: usize = 64 * 1024;
 const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
 const BINARY_LIMIT: usize = 256 * 1024 * 1024;
 const SUMS: &str = "SHA256SUMS";
+const MANIFEST: &str = "RELEASE_MANIFEST.json";
+const MANIFEST_SIG: &str = "RELEASE_MANIFEST.sig";
+const MANIFEST_LIMIT: usize = 16 * 1024;
+const SIG_LIMIT: usize = 1024;
+#[cfg(not(test))]
+const RELEASE_PUBKEY: [u8; 32] = [
+    0x60,0x5c,0xa8,0x02,0x44,0xa9,0x7e,0x01,0xea,0x34,0xbc,0x05,0x97,0xb8,0x3d,0x52,
+    0x4b,0xc8,0x8c,0x50,0x78,0xe4,0x65,0xa5,0x16,0x7c,0x7c,0x1c,0xf5,0x2a,0xbd,0x66,
+];
+#[cfg(test)]
+const RELEASE_PUBKEY: [u8; 32] = [
+    0xb1,0x8f,0xae,0x13,0x8e,0x16,0x55,0x93,0x40,0xa2,0xbc,0x0a,0xf9,0x5c,0x57,0x7c,
+    0x68,0x93,0x08,0x84,0x66,0xe3,0x27,0xdf,0x63,0xf0,0x7e,0x34,0xbd,0x69,0x3a,0xfd,
+];
 
 type Version = (u64, u64, u64);
 
@@ -120,17 +134,13 @@ pub(crate) async fn startup_check() -> Option<UpdateNotice> {
     }
     let now = UNIX_EPOCH.elapsed().ok()?.as_secs();
     startup_at(&cache_path().ok()?, now, async {
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .user_agent(format!("lyon-rust/{CURRENT}"))
             .https_only(true)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(8));
-        if let Some(proxy) = platform::system_proxy_url().and_then(|u| reqwest::Proxy::all(&u).ok())
-        {
-            builder = builder.proxy(proxy);
-        }
-        let client = builder.build().ok()?;
+        let client = platform::with_system_proxy(builder).build().ok()?;
         let bytes = fetch(&client, &address(RELEASES).ok()?, RELEASES_LIMIT)
             .await
             .ok()?;
@@ -291,24 +301,111 @@ async fn install_release(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let address_of = |name: &str| -> Result<Url> {
-        let (_, url) = release
-            .assets
-            .iter()
-            .find(|(found, _)| found == name)
+        let mut matches = release.assets.iter().filter(|(found, _)| found == name);
+        let (_, url) = matches
+            .next()
             .ok_or_else(|| crate::t!("发布中缺少 {}", name))?;
+        if matches.next().is_some() {
+            return Err(crate::t!("发布中存在重复的 {} 条目", name).into());
+        }
         let url = address(url)?;
         if url.scheme() != scheme {
             return Err(crate::t!("下载地址无效").into());
         }
         Ok(url)
     };
+    let manifest_bytes = fetch(client, &address_of(MANIFEST)?, MANIFEST_LIMIT).await?;
+    let signature = fetch(client, &address_of(MANIFEST_SIG)?, SIG_LIMIT).await?;
+    let expected = verify_manifest(&manifest_bytes, &signature, release, asset)?;
     let sums = download(client, dir, &address_of(SUMS)?, SUMS_LIMIT).await?;
     let archive = download(client, dir, &address_of(asset)?, ARCHIVE_LIMIT).await?;
     let archive = archive.read()?;
     verify(&sums.read()?, asset, &archive)?;
+    if !expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(&archive))) {
+        return Err(crate::t!("已签名清单与下载文件不匹配，已放弃更新").into());
+    }
     let binary = extract(&archive, asset)?;
+    validate_executable(&binary, asset)?;
     replace(exe, &binary)?;
     Ok(())
+}
+
+/// Verify the detached Ed25519 signature over `RELEASE_MANIFEST.json` and return
+/// the expected SHA-256 for `asset`. The manifest binds release tag, version,
+/// platform asset name and archive digest; a missing, duplicate, forged or
+/// wrong-target manifest is refused before any artifact is downloaded.
+pub(crate) fn verify_manifest(
+    manifest: &[u8],
+    signature: &[u8],
+    release: &Release,
+    asset: &str,
+) -> Result<String> {
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, RELEASE_PUBKEY);
+    key.verify(manifest, signature)
+        .map_err(|_| crate::t!("发布清单签名无效，已拒绝更新"))?;
+    let value: Value = serde_json::from_slice(manifest)
+        .map_err(|_| crate::t!("发布清单格式无效"))?;
+    if value["schema"].as_u64() != Some(1) {
+        return Err(crate::t!("发布清单格式无效").into());
+    }
+    let tag = value["tag"]
+        .as_str()
+        .ok_or_else(|| crate::t!("发布清单缺少版本标签"))?;
+    let version = value["version"]
+        .as_str()
+        .ok_or_else(|| crate::t!("发布清单缺少版本号"))?;
+    let release_version = release
+        .version
+        .map(|(a, b, c)| format!("{a}.{b}.{c}"))
+        .ok_or_else(|| crate::t!("发布版本号无效"))?;
+    if tag != release.tag || version != release_version {
+        return Err(crate::t!("发布清单与当前发布版本不匹配").into());
+    }
+    let digest = value["platforms"][asset]
+        .as_str()
+        .ok_or_else(|| crate::t!("发布清单不包含当前平台"))?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::t!("发布清单摘要无效").into());
+    }
+    Ok(digest.to_owned())
+}
+
+/// Check the executable header matches the release asset's platform and CPU
+/// architecture before replacing the running binary.
+pub(crate) fn validate_executable(bytes: &[u8], asset: &str) -> Result<()> {
+    let ok = if asset.contains("linux") {
+        let arch = if asset.contains("arm64") || asset.contains("aarch64") { 183u16 } else { 62u16 };
+        bytes.len() >= 20
+            && &bytes[0..4] == b"\x7fELF"
+            && bytes[5] == 1
+            && u16::from_le_bytes([bytes[18], bytes[19]]) == arch
+    } else if asset.contains("macos") {
+        let cpu = if asset.contains("arm64") || asset.contains("aarch64") {
+            0x0100_000c_u32
+        } else {
+            0x0100_0007_u32
+        };
+        bytes.len() >= 8
+            && &bytes[0..4] == b"\xcf\xfa\xed\xfe"
+            && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == cpu
+    } else if asset.contains("windows") {
+        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+            false
+        } else {
+            let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+            let end = offset.saturating_add(6);
+            bytes.len() >= end
+                && &bytes[offset..offset + 4] == b"PE\0\0"
+                && &bytes[offset + 4..end] == &0x8664u16.to_le_bytes()
+        }
+    } else {
+        false
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::t!("下载的程序格式或架构与当前平台不匹配").into())
+    }
 }
 
 /// The client the updater makes every request with: it names itself
@@ -316,7 +413,7 @@ async fn install_release(
 /// and follows at most [`REDIRECTS`] redirects, to `https` addresses only when
 /// `https_only` is set.
 pub(crate) fn client(https_only: bool) -> Result<Client> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .user_agent(format!("lyon-rust/{CURRENT}"))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
@@ -329,10 +426,7 @@ pub(crate) fn client(https_only: bool) -> Result<Client> {
                 attempt.follow()
             }
         }));
-    if let Some(proxy) = platform::system_proxy_url().and_then(|u| reqwest::Proxy::all(&u).ok()) {
-        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1")));
-    }
-    builder
+    platform::with_system_proxy(builder)
         .build()
         .map_err(|_| crate::t!("无法初始化更新客户端").into())
 }
@@ -511,19 +605,23 @@ pub(crate) fn asset_name_for(os: &str, arch: &str, env: &str) -> Result<&'static
 pub(crate) fn verify(sums: &[u8], asset: &str, archive: &[u8]) -> Result<()> {
     let digest = format!("{:x}", Sha256::digest(archive));
     let sums = std::str::from_utf8(sums).map_err(|_| crate::t!("SHA256SUMS 格式无效"))?;
+    let mut matched: Option<&str> = None;
     for line in sums.lines() {
         let Some((hash, name)) = line.split_once(char::is_whitespace) else {
             continue;
         };
         if name.trim_start_matches([' ', '*']) == asset {
-            return if hash.eq_ignore_ascii_case(&digest) {
-                Ok(())
-            } else {
-                Err(crate::t!("校验和不匹配，已放弃更新并删除下载文件（SHA256SUMS）").into())
-            };
+            if matched.is_some() {
+                return Err(crate::t!("SHA256SUMS 中存在重复的 {asset} 校验和", asset = asset).into());
+            }
+            matched = Some(hash);
         }
     }
-    Err(crate::t!("SHA256SUMS 中没有 {asset} 的校验和", asset = asset).into())
+    match matched {
+        Some(hash) if hash.eq_ignore_ascii_case(&digest) => Ok(()),
+        Some(_) => Err(crate::t!("校验和不匹配，已放弃更新并删除下载文件（SHA256SUMS）").into()),
+        None => Err(crate::t!("SHA256SUMS 中没有 {asset} 的校验和", asset = asset).into()),
+    }
 }
 
 /// The one executable in the release archive `asset`; an archive holding any other
@@ -627,6 +725,8 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let (temporary, mut file) = Temporary::create(dir)?;
+    #[cfg(windows)]
+    let mut temporary = temporary;
     let written = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         #[cfg(unix)]
@@ -642,21 +742,88 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(windows)]
     {
         let old = unique_previous(exe);
-        rename_with_retry(exe, &old).map_err(|error| {
-            crate::t!(
-                "无法替换程序文件：{error}（请关闭其他正在运行的 Lyon 窗口或检查目录写权限后重试）",
-                error = error
-            )
-        })?;
-        if let Err(error) = rename_temp_with_retry(temporary, exe) {
-            let _ = rename_with_retry(&old, exe);
-            return Err(crate::t!(
-                "无法替换程序文件：{error}（可能是杀毒软件短暂占用新文件，请稍后重试）",
-                error = error
+        let new_path = temporary.0.clone().ok_or_else(|| "missing temporary update file")?;
+        replace_files(
+            exe,
+            &old,
+            &new_path,
+            |from, to| retry_rename(|| fs::rename(from, to)),
+            crate::platform::move_no_replace,
+        )
+        .map_err(|failure| failure.message())?;
+        temporary.0 = None;
+        if let Err(error) = mark_pending_cleanup_path(exe, &old) {
+            return Err(format!(
+                "程序已更新，但记录待清理备份失败：{error}；旧程序备份保留在 {}",
+                old.display()
             )
             .into());
         }
-        mark_pending_cleanup_path(exe, &old);
+    }
+    Ok(())
+}
+
+/// Failure of a replace attempt, retaining the backup path when restoration did not
+/// complete so the caller can report both errors and never schedule that copy for deletion.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct ReplaceFailure {
+    install: std::io::Error,
+    rollback: Option<std::io::Error>,
+    backup: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl ReplaceFailure {
+    fn message(&self) -> String {
+        if let Some(rollback) = &self.rollback {
+            format!(
+                "无法替换程序文件：{}；回滚旧程序也失败：{}；恢复副本保留在 {}",
+                self.install,
+                rollback,
+                self.backup.display()
+            )
+        } else {
+            format!("无法替换程序文件：{}", self.install)
+        }
+    }
+}
+
+/// Moves `exe` to its backup, installs `new_path` over `exe`, and restores via a
+/// non-overwriting move on failure. Restoration therefore can never overwrite a file
+/// another process created at `exe` meanwhile; that failure keeps the backup intact.
+#[cfg(any(windows, test))]
+fn replace_files<N, R>(
+    exe: &Path,
+    old: &Path,
+    new_path: &Path,
+    mut replace: N,
+    mut no_replace: R,
+) -> std::result::Result<(), ReplaceFailure>
+where
+    N: FnMut(&Path, &Path) -> std::io::Result<()>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if let Err(install) = replace(exe, old) {
+        return Err(ReplaceFailure {
+            install,
+            rollback: None,
+            backup: old.to_path_buf(),
+        });
+    }
+    if let Err(install) = replace(new_path, exe) {
+        return match no_replace(old, exe) {
+            Ok(()) => Err(ReplaceFailure {
+                install,
+                rollback: None,
+                backup: old.to_path_buf(),
+            }),
+            Err(rollback) => Err(ReplaceFailure {
+                install,
+                rollback: Some(rollback),
+                backup: old.to_path_buf(),
+            }),
+        };
     }
     Ok(())
 }
@@ -677,44 +844,27 @@ fn unique_previous(exe: &Path) -> PathBuf {
         .elapsed()
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let mut old = OsString::from(exe.as_os_str());
-    old.push(format!(".lyon-update-old-{}-{ms}", std::process::id()));
-    PathBuf::from(old)
+    let mut stamp = ms;
+    loop {
+        let mut old = OsString::from(exe.as_os_str());
+        old.push(format!(".lyon-update-old-{}-{stamp}", std::process::id()));
+        let path = PathBuf::from(old);
+        if !path.exists() {
+            return path;
+        }
+        stamp = stamp.saturating_add(1);
+    }
 }
 
 /// Whether a failed rename is worth retrying: another process briefly holding the file
 /// (typically an antivirus scanner on Windows) reports a permission error, or
 /// `ERROR_SHARING_VIOLATION` (32) / `ERROR_LOCK_VIOLATION` (33), which the standard
 /// library does not map to `PermissionDenied`.
-fn rename_retryable(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(error.raw_os_error(), Some(32 | 33))
-}
-
-fn retry_rename<F>(mut rename: F) -> std::io::Result<()>
+fn retry_rename<F>(rename: F) -> std::io::Result<()>
 where
     F: FnMut() -> std::io::Result<()>,
 {
-    let delays = [100u64, 200, 400, 800, 1000];
-    let mut last_err = None;
-    for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-        match rename() {
-            Ok(()) => return Ok(()),
-            Err(err) if rename_retryable(&err) => {
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
-}
-
-#[cfg(windows)]
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    retry_rename(|| fs::rename(from, to))
+    crate::platform::retry_transient(rename)
 }
 
 fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::Result<()> {
@@ -738,60 +888,186 @@ fn cleanup_marker(exe: &Path) -> PathBuf {
 }
 
 #[cfg(any(windows, test))]
-fn mark_pending_cleanup(exe: &Path) {
+fn mark_pending_cleanup(exe: &Path) -> std::io::Result<()> {
     let old = previous(exe);
-    mark_pending_cleanup_path(exe, &old);
+    mark_pending_cleanup_path(exe, &old)
 }
 
 #[cfg(any(windows, test))]
-fn mark_pending_cleanup_path(exe: &Path, old: &Path) {
-    let Some(name) = old.file_name().and_then(|name| name.to_str()) else {
-        return;
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "marker has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "marker name"))?;
+    let temp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        crate::platform::serial()
+    ));
+    atomic_write_named(path, bytes, &temp)
+}
+
+#[cfg(any(windows, test))]
+fn atomic_write_named(path: &Path, bytes: &[u8], temp: &Path) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    // The cleanup guard is armed only after exclusive creation succeeds, so an existing
+    // file at the temporary name is never deleted by a failed attempt.
+    let mut file = options.open(temp)?;
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+#[cfg(any(windows, test))]
+fn marker_lock(exe: &Path) -> std::io::Result<crate::platform::LockGuard> {
+    let parent = exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
     };
+    let opened = crate::platform::Dir::open_absolute(&directory).map_err(io_error)?;
+    opened.lock().map_err(io_error)
+}
+
+#[cfg(any(windows, test))]
+fn io_error(error: Box<dyn std::error::Error + Send + Sync>) -> std::io::Error {
+    match error.downcast::<std::io::Error>() {
+        Ok(error) => *error,
+        Err(error) => std::io::Error::other(error.to_string()),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn mark_pending_cleanup_path(exe: &Path, old: &Path) -> std::io::Result<()> {
+    mark_pending_cleanup_path_with(exe, old, || {})
+}
+
+#[cfg(any(windows, test))]
+fn mark_pending_cleanup_path_with<B>(
+    exe: &Path,
+    old: &Path,
+    between: B,
+) -> std::io::Result<()>
+where
+    B: FnOnce(),
+{
+    let _guard = marker_lock(exe)?;
+    let name = old
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "backup name"))?;
     let marker = cleanup_marker(exe);
-    let mut lines: Vec<String> = fs::read_to_string(&marker)
-        .ok()
-        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
-        .unwrap_or_default();
-    if !lines.iter().any(|l| l == name) {
+    let mut lines: Vec<String> = match fs::read_to_string(&marker) {
+        Ok(text) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    between();
+    if !lines.iter().any(|line| line == name) {
         lines.push(name.to_owned());
     }
-    let _ = fs::write(marker, lines.join("\n").as_bytes());
+    atomic_write(&marker, lines.join("\n").as_bytes())
+}
+
+/// Exactly the updater's legacy fixed backup or `<exe>.lyon-update-old-<pid>-<stamp>`.
+#[cfg(any(windows, test))]
+fn is_update_backup_name(exe_name: &str, name: &str) -> bool {
+    let prefix = format!("{exe_name}.lyon-update-old");
+    if name == prefix {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(&format!("{prefix}-")) else {
+        return false;
+    };
+    let Some((pid, stamp)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && stamp.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(any(windows, test))]
 fn cleanup_pending(exe: &Path) {
+    if let Err(error) = cleanup_pending_with(exe, |path| fs::remove_file(path)) {
+        eprintln!("警告：清理更新备份失败（{}）：{error}", exe.display());
+    }
+}
+
+#[cfg(any(windows, test))]
+fn cleanup_pending_with<R>(exe: &Path, mut remove: R) -> std::io::Result<()>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+{
+    let _guard = marker_lock(exe)?;
     let marker = cleanup_marker(exe);
-    let Ok(meta) = fs::symlink_metadata(&marker) else {
-        return;
+    let meta = match fs::symlink_metadata(&marker) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     if !meta.file_type().is_file() {
-        return;
+        return Ok(());
     }
     let Some(dir) = exe.parent() else {
-        return;
+        return Ok(());
     };
     let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
-        return;
+        return Ok(());
     };
-    let prefix = format!("{exe_name}.lyon-update-old");
-    let recorded = fs::read_to_string(&marker).unwrap_or_default();
+    let recorded = fs::read_to_string(&marker)?;
     let mut remaining = Vec::new();
     for name in recorded.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if !name.starts_with(&prefix) || name.contains("/") || name.contains("\\") {
+        if !is_update_backup_name(exe_name, name)
+            || name.contains('/')
+            || name.contains('\\')
+        {
             continue;
         }
         let candidate = dir.join(name);
-        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
-            if fs::remove_file(&candidate).is_err() {
-                remaining.push(name.to_owned());
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_file() => {
+                if remove(&candidate).is_err() {
+                    remaining.push(name.to_owned());
+                }
             }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => remaining.push(name.to_owned()),
         }
     }
     if remaining.is_empty() {
-        let _ = fs::remove_file(&marker);
+        match fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     } else {
-        let _ = fs::write(&marker, remaining.join("\n").as_bytes());
+        atomic_write(&marker, remaining.join("\n").as_bytes())
     }
 }
 
@@ -858,8 +1134,8 @@ pub fn default_install_dir() -> PathBuf {
 /// Whether `lyon install` should also fetch the built-in voice bundle: `--skip-voice`
 /// or `LYON_SKIP_VOICE=1` opts out; the pinned runtime and model are SHA-256 verified
 /// by `voice::install_builtin_voice` before anything is unpacked.
-fn voice_requested(skip_voice: bool) -> bool {
-    !(skip_voice || std::env::var_os("LYON_SKIP_VOICE").is_some_and(|v| v == "1"))
+fn voice_requested(skip_voice: bool, skip_voice_env: Option<&OsStr>) -> bool {
+    !(skip_voice || skip_voice_env.is_some_and(|v| v == "1"))
 }
 
 /// Copies the running executable into `dir` (created when missing) as `lyon`
@@ -870,7 +1146,7 @@ fn voice_requested(skip_voice: bool) -> bool {
 /// skipped) installs the offline `sensevoice-small` model + `sherpa-onnx` v2.0.4
 /// runtime. Voice is an add-on: a failure is reported, the CLI install still counts.
 pub fn install_with_voice(dir: &Path, skip_voice: bool) -> Result<String> {
-    install_with(dir, skip_voice, voice_installer)
+    install_with(dir, skip_voice, std::env::var_os("LYON_SKIP_VOICE").as_deref(), voice_installer)
 }
 
 /// Runs the voice installer from synchronous code that may or may not sit inside
@@ -912,11 +1188,13 @@ fn run_voice_installer(
     }
     on_private_thread()
 }
-/// `install_with_voice` with the voice installer injected, so the add-on
-/// semantics are testable without a network: every voice outcome (installed,
-/// unsupported host, or any error) is folded into one report line and the CLI
-/// install still succeeds once the executable is in place.
-fn install_with<F>(dir: &Path, skip_voice: bool, run_voice: F) -> Result<String>
+/// `install_with_voice` with the voice installer and the opt-out setting injected, so
+/// the add-on semantics are testable without a network and without touching the
+/// process environment: every voice outcome (installed, unsupported host, or any
+/// error) is folded into one report line and the CLI install still succeeds once the
+/// executable is in place. `skip_voice_env` is the value of `LYON_SKIP_VOICE` as the
+/// caller observed it.
+fn install_with<F>(dir: &Path, skip_voice: bool, skip_voice_env: Option<&OsStr>, run_voice: F) -> Result<String>
 where
     F: FnOnce() -> Result<Option<(PathBuf, PathBuf, PathBuf)>>,
 {
@@ -924,7 +1202,7 @@ where
         Ok(report) => report,
         Err(error) => return Err(error),
     };
-    if !voice_requested(skip_voice) {
+    if !voice_requested(skip_voice, skip_voice_env) {
         return Ok(format!("{report}\n{}", crate::t!("已跳过离线语音模型（--skip-voice）")));
     }
     let voice_line = match run_voice() {
@@ -1086,6 +1364,36 @@ mod tests {
         }
     }
 
+    /// The `LYON_SKIP_VOICE` setting a test wants `install_with` to observe. Tests
+    /// hand it to the function directly, so the process environment is never
+    /// mutated: that is unsound on Unix once other threads read it, and a mutex
+    /// only ever covered the tests that knew about it.
+    #[derive(Clone, Copy, Debug)]
+    enum SkipVoice {
+        Unset,
+        One,
+    }
+
+    impl SkipVoice {
+        fn as_env(self) -> Option<&'static OsStr> {
+            match self {
+                Self::Unset => None,
+                Self::One => Some(OsStr::new("1")),
+            }
+        }
+    }
+
+    /// `install_with_voice`'s observable behaviour with the network installer and
+    /// the opt-out setting replaced by explicit values.
+    fn install_under(
+        dir: &Path,
+        skip_voice: bool,
+        skip_voice_env: SkipVoice,
+        run_voice: impl FnOnce() -> Result<Option<(PathBuf, PathBuf, PathBuf)>>,
+    ) -> Result<String> {
+        install_with(dir, skip_voice, skip_voice_env.as_env(), run_voice)
+    }
+
     #[test]
     fn install_fixture_removes_its_files_on_drop() {
         let path = scratch_path();
@@ -1171,15 +1479,21 @@ mod tests {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         ]);
         let mut attempts = 0;
-        retry_rename(|| {
-            attempts += 1;
-            match errors.pop_front() {
-                Some(error) => Err(error),
-                None => Ok(()),
-            }
-        })
+        let mut sleeps = Vec::new();
+        crate::platform::retry_transient_with_policy(
+            || {
+                attempts += 1;
+                match errors.pop_front() {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            },
+            |delay| sleeps.push(delay),
+            crate::platform::windows_transient_io,
+        )
         .unwrap();
         assert_eq!(attempts, 4);
+        assert_eq!(sleeps.len(), 3);
     }
 
     /// Failures other than a transient hold are returned without retrying.
@@ -1225,7 +1539,7 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 assert_eq!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::CurrentThread);
-                super::install_with(&owned_dir, false, || super::run_voice_installer(refused)).expect("install succeeds despite the voice failure")
+                super::install_with(&owned_dir, false, None, || super::run_voice_installer(refused)).expect("install succeeds despite the voice failure")
             })
         };
         assert!(report.contains("download refused") && report.contains("稍后可在 /voice 中重试"), "{report}");
@@ -1250,6 +1564,48 @@ mod tests {
         assert!(super::run_voice_installer(refused).err().unwrap().to_string().contains("download refused"));
     }
 
+    /// `LYON_SKIP_VOICE=1` is the documented opt-out: the voice installer never runs
+    /// and the report says so, even without `--skip-voice`. The setting is passed in
+    /// explicitly, so the process environment is never mutated. Only `1` opts out;
+    /// `true`, `0` and an empty value leave the add-on on.
+    #[test]
+    fn skip_voice_env_opts_out_of_the_voice_installer() {
+        for env in [SkipVoice::Unset, SkipVoice::One] {
+            let fixture = scratch();
+            let mut ran = false;
+            let report = install_under(
+                fixture.0.as_path(),
+                false,
+                env,
+                || {
+                    ran = true;
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+            assert!(fs::read(fixture.0.join(name)).is_ok(), "the executable is installed anyway ({env:?})");
+            if env as u8 == SkipVoice::One as u8 {
+                assert!(!ran, "the opt-out must not run the installer ({env:?})");
+                assert!(report.contains("已跳过离线语音模型"), "{report}");
+            } else {
+                assert!(ran, "without the opt-out the installer runs ({env:?})");
+                assert!(report.contains("暂无预编译语音运行时"), "{report}");
+            }
+        }
+        for other in ["true", "0", "", "yes"] {
+            let fixture = scratch();
+            let report = install_with(fixture.0.as_path(), false, Some(OsStr::new(other)), || Ok(None)).unwrap();
+            assert!(report.contains("暂无预编译语音运行时"), "{other:?} is not the opt-out: {report}");
+        }
+        let fixture = scratch();
+        let report = install_under(fixture.0.as_path(), true, SkipVoice::Unset, || {
+            unreachable!("--skip-voice must not run the installer")
+        })
+        .unwrap();
+        assert!(report.contains("已跳过离线语音模型"), "{report}");
+    }
+
     /// Voice is an add-on: a runtime that fails to build, a download error or an
     /// unsupported host never fails `lyon install` once the executable is in place;
     /// each outcome is reported on its own line and the executable is intact.
@@ -1261,18 +1617,18 @@ mod tests {
         let runtime_build_failure = || -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
             Err(std::io::Error::other("无法启动下载运行时：no reactor").into())
         };
-        let report = install_with(dir, false, runtime_build_failure).expect("install succeeds despite the voice failure");
+        let report = install_under(dir, false, SkipVoice::Unset, runtime_build_failure).expect("install succeeds despite the voice failure");
         let installed = fs::read(dir.join(name)).unwrap();
         assert!(!installed.is_empty(), "the executable was installed before the voice step");
         assert!(report.contains("无法启动下载运行时"), "{report}");
         assert!(report.contains("稍后可在 /voice 中重试"), "{report}");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "nothing half-installed is left behind");
 
-        let unsupported = install_with(dir, false, || Ok(None)).unwrap();
+        let unsupported = install_under(dir, false, SkipVoice::Unset, || Ok(None)).unwrap();
         assert!(unsupported.contains("暂无预编译语音运行时"), "{unsupported}");
         assert!(fs::read(dir.join(name)).unwrap() == installed, "the executable is untouched");
 
-        let ok = install_with(dir, false, || {
+        let ok = install_under(dir, false, SkipVoice::Unset, || {
             Ok(Some((PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c"))))
         })
         .unwrap();
@@ -1285,7 +1641,7 @@ mod tests {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(1).build().unwrap();
             rt.block_on(async {
                 tokio::task::spawn_blocking(move || {
-                    install_with(&owned_dir, false, || {
+                    install_under(&owned_dir, false, SkipVoice::Unset, || {
                         match tokio::runtime::Handle::try_current() {
                             Ok(handle) => tokio::task::block_in_place(|| handle.block_on(async { Err::<Option<(PathBuf, PathBuf, PathBuf)>, _>("download refused".into()) })),
                             Err(_) => unreachable!("spawn_blocking runs inside the runtime"),
@@ -1352,15 +1708,63 @@ mod tests {
         }
     }
 
-    /// A release document naming the tag and the two assets this server serves.
+    const TEST_SEED: [u8; 32] = [
+        0x7b,0xe4,0xb2,0xdf,0x7e,0x51,0x0e,0x73,0x93,0x47,0x41,0x57,0xc2,0x6b,0x22,0xa6,
+        0x9f,0x31,0x73,0x50,0x4e,0x07,0xff,0x70,0xec,0xb2,0xa8,0x02,0x2a,0x86,0x8a,0x6d,
+    ];
+
+    fn fixture_binary() -> Vec<u8> {
+        let asset = asset_name().unwrap();
+        if asset.contains("linux") {
+            let mut bytes = vec![0u8; 64];
+            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            let machine: u16 = if asset.contains("arm64") { 183 } else { 62 };
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        } else if asset.contains("macos") {
+            let mut bytes = vec![0u8; 32];
+            bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+            let cpu: u32 = if asset.contains("arm64") { 0x0100_000c } else { 0x0100_0007 };
+            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+            bytes
+        } else {
+            let mut bytes = vec![0u8; 0x100];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+            bytes[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+            bytes
+        }
+    }
+
+    /// A release document naming the assets this server serves.
     fn release(base: &str, tag: &str) -> Vec<u8> {
         let asset = asset_name().unwrap();
         json!({"tag_name": tag, "assets": [
+            {"name": MANIFEST, "browser_download_url": format!("{base}/{MANIFEST}")},
+            {"name": MANIFEST_SIG, "browser_download_url": format!("{base}/{MANIFEST_SIG}")},
             {"name": "SHA256SUMS", "browser_download_url": format!("{base}/SHA256SUMS")},
             {"name": asset, "browser_download_url": format!("{base}/{asset}")},
         ]})
         .to_string()
         .into_bytes()
+    }
+
+    fn manifest_fixture(tag: &str, archive: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let asset = asset_name().unwrap();
+        let version = parse_version(tag).unwrap();
+        let version = format!("{}.{}.{}", version.0, version.1, version.2);
+        let body = json!({
+            "schema": 1,
+            "tag": tag,
+            "version": version,
+            "platforms": { asset: format!("{:x}", Sha256::digest(archive)) }
+        })
+        .to_string()
+        .into_bytes();
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).unwrap();
+        let sig = pair.sign(&body).as_ref().to_vec();
+        (body, sig)
     }
 
     fn sums(asset: &str, archive: &[u8]) -> Vec<u8> {
@@ -1692,13 +2096,17 @@ mod tests {
         let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         let asset = asset_name().unwrap();
-        let archive = package(asset, "executable", b"new binary");
+        let binary = fixture_binary();
+        let archive = package(asset, "executable", &binary);
+        let (manifest, signature) = manifest_fixture("9.9.9", &archive);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (requests, handle) = serve(
             listener,
             vec![
                 ("200 OK", String::new(), release(&base, "9.9.9")),
+                ("200 OK", String::new(), manifest),
+                ("200 OK", String::new(), signature),
                 ("200 OK", String::new(), sums(asset, &archive)),
                 ("200 OK", String::new(), archive.clone()),
             ],
@@ -1708,7 +2116,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(message, "已更新至 Lyon v9.9.9，重启 lyon 后生效");
-        assert_eq!(fs::read(&exe).unwrap(), b"new binary");
+        assert_eq!(fs::read(&exe).unwrap(), binary);
         let names = names(&dir.0);
         assert!(
             names.iter().all(|name| !name.starts_with(".lyon-update-")),
@@ -1717,8 +2125,8 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(names, ["lyon"]);
         let requests = requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 3);
-        for (request, path) in requests.iter().zip(["/releases/latest", "/SHA256SUMS", ""]) {
+        assert_eq!(requests.len(), 5);
+        for (request, path) in requests.iter().zip(["/releases/latest", "/RELEASE_MANIFEST.json", "/RELEASE_MANIFEST.sig", "/SHA256SUMS", ""]) {
             if !path.is_empty() {
                 assert!(
                     request.starts_with(&format!("GET {path} HTTP/1.1")),
@@ -1726,7 +2134,7 @@ mod tests {
                 );
             }
         }
-        assert!(requests[2].starts_with("GET ") && requests[2].contains(asset));
+        assert!(requests[4].starts_with("GET ") && requests[4].contains(asset));
         assert!(
             requests[0]
                 .to_ascii_lowercase()
@@ -1782,7 +2190,7 @@ mod tests {
         );
         assert_eq!(requests.lock().unwrap().len(), 1);
         handle.join().unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"new binary");
+        assert_eq!(fs::read(&exe).unwrap(), binary);
     }
 
     #[tokio::test]
@@ -1859,13 +2267,16 @@ mod tests {
         let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         let asset = asset_name().unwrap();
-        let archive = package(asset, "executable", b"new binary");
+        let archive = package(asset, "executable", &fixture_binary());
+        let (manifest, signature) = manifest_fixture("v9.9.9", &archive);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (requests, handle) = serve(
             listener,
             vec![
                 ("200 OK", String::new(), release(&base, "v9.9.9")),
+                ("200 OK", String::new(), manifest),
+                ("200 OK", String::new(), signature),
                 (
                     "200 OK",
                     String::new(),
@@ -1885,7 +2296,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("校验和不匹配"), "{error}");
-        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(requests.lock().unwrap().len(), 5);
         handle.join().unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"old");
         assert_eq!(names(&dir.0), ["lyon"]);
@@ -2112,7 +2523,7 @@ mod tests {
 
         // Once the updater writes its pending-cleanup marker, cleanup removes only
         // the updater backup and marker, leaving the user's `.old` file intact.
-        mark_pending_cleanup(&exe);
+        mark_pending_cleanup(&exe).unwrap();
         cleanup_pending(&exe);
         assert!(!update_old.exists());
         assert!(!cleanup_marker(&exe).exists());
@@ -2122,4 +2533,344 @@ mod tests {
         cleanup_pending(&exe);
         cleanup(&dir.0.join("missing"));
     }
+
+    #[tokio::test]
+    async fn forged_missing_wrong_target_and_duplicate_manifest_are_rejected() {
+        let asset = asset_name().unwrap();
+        let archive = package(asset, "executable", &fixture_binary());
+        let (manifest, signature) = manifest_fixture("v9.9.9", &archive);
+        let release = Release {
+            tag: "v9.9.9".into(),
+            version: parse_version("v9.9.9"),
+            assets: vec![],
+        };
+        assert!(verify_manifest(&manifest, &signature, &release, asset).is_ok());
+        let mut forged = manifest.clone();
+        forged.push(b' ');
+        assert!(verify_manifest(&forged, &signature, &release, asset).is_err());
+        assert!(verify_manifest(&manifest, b"bad", &release, asset).is_err());
+        assert!(verify_manifest(&manifest, &signature, &release, "wrong-target.tar.gz").is_err());
+        let wrong_release = Release {
+            tag: "v9.9.8".into(),
+            version: parse_version("v9.9.8"),
+            assets: vec![],
+        };
+        assert!(verify_manifest(&manifest, &signature, &wrong_release, asset).is_err());
+        let digest = format!("{:x}", Sha256::digest(&archive));
+        let duplicate = format!("{digest}  {asset}\n{digest}  {asset}\n");
+        assert!(verify(&duplicate.as_bytes(), asset, &archive).is_err());
+
+        let dir = scratch();
+        let exe = dir.0.join("lyon");
+        fs::write(&exe, b"old").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![
+                ("200 OK", String::new(), release_doc(&base, "v9.9.9", &[])),
+                ("200 OK", String::new(), forged),
+                ("200 OK", String::new(), signature),
+            ],
+        );
+        let err = run(client(false).unwrap(), false, &format!("{base}/releases/latest"), &exe, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("签名"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        handle.join().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn executable_format_and_arch_are_validated() {
+        let binary = fixture_binary();
+        assert!(validate_executable(&binary, asset_name().unwrap()).is_ok());
+        assert!(validate_executable(b"not an executable", asset_name().unwrap()).is_err());
+        let wrong = if asset_name().unwrap().contains("arm64") {
+            "lyon-linux-x86_64.tar.gz"
+        } else {
+            "lyon-macos-arm64.tar.gz"
+        };
+        assert!(validate_executable(&binary, wrong).is_err());
+        assert!(validate_executable(&binary, "lyon-windows-x86_64.zip").is_err() || asset_name().unwrap().contains("windows"));
+    }
+
+    #[test]
+    fn replace_transaction_reports_rollback_and_keeps_recovery_copy() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let old = dir.0.join("lyon.exe.lyon-update-old-7-9");
+        let new = dir.0.join(".lyon-update-new");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+
+        // Successful replacement moves old aside, installs new, leaves backup for cleanup.
+        replace_files(
+            &exe,
+            &old,
+            &new,
+            |from, to| fs::rename(from, to),
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert!(!new.exists());
+
+        // Exhausted transient retries roll back with a non-overwriting move.
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        fs::remove_file(&old).unwrap();
+        let mut install_attempts = 0;
+        let mut sleeps = Vec::new();
+        let fail = replace_files(
+            &exe,
+            &old,
+            &new,
+            |from, to| {
+                if from == new.as_path() {
+                    crate::platform::retry_transient_with_policy(
+                        || {
+                            install_attempts += 1;
+                            Err::<(), _>(std::io::Error::from_raw_os_error(32))
+                        },
+                        |delay| sleeps.push(delay),
+                        crate::platform::windows_transient_io,
+                    )
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap_err();
+        assert_eq!(install_attempts, 6, "all bounded transient retries ran");
+        assert_eq!(sleeps.len(), 5);
+        assert!(fail.rollback.is_none());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(!old.exists());
+        assert!(new.exists());
+        let mut names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".lyon-update-new", "lyon.exe"]);
+
+        // Failed rollback reports both errors and retains the backup; a concurrently
+        // created destination is never overwritten by restoration.
+        fs::remove_file(&new).unwrap();
+        fs::write(&new, b"new").unwrap();
+        let fail = replace_files(
+            &exe,
+            &old,
+            &new,
+            |from, to| {
+                if from == new.as_path() {
+                    fs::write(&exe, b"winner").unwrap();
+                    Err(std::io::Error::from_raw_os_error(33))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            |_from, to| {
+                assert!(to.exists(), "rollback must not overwrite a new destination");
+                Err(std::io::Error::from_raw_os_error(183))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fail.rollback.as_ref().unwrap().raw_os_error(), Some(183));
+        assert!(fail.message().contains(&old.display().to_string()));
+        assert_eq!(fs::read(&exe).unwrap(), b"winner");
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert_eq!(fs::read(&new).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cleanup_accepts_only_exact_generated_backup_names_and_retries() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let valid = dir.0.join("lyon.exe.lyon-update-old-12-34");
+        let legacy = previous(&exe);
+        let malformed = dir.0.join("lyon.exe.lyon-update-old-evil");
+        let extra = dir.0.join("lyon.exe.lyon-update-old-12-34-x");
+        let user = dir.0.join("lyon.exe.old");
+        for (path, bytes) in [
+            (&valid, b"a".as_slice()),
+            (&legacy, b"b"),
+            (&malformed, b"c"),
+            (&extra, b"d"),
+            (&user, b"e"),
+        ] {
+            fs::write(path, bytes).unwrap();
+        }
+        let marker = cleanup_marker(&exe);
+        let names = ["lyon.exe.lyon-update-old-12-34", "lyon.exe.lyon-update-old", "lyon.exe.lyon-update-old-evil", "../lyon.exe.lyon-update-old-12-34", "lyon.exe.lyon-update-old-12-34-x"];
+        fs::write(&marker, names.join("\n")).unwrap();
+        cleanup_pending(&exe);
+        assert!(!valid.exists());
+        assert!(!legacy.exists());
+        assert!(malformed.exists());
+        assert!(extra.exists());
+        assert!(user.exists());
+        assert!(!marker.exists());
+
+        // A locked backup remains recorded and is removed on a later startup.
+        fs::write(&valid, b"retry").unwrap();
+        fs::write(&marker, "lyon.exe.lyon-update-old-12-34\n").unwrap();
+        let mut fail_once = true;
+        cleanup_pending_with(&exe, |path| {
+            if fail_once {
+                fail_once = false;
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .unwrap();
+        assert!(valid.exists());
+        assert!(marker.exists() && fs::read_to_string(&marker).unwrap().contains("12-34"));
+        cleanup_pending(&exe);
+        assert!(!valid.exists());
+        assert!(!marker.exists());
+        cleanup_pending(&exe);
+    }
+
+    #[test]
+    fn marker_write_errors_are_returned_and_unreadable_marker_preserved() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let old = dir.0.join("lyon.exe.lyon-update-old-1-2");
+        let marker = cleanup_marker(&exe);
+        fs::create_dir(&marker).unwrap();
+        assert!(mark_pending_cleanup_path(&exe, &old).is_err());
+        assert!(marker.is_dir(), "unreadable marker must not be replaced or removed");
+        assert!(cleanup_pending_with(&exe, |path| fs::remove_file(path)).is_ok());
+        assert!(marker.is_dir());
+    }
+
+    #[test]
+    fn atomic_write_never_deletes_a_preexisting_temporary_file() {
+        let dir = scratch();
+        let target = dir.0.join("lyon.exe.lyon-update-pending");
+        let temporary = dir.0.join(".marker.tmp-preexisting");
+        fs::write(&temporary, b"unowned bytes").unwrap();
+        let error = atomic_write_named(&target, b"marker", &temporary).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&temporary).unwrap(), b"unowned bytes");
+        assert!(!target.exists());
+
+        fs::remove_file(&temporary).unwrap();
+        atomic_write_named(&target, b"marker", &temporary).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"marker");
+        assert!(!temporary.exists());
+    }
+
+    /// Whether another updater holds the marker lock for `exe` right now: the lock
+    /// `marker_lock` takes, tried without blocking, so contention is observed rather than
+    /// assumed.
+    fn marker_lock_held(exe: &Path) -> bool {
+        crate::platform::Dir::open_absolute(exe.parent().unwrap())
+            .unwrap()
+            .try_lock()
+            .unwrap()
+            .is_none()
+    }
+
+    #[test]
+    fn concurrent_mark_and_cleanup_serialize_without_losing_newer_backups() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let marker = cleanup_marker(&exe);
+        let older = dir.0.join("lyon.exe.lyon-update-old-1-1");
+        let newer = dir.0.join("lyon.exe.lyon-update-old-1-2");
+        fs::write(&older, b"older").unwrap();
+        fs::write(&newer, b"newer").unwrap();
+
+        // Hold a marker transaction open after its read, then let a second updater attempt
+        // its own mark. The shared lock must keep the second record from being overwritten:
+        // the contender proves with a non-blocking probe that it met that lock, so the
+        // order of the two updaters never rests on how long a thread sleeps.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let exe_b = exe.clone();
+        let newer_b = newer.clone();
+        let slot_b = slot.clone();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        mark_pending_cleanup_path_with(&exe, &older, || {
+            let handle = std::thread::spawn(move || {
+                contended_tx.send(marker_lock_held(&exe_b)).unwrap();
+                mark_pending_cleanup_path(&exe_b, &newer_b)
+            });
+            assert!(
+                contended_rx.recv().unwrap(),
+                "the first updater holds the shared marker lock"
+            );
+            *slot_b.lock().unwrap() = Some(handle);
+        })
+        .unwrap();
+        slot.lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let recorded = fs::read_to_string(&marker).unwrap();
+        assert!(recorded.contains("lyon.exe.lyon-update-old-1-1"));
+        assert!(recorded.contains("lyon.exe.lyon-update-old-1-2"));
+
+        // A startup cleanup holding the lock while it removes the last old entry must not
+        // remove a marker that a concurrent update records after reading an empty set.
+        fs::remove_file(&marker).unwrap();
+        fs::write(&older, b"older").unwrap();
+        fs::write(&marker, "lyon.exe.lyon-update-old-1-1\n").unwrap();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let exe_b = exe.clone();
+        let newer_b = newer.clone();
+        let slot_b = slot.clone();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        cleanup_pending_with(&exe, |path| {
+            let contended_tx = contended_tx.clone();
+            let exe_b = exe_b.clone();
+            let newer_b = newer_b.clone();
+            let handle = std::thread::spawn(move || {
+                contended_tx.send(marker_lock_held(&exe_b)).unwrap();
+                mark_pending_cleanup_path(&exe_b, &newer_b)
+            });
+            assert!(
+                contended_rx.recv().unwrap(),
+                "the cleanup holds the shared marker lock"
+            );
+            *slot_b.lock().unwrap() = Some(handle);
+            fs::remove_file(path)
+        })
+        .unwrap();
+        slot.lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "lyon.exe.lyon-update-old-1-2"
+        );
+    }
+
+    fn release_doc(base: &str, tag: &str, extra: &[(&str, String)]) -> Vec<u8> {
+        let mut assets = vec![
+            json!({"name": MANIFEST, "browser_download_url": format!("{base}/{MANIFEST}")}),
+            json!({"name": MANIFEST_SIG, "browser_download_url": format!("{base}/{MANIFEST_SIG}")}),
+        ];
+        for (name, url) in extra {
+            assets.push(json!({"name": name, "browser_download_url": url}));
+        }
+        json!({"tag_name": tag, "assets": assets}).to_string().into_bytes()
+    }
+
 }

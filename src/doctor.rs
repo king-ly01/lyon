@@ -1006,3 +1006,190 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+/// One probe that could not be measured. It names what to run instead of inventing a zero.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct Probe {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<&'static str>,
+}
+
+impl Probe {
+    pub(crate) fn unavailable(remediation: &'static str) -> Self {
+        Self { status: "unavailable", detail: None, remediation: Some(remediation) }
+    }
+}
+
+/// Bounded, session-scoped diagnostics for the last turn. It never carries prompt text,
+/// tool arguments, paths, endpoints or credentials: only enum-like tool names, counters
+/// and the sandbox/network policy names.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct TurnDiagnostics {
+    pub schema: u32,
+    pub state: String,
+    pub stop_reason: String,
+    pub elapsed_ms: u64,
+    pub steps: u64,
+    pub tool_calls: u64,
+    pub tool_failures: u64,
+    pub tool_distribution: std::collections::BTreeMap<String, u64>,
+    pub model_wait_ms: u64,
+    pub tool_wait_ms: u64,
+    pub approval_wait_ms: u64,
+    pub sandbox: String,
+    pub network: String,
+    pub child_processes: Probe,
+    pub browser: Probe,
+    pub disk: Probe,
+}
+
+impl TurnDiagnostics {
+    pub(crate) fn new(_session: &str, sandbox: &str, network: &str) -> Self {
+        Self {
+            schema: 1,
+            state: "running".into(),
+            stop_reason: String::new(),
+            elapsed_ms: 0,
+            steps: 0,
+            tool_calls: 0,
+            tool_failures: 0,
+            tool_distribution: Default::default(),
+            model_wait_ms: 0,
+            tool_wait_ms: 0,
+            approval_wait_ms: 0,
+            sandbox: enum_name(sandbox),
+            network: enum_name(network),
+            child_processes: Probe::unavailable(
+                "run /tasks or manage_task list if a child may still be running",
+            ),
+            browser: Probe::unavailable(
+                "run the browser tool's status action before a browser turn",
+            ),
+            disk: Probe::unavailable("run `df -h` on the workspace host to measure free space"),
+        }
+    }
+
+    pub(crate) fn record_tool(&mut self, name: &str, elapsed_ms: u64, ok: bool) {
+        self.tool_calls = self.tool_calls.saturating_add(1);
+        if !ok {
+            self.tool_failures = self.tool_failures.saturating_add(1);
+        }
+        self.tool_wait_ms = self.tool_wait_ms.saturating_add(elapsed_ms);
+        const KNOWN: &[&str] = &[
+            "read_file", "write_file", "edit_file", "apply_patch", "delete_file", "move_file",
+            "list_dir", "find_files", "grep_search", "glob_search", "symbol", "shell", "tasks",
+            "update_tasks", "manage_task", "background_run", "web_search", "web_fetch",
+            "load_mcp_tools", "delegate", "orchestrate", "remember", "forget", "recall_memory",
+            "load_skill", "view_image", "browser", "screenshot", "desktop_windows",
+            "desktop_observe", "desktop_act", "desktop_reflex", "office_create", "read_file",
+        ];
+        let key = if KNOWN.contains(&name) {
+            name.to_owned()
+        } else if name.starts_with("mcp__") && name.len() <= 48 {
+            "mcp".to_owned()
+        } else {
+            "other".into()
+        };
+        if self.tool_distribution.contains_key(&key) || self.tool_distribution.len() < 24 {
+            *self.tool_distribution.entry(key).or_default() += 1;
+        } else {
+            *self.tool_distribution.entry("other".into()).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn complete(&mut self, state: &str, stop_reason: &str) {
+        self.state = enum_name(state);
+        let reason = if stop_reason.is_empty() {
+            match state {
+                "completed" => "completed",
+                "cancelled" => "cancelled",
+                "stalled" => "no_progress",
+                "denied" => "denied",
+                _ => "interrupted",
+            }
+        } else {
+            stop_reason
+        };
+        self.stop_reason = enum_name(reason);
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let distribution = if self.tool_distribution.is_empty() {
+            "none".to_owned()
+        } else {
+            self.tool_distribution
+                .iter()
+                .map(|(name, count)| format!("{name}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut lines = vec![
+            format!(
+                "state: {} · stop_reason: {} · elapsed_ms: {} · steps: {}",
+                self.state, self.stop_reason, self.elapsed_ms, self.steps
+            ),
+            format!(
+                "tools: {} (failed {}) · distribution: {}",
+                self.tool_calls, self.tool_failures, distribution
+            ),
+            format!(
+                "wait_ms: model {} · tool {} · approval {}",
+                self.model_wait_ms, self.tool_wait_ms, self.approval_wait_ms
+            ),
+            format!("sandbox: {} · network: {}", self.sandbox, self.network),
+        ];
+        for (name, probe) in [
+            ("child_processes", &self.child_processes),
+            ("browser", &self.browser),
+            ("disk", &self.disk),
+        ] {
+            if let Some(fix) = probe.remediation {
+                lines.push(format!("{name}: {} · remediation: {fix}", probe.status));
+            } else {
+                lines.push(format!("{name}: {}", probe.status));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+fn enum_name(value: &str) -> String {
+    if !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        value.to_owned()
+    } else {
+        "unknown".into()
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn turn_diagnostics_text_json_match_and_never_fabricate_probes() {
+        let mut diag = TurnDiagnostics::new("session", "workspace-write", "deny");
+        diag.steps = 2;
+        diag.record_tool("read_file", 12, true);
+        diag.record_tool("shell/secret marker", 5, false);
+        diag.complete("completed", "");
+        let json = serde_json::to_value(&diag).unwrap();
+        assert_eq!(json["tool_calls"], 2);
+        assert_eq!(json["tool_failures"], 1);
+        assert_eq!(json["tool_distribution"]["read_file"], 1);
+        assert_eq!(json["tool_distribution"]["other"], 1);
+        assert_eq!(json["child_processes"]["status"], "unavailable");
+        assert!(json["child_processes"]["remediation"].as_str().is_some());
+        assert!(json.get("session").is_none());
+        let text = diag.text();
+        assert!(text.contains("state: completed"));
+        assert!(text.contains("read_file=1"));
+        assert!(text.contains("child_processes: unavailable · remediation:"));
+        assert!(!text.contains("secret marker"));
+    }
+}

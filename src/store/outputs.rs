@@ -552,7 +552,7 @@ fn read_value(store: &Store, session: &str, args: &Value) -> Result<String> {
     let requested = number("limit_lines", PAGE_DEFAULT, |n| n >= 1, "a positive integer")?;
     let limit = requested.min(PAGE_LINES);
     let clamped = requested > PAGE_LINES;
-    let offset_byte = number("offset_byte", 0, |n| n >= 0, "a non-negative integer")?;
+    let offset_byte = number("offset_byte", 0, |_| true, "a non-negative integer")?;
     let absent = || format!("{TOOL}: output {id} does not exist");
     if !safe_id(session) {
         return Err(absent().into());

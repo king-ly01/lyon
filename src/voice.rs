@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -423,8 +423,9 @@ pub const VOICE_LANGUAGES: &[(&str, &str)] = &[
 
 /// Current `voice.json` schema version. Configs loaded with a lower version
 /// (including legacy files with no `schema_version` field, which deserialize as `0`)
-/// receive one-time v3 defaults (`streaming_subtitles = true`, `polish = true`) while
-/// preserving explicit toggles made after upgrading to v3.
+/// receive one-time v3 defaults (`streaming_subtitles = true`, `polish = false`):
+/// the legacy default-on polish is never treated as informed consent, while
+/// explicit toggles made after upgrading to v3 are preserved.
 pub const VOICE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -460,6 +461,12 @@ pub struct VoiceConfig {
     pub max_duration_secs: u32,
     /// Optional stage-4 fast LLM semantic & code-term polish (with strict anti-fabrication guard).
     pub polish: bool,
+    /// Endpoint identity the user explicitly confirmed for transcript polish/translation.
+    #[serde(default)]
+    pub consent_endpoint: String,
+    /// Model name bound to the confirmed endpoint.
+    #[serde(default)]
+    pub consent_model: String,
     /// False (default) = insert into prompt box for review; True = send immediately after recognition.
     pub autosend: bool,
     /// Local engine selector: "auto" | "native" | "sherpa-onnx". Legacy values
@@ -497,7 +504,9 @@ impl Default for VoiceConfig {
             vad_auto_stop: true,
             vad_silence_ms: 3200,
             max_duration_secs: 60,
-            polish: true,
+            polish: false,
+            consent_endpoint: String::new(),
+            consent_model: String::new(),
             autosend: false,
             local_engine: "native".into(),
             local_model_path: String::new(),
@@ -606,7 +615,9 @@ impl VoiceConfig {
         if self.schema_version < VOICE_SCHEMA_VERSION {
             self.schema_version = VOICE_SCHEMA_VERSION;
             self.streaming_subtitles = true;
-            self.polish = true;
+            self.polish = false;
+            self.consent_endpoint.clear();
+            self.consent_model.clear();
             changed = true;
         }
         changed
@@ -1397,6 +1408,792 @@ impl VadTracker {
     }
 }
 
+#[cfg(any(windows, test))]
+mod winmm_capture {
+    use super::*;
+    use std::collections::VecDeque;
+
+    pub(crate) const WAVE_FORMAT_PCM: u16 = 1;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const WHDR_DONE: u32 = 0x0000_0001;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const CALLBACK_NULL: u32 = 0;
+    pub(crate) const BUF_COUNT: usize = 4;
+    pub(crate) const BUF_BYTES: usize = 1600;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct WaveFormatEx {
+        pub w_format_tag: u16,
+        pub n_channels: u16,
+        pub n_samples_per_sec: u32,
+        pub n_avg_bytes_per_sec: u32,
+        pub n_block_align: u16,
+        pub w_bits_per_sample: u16,
+        pub cb_size: u16,
+    }
+
+    impl WaveFormatEx {
+        pub(crate) fn pcm16_mono() -> Self {
+            Self {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: CHANNELS,
+                n_samples_per_sec: SAMPLE_RATE,
+                n_avg_bytes_per_sec: SAMPLE_RATE * u32::from(CHANNELS) * 2,
+                n_block_align: CHANNELS * 2,
+                w_bits_per_sample: BITS_PER_SAMPLE,
+                cb_size: 0,
+            }
+        }
+    }
+
+    /// WinMM's `WAVEHDR` ABI with atomics for the fields the driver updates while
+    /// it owns the buffer. The layout is unchanged; polling uses acquire loads.
+    #[repr(C)]
+    pub(crate) struct WaveHdr {
+        pub lp_data: *mut u8,
+        pub dw_buffer_length: u32,
+        pub dw_bytes_recorded: AtomicU32,
+        pub dw_user: usize,
+        pub dw_flags: AtomicU32,
+        pub dw_loops: u32,
+        pub lp_next: *mut WaveHdr,
+        pub reserved: usize,
+    }
+
+    pub(crate) trait WinmmDriver {
+        fn open(&mut self, format: &WaveFormatEx) -> std::result::Result<(), u32>;
+        fn prepare(&mut self, index: usize) -> std::result::Result<(), u32>;
+        fn add_buffer(&mut self, index: usize) -> std::result::Result<(), u32>;
+        fn start(&mut self) -> std::result::Result<(), u32>;
+        fn reset(&mut self) -> std::result::Result<(), u32>;
+        fn unprepare(&mut self, index: usize) -> std::result::Result<(), u32>;
+        fn close(&mut self) -> std::result::Result<(), u32>;
+        /// Copies a completed buffer into `out` and returns the driver's recorded
+        /// byte count, or `None` while the buffer is still owned by the driver.
+        fn completed(&mut self, index: usize, out: &mut [u8]) -> Option<usize>;
+        fn sleep(&mut self, duration: Duration);
+        fn elapsed_ms(&mut self) -> u32;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct WinmmFailure {
+        pub operation: String,
+        pub code: u32,
+    }
+
+    impl std::fmt::Display for WinmmFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} failed (winmm error {})", self.operation, self.code)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct WinmmSessionError {
+        pub first: WinmmFailure,
+        pub additional: Vec<WinmmFailure>,
+    }
+
+    impl std::fmt::Display for WinmmSessionError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.first)?;
+            for failure in &self.additional {
+                write!(f, "; {failure}")?;
+            }
+            Ok(())
+        }
+    }
+
+    impl std::error::Error for WinmmSessionError {}
+
+    fn failure(operation: impl Into<String>, code: u32) -> WinmmFailure {
+        WinmmFailure {
+            operation: operation.into(),
+            code,
+        }
+    }
+
+    pub(crate) fn record_capture<D: WinmmDriver>(
+        driver: &mut D,
+        stop_flag: &AtomicBool,
+        cancel_flag: &AtomicBool,
+        vad_done: &AtomicBool,
+        level_milli: &AtomicU32,
+        elapsed_ms: &AtomicU32,
+        samples: &Mutex<Vec<i16>>,
+        vad_auto: bool,
+        vad_silence_ms: u32,
+        max_ms: u32,
+    ) -> std::result::Result<(), WinmmSessionError> {
+        let format = WaveFormatEx::pcm16_mono();
+        let mut prepared = [false; BUF_COUNT];
+        let mut order: VecDeque<usize> = VecDeque::with_capacity(BUF_COUNT);
+        let mut opened = false;
+        let mut started = false;
+        let mut first: Option<WinmmFailure> = None;
+
+        if let Err(code) = driver.open(&format) {
+            first = Some(failure("waveInOpen", code));
+        } else {
+            opened = true;
+            for index in 0..BUF_COUNT {
+                if let Err(code) = driver.prepare(index) {
+                    first = Some(failure(format!("waveInPrepareHeader[{index}]"), code));
+                    break;
+                }
+                prepared[index] = true;
+                if let Err(code) = driver.add_buffer(index) {
+                    first = Some(failure(format!("waveInAddBuffer[{index}]"), code));
+                    break;
+                }
+                order.push_back(index);
+            }
+            if first.is_none() {
+                match driver.start() {
+                    Ok(()) => started = true,
+                    Err(code) => first = Some(failure("waveInStart", code)),
+                }
+            }
+        }
+
+        if opened && first.is_none() {
+            let mut vad = VadTracker::new(vad_auto, vad_silence_ms);
+            let mut scratch = [0u8; BUF_BYTES];
+            'outer: loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ms = driver.elapsed_ms();
+                elapsed_ms.store(ms, Ordering::Relaxed);
+                if ms >= max_ms {
+                    vad_done.store(true, Ordering::Relaxed);
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                let mut processed_any = false;
+                while let Some(&index) = order.front() {
+                    let Some(recorded) = driver.completed(index, &mut scratch) else {
+                        break;
+                    };
+                    order.pop_front();
+                    processed_any = true;
+                    let valid = recorded.min(BUF_BYTES);
+                    let mut chunk = Vec::with_capacity(valid / 2);
+                    for pair in scratch[..valid].chunks_exact(2) {
+                        chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                    let (rms, trigger) = vad.push(&chunk);
+                    level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
+                    if !cancel_flag.load(Ordering::Relaxed)
+                        && let Ok(mut guard) = samples.lock()
+                    {
+                        guard.extend_from_slice(&chunk);
+                    }
+                    if trigger {
+                        vad_done.store(true, Ordering::Relaxed);
+                        stop_flag.store(true, Ordering::SeqCst);
+                        break 'outer;
+                    }
+                    if stop_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    let ms = driver.elapsed_ms();
+                    elapsed_ms.store(ms, Ordering::Relaxed);
+                    if ms >= max_ms {
+                        vad_done.store(true, Ordering::Relaxed);
+                        stop_flag.store(true, Ordering::SeqCst);
+                        break 'outer;
+                    }
+                    match driver.add_buffer(index) {
+                        Ok(()) => order.push_back(index),
+                        Err(code) => {
+                            first = Some(failure(format!("waveInAddBuffer[{index}]"), code));
+                            break 'outer;
+                        }
+                    }
+                }
+                if !processed_any {
+                    driver.sleep(Duration::from_millis(12));
+                }
+            }
+        }
+
+        let mut cleanup = Vec::new();
+        if opened {
+            let any_queued = !order.is_empty();
+            let mut reset_ok = true;
+            if started || any_queued {
+                match driver.reset() {
+                    Ok(()) => order.clear(),
+                    Err(code) => {
+                        reset_ok = false;
+                        cleanup.push(failure("waveInReset", code));
+                    }
+                }
+            }
+            if reset_ok {
+                for index in 0..BUF_COUNT {
+                    if prepared[index] {
+                        match driver.unprepare(index) {
+                            Ok(()) => prepared[index] = false,
+                            Err(code) => cleanup.push(failure(
+                                format!("waveInUnprepareHeader[{index}]"),
+                                code,
+                            )),
+                        }
+                    }
+                }
+            }
+            if let Err(code) = driver.close() {
+                cleanup.push(failure("waveInClose", code));
+            }
+        }
+
+        let mut failures = first.into_iter().chain(cleanup).collect::<Vec<_>>();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            stop_flag.store(true, Ordering::SeqCst);
+            let first = failures.remove(0);
+            Err(WinmmSessionError {
+                first,
+                additional: failures,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::VecDeque;
+
+        #[derive(Clone)]
+        struct Frame {
+            data: Vec<u8>,
+            reported: Option<usize>,
+        }
+
+        impl Frame {
+            fn pcm(amplitude: i16, samples: usize) -> Self {
+                let mut data = Vec::with_capacity(samples * 2);
+                for _ in 0..samples {
+                    data.extend_from_slice(&amplitude.to_le_bytes());
+                }
+                Self {
+                    data,
+                    reported: None,
+                }
+            }
+        }
+
+        struct FakeWinmm {
+            frames: VecDeque<Frame>,
+            indexed_frames: Option<Vec<VecDeque<Frame>>>,
+            release_wave: Option<(usize, Vec<(usize, Frame)>)>,
+            in_driver: [bool; BUF_COUNT],
+            calls: Vec<String>,
+            submissions: usize,
+            add_attempts: usize,
+            frames_done: usize,
+            elapsed: u32,
+            frame_ms: u32,
+            format_seen: Option<WaveFormatEx>,
+            fail_open: Option<u32>,
+            fail_prepare: Option<(usize, u32)>,
+            fail_add_at: Option<(usize, u32)>,
+            fail_start: Option<u32>,
+            fail_reset: Option<u32>,
+            fail_unprepare: Option<(usize, u32)>,
+            fail_close: Option<u32>,
+            stop_on_frame: Option<usize>,
+            cancel_on_frame: Option<usize>,
+            stop: Arc<AtomicBool>,
+            cancel: Arc<AtomicBool>,
+            max_sleeps: usize,
+        }
+
+        impl FakeWinmm {
+            fn new(frames: Vec<Frame>) -> Self {
+                Self {
+                    frames: frames.into(),
+                    indexed_frames: None,
+                    release_wave: None,
+                    in_driver: [false; BUF_COUNT],
+                    calls: Vec::new(),
+                    submissions: 0,
+                    add_attempts: 0,
+                    frames_done: 0,
+                    elapsed: 0,
+                    frame_ms: 50,
+                    format_seen: None,
+                    fail_open: None,
+                    fail_prepare: None,
+                    fail_add_at: None,
+                    fail_start: None,
+                    fail_reset: None,
+                    fail_unprepare: None,
+                    fail_close: None,
+                    stop_on_frame: None,
+                    cancel_on_frame: None,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    max_sleeps: 10_000,
+                }
+            }
+
+            fn schedule_indexed(&mut self, index: usize, frame: Frame) {
+                let queues = self.indexed_frames.get_or_insert_with(|| {
+                    (0..BUF_COUNT).map(|_| VecDeque::new()).collect()
+                });
+                queues[index].push_back(frame);
+            }
+
+            fn schedule_wave_after(&mut self, after: usize, frames: Vec<(usize, Frame)>) {
+                self.release_wave = Some((after, frames));
+            }
+        }
+
+        impl WinmmDriver for FakeWinmm {
+            fn open(&mut self, format: &WaveFormatEx) -> std::result::Result<(), u32> {
+                self.calls.push("open".into());
+                self.format_seen = Some(*format);
+                if let Some(code) = self.fail_open {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn prepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+                self.calls.push(format!("prepare[{index}]"));
+                if let Some((fail_index, code)) = self.fail_prepare
+                    && fail_index == index
+                {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn add_buffer(&mut self, index: usize) -> std::result::Result<(), u32> {
+                self.calls.push(format!("add[{index}]"));
+                self.add_attempts += 1;
+                if let Some((at, code)) = self.fail_add_at
+                    && self.add_attempts == at
+                {
+                    return Err(code);
+                }
+                self.in_driver[index] = true;
+                self.submissions += 1;
+                Ok(())
+            }
+
+            fn start(&mut self) -> std::result::Result<(), u32> {
+                self.calls.push("start".into());
+                if let Some(code) = self.fail_start {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn reset(&mut self) -> std::result::Result<(), u32> {
+                self.calls.push("reset".into());
+                if let Some(code) = self.fail_reset {
+                    return Err(code);
+                }
+                self.in_driver = [false; BUF_COUNT];
+                Ok(())
+            }
+
+            fn unprepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+                self.calls.push(format!("unprepare[{index}]"));
+                if let Some((fail_index, code)) = self.fail_unprepare
+                    && fail_index == index
+                {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn close(&mut self) -> std::result::Result<(), u32> {
+                self.calls.push("close".into());
+                if let Some(code) = self.fail_close {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn completed(&mut self, index: usize, out: &mut [u8]) -> Option<usize> {
+                if !self.in_driver[index] {
+                    return None;
+                }
+                let frame = if let Some(queues) = self.indexed_frames.as_mut() {
+                    queues[index].pop_front()?
+                } else {
+                    self.frames.pop_front()?
+                };
+                self.in_driver[index] = false;
+                self.frames_done += 1;
+                self.elapsed += self.frame_ms;
+                if matches!(self.release_wave.as_ref(), Some((after, _)) if *after == self.frames_done)
+                {
+                    let (_, pending) = self.release_wave.take().expect("wave matched");
+                    let queues = self.indexed_frames.get_or_insert_with(|| {
+                        (0..BUF_COUNT).map(|_| VecDeque::new()).collect()
+                    });
+                    for (queued_index, pending_frame) in pending {
+                        queues[queued_index].push_back(pending_frame);
+                    }
+                }
+                let valid = frame.data.len().min(out.len());
+                out[..valid].copy_from_slice(&frame.data[..valid]);
+                if self.stop_on_frame == Some(self.frames_done) {
+                    self.stop.store(true, Ordering::SeqCst);
+                }
+                if self.cancel_on_frame == Some(self.frames_done) {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                Some(frame.reported.unwrap_or(frame.data.len()))
+            }
+
+            fn sleep(&mut self, duration: Duration) {
+                self.calls.push("sleep".into());
+                self.elapsed += duration.as_millis() as u32;
+                self.max_sleeps = self.max_sleeps.saturating_sub(1);
+                assert!(self.max_sleeps > 0, "capture loop failed to terminate");
+            }
+
+            fn elapsed_ms(&mut self) -> u32 {
+                self.elapsed
+            }
+        }
+
+        struct FakeRun {
+            result: std::result::Result<(), WinmmSessionError>,
+            stop: bool,
+            cancel: bool,
+            vad_done: bool,
+            elapsed: u32,
+            samples: Vec<i16>,
+            calls: Vec<String>,
+            submissions: usize,
+            frames_done: usize,
+            format: WaveFormatEx,
+        }
+
+        fn run_fake(
+            fake: &mut FakeWinmm,
+            vad_auto: bool,
+            vad_silence_ms: u32,
+            max_ms: u32,
+        ) -> FakeRun {
+            let stop = fake.stop.clone();
+            let cancel = fake.cancel.clone();
+            let vad_done = Arc::new(AtomicBool::new(false));
+            let level = Arc::new(AtomicU32::new(0));
+            let elapsed = Arc::new(AtomicU32::new(0));
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            let result = record_capture(
+                fake,
+                &stop,
+                &cancel,
+                &vad_done,
+                &level,
+                &elapsed,
+                &samples,
+                vad_auto,
+                vad_silence_ms,
+                max_ms,
+            );
+            let samples = std::mem::take(&mut *samples.lock().unwrap());
+            FakeRun {
+                result,
+                stop: stop.load(Ordering::SeqCst),
+                cancel: cancel.load(Ordering::SeqCst),
+                vad_done: vad_done.load(Ordering::SeqCst),
+                elapsed: elapsed.load(Ordering::SeqCst),
+                samples,
+                calls: fake.calls.clone(),
+                submissions: fake.submissions,
+                frames_done: fake.frames_done,
+                format: fake.format_seen.expect("open called"),
+            }
+        }
+
+        #[test]
+        fn wavehdr_abi_and_format_are_preserved() {
+            let format = WaveFormatEx::pcm16_mono();
+            assert_eq!(format.w_format_tag, WAVE_FORMAT_PCM);
+            assert_eq!(format.n_channels, 1);
+            assert_eq!(format.n_samples_per_sec, 16_000);
+            assert_eq!(format.n_avg_bytes_per_sec, 32_000);
+            assert_eq!(format.n_block_align, 2);
+            assert_eq!(format.w_bits_per_sample, 16);
+            assert_eq!(format.cb_size, 0);
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert_eq!(std::mem::size_of::<WaveHdr>(), 48);
+                assert_eq!(std::mem::align_of::<WaveHdr>(), 8);
+                assert_eq!(std::mem::offset_of!(WaveHdr, lp_data), 0);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_buffer_length), 8);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_bytes_recorded), 12);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_user), 16);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_flags), 24);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_loops), 28);
+                assert_eq!(std::mem::offset_of!(WaveHdr, lp_next), 32);
+                assert_eq!(std::mem::offset_of!(WaveHdr, reserved), 40);
+            }
+        }
+
+        #[test]
+        fn win_p1_15_vad_fake_driver_contract_captures_13600_samples_in_20_submissions() {
+            let mut frames = vec![Frame::pcm(1200, 800); 5];
+            frames.extend((0..12).map(|_| Frame::pcm(0, 800)));
+            let mut fake = FakeWinmm::new(frames);
+            let run = run_fake(&mut fake, true, 600, 30_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.format, WaveFormatEx::pcm16_mono());
+            assert_eq!(run.samples.len(), 13_600);
+            assert!(run.samples[..4000].iter().all(|&s| s == 1200));
+            assert!(run.samples[4000..].iter().all(|&s| s == 0));
+            assert_eq!(run.frames_done, 17);
+            assert_eq!(run.submissions, 20, "4 initial + 16 requeues, trigger buffer not requeued");
+            assert!(run.vad_done);
+            assert!(run.stop);
+            assert_eq!(run.calls.iter().filter(|c| *c == "reset").count(), 1);
+            assert_eq!(run.calls.iter().filter(|c| *c == "close").count(), 1);
+            for idx in 0..BUF_COUNT {
+                assert_eq!(
+                    run.calls.iter().filter(|c| *c == &format!("unprepare[{idx}]")).count(),
+                    1
+                );
+            }
+            let reset_pos = run.calls.iter().position(|c| c == "reset").unwrap();
+            let unprepare_first = run
+                .calls
+                .iter()
+                .position(|c| c == "unprepare[0]")
+                .unwrap();
+            let close_pos = run.calls.iter().position(|c| c == "close").unwrap();
+            assert!(reset_pos < unprepare_first && unprepare_first < close_pos);
+        }
+
+        #[test]
+        fn win_p1_15_startup_failures_report_first_error_and_clean_partial_init() {
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_open = Some(10);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInOpen", 10));
+            assert_eq!(run.calls, ["open"]);
+            assert!(run.stop);
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_prepare = Some((2, 11));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInPrepareHeader[2]", 11));
+            assert_eq!(run.submissions, 2);
+            assert_eq!(
+                run.calls,
+                [
+                    "open",
+                    "prepare[0]",
+                    "add[0]",
+                    "prepare[1]",
+                    "add[1]",
+                    "prepare[2]",
+                    "reset",
+                    "unprepare[0]",
+                    "unprepare[1]",
+                    "close"
+                ]
+            );
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_add_at = Some((2, 12));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInAddBuffer[1]", 12));
+            assert_eq!(run.submissions, 1);
+            assert!(!run.calls.contains(&"start".to_string()));
+            assert!(run.calls.contains(&"reset".to_string()));
+            assert!(run.calls.contains(&"unprepare[1]".to_string()));
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_start = Some(13);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInStart", 13));
+            assert_eq!(run.submissions, 4);
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+        }
+
+        #[test]
+        fn win_p1_15_requeue_failure_preserves_first_error_and_cleanup_failures_follow() {
+            let mut fake = FakeWinmm::new(vec![Frame::pcm(1200, 800); 6]);
+            fake.fail_add_at = Some((5, 33));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInAddBuffer[0]", 33));
+            assert_eq!(run.samples.len(), 800);
+            assert_eq!(run.frames_done, 1);
+            assert_eq!(run.submissions, 4);
+            assert!(run.calls.contains(&"reset".to_string()));
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+            assert!(run.stop);
+
+            let mut fake = FakeWinmm::new(vec![Frame::pcm(1200, 800); 6]);
+            fake.fail_add_at = Some((5, 33));
+            fake.fail_reset = Some(21);
+            fake.fail_close = Some(22);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInAddBuffer[0]", 33));
+            assert_eq!(
+                error.additional,
+                vec![failure("waveInReset", 21), failure("waveInClose", 22)]
+            );
+            assert_eq!(
+                run.calls.iter().filter(|c| c.starts_with("unprepare")).count(),
+                0,
+                "reset failure means buffers may still be owned by WinMM"
+            );
+        }
+
+        #[test]
+        fn win_p1_15_cleanup_failures_are_reported_and_unprepare_attempts_continue() {
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.stop.store(true, Ordering::SeqCst);
+            fake.fail_reset = Some(21);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInReset", 21));
+            assert_eq!(run.calls.iter().filter(|c| *c == "close").count(), 1);
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 0);
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.stop.store(true, Ordering::SeqCst);
+            fake.fail_unprepare = Some((1, 31));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInUnprepareHeader[1]", 31));
+            assert_eq!(
+                run.calls
+                    .iter()
+                    .filter(|c| c.starts_with("unprepare"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                [
+                    "unprepare[0]",
+                    "unprepare[1]",
+                    "unprepare[2]",
+                    "unprepare[3]"
+                ]
+            );
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+        }
+
+        #[test]
+        fn win_p1_15_cancel_stop_odd_lengths_max_duration_and_vad_disabled() {
+            let mut fake = FakeWinmm::new(vec![Frame::pcm(1200, 800); 6]);
+            fake.cancel_on_frame = Some(2);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples, vec![1200; 800], "canceled in-flight chunk not retained");
+            assert_eq!(run.submissions, 5, "first frame requeued, canceled frame not");
+            assert!(run.cancel);
+            assert!(run.calls.contains(&"reset".to_string()));
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+
+            let odd = Frame {
+                data: vec![0x34, 0x12, 0x7f],
+                reported: None,
+            };
+            let mut data = Vec::with_capacity(BUF_BYTES);
+            for _ in 0..(BUF_BYTES / 2) {
+                data.extend_from_slice(&4660i16.to_le_bytes());
+            }
+            let oversized = Frame {
+                data,
+                reported: Some(99_999),
+            };
+            let mut fake = FakeWinmm::new(vec![odd, oversized]);
+            fake.stop_on_frame = Some(2);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples.len(), 801);
+            assert!(run.samples.iter().all(|&sample| sample == 4660));
+
+            let mut fake = FakeWinmm::new((0..40).map(|_| Frame::pcm(1200, 800)).collect());
+            let run = run_fake(&mut fake, true, 600, 200);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples.len(), 3200);
+            assert_eq!(run.submissions, 7);
+            assert_eq!(run.elapsed, 200);
+            assert!(run.vad_done);
+            assert!(run.stop);
+
+            let mut fake = FakeWinmm::new(vec![
+                Frame::pcm(1200, 800);
+                5
+            ]
+            .into_iter()
+            .chain((0..15).map(|_| Frame::pcm(0, 800)))
+            .collect());
+            fake.stop_on_frame = Some(20);
+            let run = run_fake(&mut fake, false, 600, 30_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples.len(), 16_000);
+            assert!(!run.vad_done, "manual mode must ignore trailing silence");
+            assert!(run.stop);
+            assert_eq!(run.submissions, 23);
+        }
+
+        #[test]
+        fn win_p1_15_completed_buffers_are_consumed_in_fifo_order_across_ring_wrap() {
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.schedule_indexed(0, Frame::pcm(111, 10));
+            fake.schedule_indexed(1, Frame::pcm(222, 10));
+            fake.schedule_wave_after(
+                2,
+                vec![
+                    (2, Frame::pcm(333, 10)),
+                    (3, Frame::pcm(444, 10)),
+                    (0, Frame::pcm(555, 10)),
+                    (1, Frame::pcm(666, 10)),
+                ],
+            );
+            fake.stop_on_frame = Some(6);
+            let run = run_fake(&mut fake, false, 600, 60_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            let chunks: Vec<Vec<i16>> = run.samples.chunks_exact(10).map(|chunk| chunk.to_vec()).collect();
+            assert_eq!(chunks.len(), 6, "{:?}", run.samples);
+            for (chunk, expected) in chunks.iter().zip([111, 222, 333, 444, 555, 666]) {
+                assert!(chunk.iter().all(|&sample| sample == expected), "{chunks:?}");
+            }
+        }
+
+        #[test]
+        fn win_p1_15_no_completed_buffers_reaches_max_duration_and_releases_cleanly() {
+            let mut fake = FakeWinmm::new(vec![]);
+            let run = run_fake(&mut fake, true, 600, 48);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert!(run.samples.is_empty());
+            assert_eq!(run.submissions, 4);
+            assert_eq!(run.elapsed, 48);
+            assert!(run.vad_done);
+            assert!(run.stop);
+            assert_eq!(run.calls.iter().filter(|c| *c == "reset").count(), 1);
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+            assert_eq!(run.calls.iter().filter(|c| *c == "close").count(), 1);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod platform_capture {
     use super::*;
@@ -2120,35 +2917,12 @@ exit 1
 #[cfg(windows)]
 mod platform_capture {
     use super::*;
+    use super::winmm_capture::{
+        BUF_BYTES, BUF_COUNT, CALLBACK_NULL, WAVE_MAPPER, WaveFormatEx, WaveHdr, WHDR_DONE,
+        WinmmDriver,
+    };
+    use std::cell::UnsafeCell;
     use std::ffi::c_void;
-
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
-    const WHDR_DONE: u32 = 0x0000_0001;
-    const CALLBACK_NULL: u32 = 0;
-
-    #[repr(C)]
-    struct WaveFormatEx {
-        w_format_tag: u16,
-        n_channels: u16,
-        n_samples_per_sec: u32,
-        n_avg_bytes_per_sec: u32,
-        n_block_align: u16,
-        w_bits_per_sample: u16,
-        cb_size: u16,
-    }
-
-    #[repr(C)]
-    struct WaveHdr {
-        lp_data: *mut u8,
-        dw_buffer_length: u32,
-        dw_bytes_recorded: u32,
-        dw_user: usize,
-        dw_flags: u32,
-        dw_loops: u32,
-        lp_next: *mut WaveHdr,
-        reserved: usize,
-    }
 
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -2182,137 +2956,245 @@ mod platform_capture {
         "Windows 未检测到可用麦克风输入设备（waveInGetNumDevs = 0）。请检查系统声音输入设置，或使用 `/voice <音频路径>` 转写本地文件。".into()
     }
 
+    struct RealWinmm {
+        hwi: *mut c_void,
+        backing: Option<Vec<Box<UnsafeCell<[u8; BUF_BYTES]>>>>,
+        hdrs: Option<Vec<Box<UnsafeCell<WaveHdr>>>>,
+        hdr_size: u32,
+        opened: bool,
+        prepared: usize,
+        any_added: bool,
+        reset_ok: bool,
+        closed: bool,
+        started: Option<Instant>,
+    }
+
+    impl RealWinmm {
+        fn new() -> Self {
+            let backing: Vec<Box<UnsafeCell<[u8; BUF_BYTES]>>> = (0..BUF_COUNT)
+                .map(|_| Box::new(UnsafeCell::new([0u8; BUF_BYTES])))
+                .collect();
+            let hdrs = backing
+                .iter()
+                .map(|buffer| {
+                    Box::new(UnsafeCell::new(WaveHdr {
+                        lp_data: buffer.get().cast::<u8>(),
+                        dw_buffer_length: BUF_BYTES as u32,
+                        dw_bytes_recorded: AtomicU32::new(0),
+                        dw_user: 0,
+                        dw_flags: AtomicU32::new(0),
+                        dw_loops: 0,
+                        lp_next: std::ptr::null_mut(),
+                        reserved: 0,
+                    }))
+                })
+                .collect();
+            Self {
+                hwi: std::ptr::null_mut(),
+                backing: Some(backing),
+                hdrs: Some(hdrs),
+                hdr_size: std::mem::size_of::<WaveHdr>() as u32,
+                opened: false,
+                prepared: 0,
+                any_added: false,
+                reset_ok: false,
+                closed: false,
+                started: None,
+            }
+        }
+
+        // The driver owns the headers while buffers are queued; hand it raw pointers
+        // only after clearing completion fields through atomics, never a live &mut.
+        fn hdr_ptr(&self, index: usize) -> *mut WaveHdr {
+            self.hdrs
+                .as_ref()
+                .map(|headers| headers[index].get())
+                .unwrap_or(std::ptr::null_mut())
+        }
+    }
+
+    impl WinmmDriver for RealWinmm {
+        fn open(&mut self, format: &WaveFormatEx) -> std::result::Result<(), u32> {
+            let mut hwi: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe {
+                waveInOpen(
+                    &mut hwi,
+                    WAVE_MAPPER,
+                    format as *const WaveFormatEx,
+                    0,
+                    0,
+                    CALLBACK_NULL,
+                )
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+            if hwi.is_null() {
+                return Err(0);
+            }
+            self.hwi = hwi;
+            self.opened = true;
+            Ok(())
+        }
+
+        fn prepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+            let header = self.hdr_ptr(index);
+            let rc = unsafe { waveInPrepareHeader(self.hwi, header, self.hdr_size) };
+            if rc == 0 {
+                self.prepared += 1;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn add_buffer(&mut self, index: usize) -> std::result::Result<(), u32> {
+            let header = self.hdr_ptr(index);
+            if header.is_null() {
+                return Err(0);
+            }
+            unsafe {
+                (*header).dw_bytes_recorded.store(0, Ordering::Release);
+                let flags = (*header).dw_flags.load(Ordering::Acquire);
+                (*header).dw_flags.store(flags & !WHDR_DONE, Ordering::Release);
+            }
+            let rc = unsafe { waveInAddBuffer(self.hwi, header, self.hdr_size) };
+            if rc == 0 {
+                self.any_added = true;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn start(&mut self) -> std::result::Result<(), u32> {
+            let rc = unsafe { waveInStart(self.hwi) };
+            if rc == 0 {
+                self.started = Some(Instant::now());
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn reset(&mut self) -> std::result::Result<(), u32> {
+            let rc = unsafe { waveInReset(self.hwi) };
+            if rc == 0 {
+                self.reset_ok = true;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn unprepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+            let header = self.hdr_ptr(index);
+            let rc = unsafe { waveInUnprepareHeader(self.hwi, header, self.hdr_size) };
+            if rc == 0 {
+                self.prepared = self.prepared.saturating_sub(1);
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn close(&mut self) -> std::result::Result<(), u32> {
+            if self.hwi.is_null() {
+                self.closed = true;
+                return Ok(());
+            }
+            let rc = unsafe { waveInClose(self.hwi) };
+            if rc == 0 {
+                self.hwi = std::ptr::null_mut();
+                self.closed = true;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn completed(&mut self, index: usize, out: &mut [u8]) -> Option<usize> {
+            if self.hwi.is_null() || index >= BUF_COUNT {
+                return None;
+            }
+            let headers = self.hdrs.as_ref()?;
+            let header = headers[index].get();
+            if unsafe { (*header).dw_flags.load(Ordering::Acquire) } & WHDR_DONE == 0 {
+                return None;
+            }
+            let recorded =
+                unsafe { (*header).dw_bytes_recorded.load(Ordering::Acquire) } as usize;
+            let valid = recorded.min(BUF_BYTES).min(out.len());
+            let backing = self.backing.as_ref()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    backing[index].get().cast::<u8>(),
+                    out.as_mut_ptr(),
+                    valid,
+                );
+            }
+            Some(recorded)
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            std::thread::sleep(duration);
+        }
+
+        fn elapsed_ms(&mut self) -> u32 {
+            self.started
+                .map(|started| started.elapsed().as_millis() as u32)
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for RealWinmm {
+        fn drop(&mut self) {
+            // If WinMM never released the headers, freeing their memory could let the
+            // driver write into freed buffers. Leak the allocations deliberately.
+            let safe_to_free = !self.opened
+                || (self.closed
+                    && self.prepared == 0
+                    && (!self.any_added || self.reset_ok));
+            if !safe_to_free {
+                if let Some(headers) = self.hdrs.take() {
+                    std::mem::forget(headers);
+                }
+                if let Some(backing) = self.backing.take() {
+                    std::mem::forget(backing);
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         _backend: &str,
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         vad_done: Arc<AtomicBool>,
-            level_milli: Arc<AtomicU32>,
+        level_milli: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU32>,
         samples: Arc<Mutex<Vec<i16>>>,
         vad_auto: bool,
         vad_silence_ms: u32,
         max_ms: u32,
     ) -> Result<()> {
-        let fmt = WaveFormatEx {
-            w_format_tag: WAVE_FORMAT_PCM,
-            n_channels: CHANNELS,
-            n_samples_per_sec: SAMPLE_RATE,
-            n_avg_bytes_per_sec: SAMPLE_RATE * u32::from(CHANNELS) * 2,
-            n_block_align: CHANNELS * 2,
-            w_bits_per_sample: BITS_PER_SAMPLE,
-            cb_size: 0,
-        };
-        let mut hwi: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
-        if rc != 0 || hwi.is_null() {
-            return Err(format!(
-                "无法打开 Windows 麦克风（winmm 错误码 {rc}），请检查系统麦克风权限。"
-            )
-            .into());
-        }
-
-        // 4 rotating 50ms buffers = 800 samples = 1600 bytes each
-        const BUF_COUNT: usize = 4;
-        const BUF_BYTES: usize = 1600;
-        let mut backing: Vec<Box<[u8; BUF_BYTES]>> =
-            (0..BUF_COUNT).map(|_| Box::new([0u8; BUF_BYTES])).collect();
-        let mut hdrs: Vec<Box<WaveHdr>> = backing
-            .iter_mut()
-            .map(|b| {
-                Box::new(WaveHdr {
-                    lp_data: b.as_mut_ptr(),
-                    dw_buffer_length: BUF_BYTES as u32,
-                    dw_bytes_recorded: 0,
-                    dw_user: 0,
-                    dw_flags: 0,
-                    dw_loops: 0,
-                    lp_next: std::ptr::null_mut(),
-                    reserved: 0,
-                })
-            })
-            .collect();
-
-        let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
-        for h in &mut hdrs {
-            unsafe {
-                let _ = waveInPrepareHeader(hwi, h.as_mut(), hdr_size);
-                let _ = waveInAddBuffer(hwi, h.as_mut(), hdr_size);
-            }
-        }
-        let start_rc = unsafe { waveInStart(hwi) };
-        if start_rc != 0 {
-            unsafe {
-                let _ = waveInReset(hwi);
-                for h in &mut hdrs {
-                    let _ = waveInUnprepareHeader(hwi, h.as_mut(), hdr_size);
-                }
-                let _ = waveInClose(hwi);
-            }
-            return Err(format!("启动 Windows 麦克风失败（错误码 {start_rc}）。").into());
-        }
-
-        let started = Instant::now();
-        let mut vad = VadTracker::new(vad_auto, vad_silence_ms);
-
-        'outer: loop {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let ms = started.elapsed().as_millis() as u32;
-            elapsed_ms.store(ms, Ordering::Relaxed);
-            if ms >= max_ms {
-                vad_done.store(true, Ordering::Relaxed);
-                stop_flag.store(true, Ordering::SeqCst);
-                break;
-            }
-            let mut processed_any = false;
-            for (idx, h) in hdrs.iter_mut().enumerate() {
-                if (h.dw_flags & WHDR_DONE) != 0 {
-                    processed_any = true;
-                    let n = (h.dw_bytes_recorded as usize).min(BUF_BYTES);
-                    let raw = &backing[idx][..n];
-                    let mut chunk = Vec::with_capacity(n / 2);
-                    for pair in raw.chunks_exact(2) {
-                        chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
-                    }
-                    let (rms, trigger) = vad.push(&chunk);
-                    level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
-                    if !cancel_flag.load(Ordering::Relaxed)
-                        && let Ok(mut guard) = samples.lock()
-                    {
-                        guard.extend_from_slice(&chunk);
-                    }
-                    h.dw_bytes_recorded = 0;
-                    h.dw_flags &= !WHDR_DONE;
-                    unsafe {
-                        let _ = waveInAddBuffer(hwi, h.as_mut(), hdr_size);
-                    }
-                    if trigger {
-                        vad_done.store(true, Ordering::Relaxed);
-                        stop_flag.store(true, Ordering::SeqCst);
-                        break 'outer;
-                    }
-                }
-            }
-            if !processed_any {
-                std::thread::sleep(Duration::from_millis(12));
-            }
-        }
-
-        unsafe {
-            let _ = waveInReset(hwi);
-            for h in &mut hdrs {
-                let _ = waveInUnprepareHeader(hwi, h.as_mut(), hdr_size);
-            }
-            let _ = waveInClose(hwi);
-        }
-        Ok(())
+        let mut driver = RealWinmm::new();
+        winmm_capture::record_capture(
+            &mut driver,
+            &stop_flag,
+            &cancel_flag,
+            &vad_done,
+            &level_milli,
+            &elapsed_ms,
+            &samples,
+            vad_auto,
+            vad_silence_ms,
+            max_ms,
+        )
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     }
 }
-
-// ============================================================================
 // Stage 4 & 5: Multi-Backend Multilingual STT, Hallucination Guard & Polish
 // ============================================================================
 
@@ -2488,6 +3370,323 @@ fn runtime_archive_for_host() -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Shared launch-path planning for Sherpa's C++ entry points. On Windows the
+/// runtime's `main(argv)` receives ANSI arguments, so every model/tokens/WAV
+/// argument must be ASCII while the child working directory keeps the native
+/// Unicode path (CreateProcessW current_dir). No 8.3 short names are consulted.
+pub(crate) mod sherpa_launch {
+    use std::path::{Component, Path, PathBuf};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct SherpaLaunchPlan {
+        pub cwd: PathBuf,
+        pub relative: Vec<String>,
+    }
+
+    pub(crate) fn resolve_native_path(path: &Path) -> std::result::Result<PathBuf, String> {
+        let absolute = std::path::absolute(path)
+            .map_err(|error| format!("无法解析绝对路径 {}：{error}", path.display()))?;
+        if !cfg!(windows) {
+            return Ok(absolute);
+        }
+        let mut clean: Vec<Component<'_>> = Vec::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(clean.last(), Some(Component::Normal(_))) {
+                        clean.pop();
+                    } else if !matches!(
+                        clean.last(),
+                        Some(Component::RootDir | Component::Prefix(_))
+                    ) {
+                        clean.push(component);
+                    }
+                }
+                _ => clean.push(component),
+            }
+        }
+        let mut resolved = PathBuf::new();
+        for component in clean {
+            resolved.push(component.as_os_str());
+        }
+        Ok(resolved)
+    }
+
+    fn relative_ascii(from: &Path, to: &Path) -> Option<String> {
+        let from_components: Vec<Component<'_>> = from.components().collect();
+        let to_components: Vec<Component<'_>> = to.components().collect();
+        let mut common = 0;
+        while common < from_components.len()
+            && common < to_components.len()
+            && from_components[common] == to_components[common]
+        {
+            common += 1;
+        }
+        if common == 0 {
+            return None;
+        }
+        // Moving up from the working directory only needs `..`; the skipped
+        // directory names may be Unicode because they never enter argv.
+        for component in &from_components[common..] {
+            if !matches!(component, Component::Normal(_)) {
+                return None;
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for _ in &from_components[common..] {
+            parts.push("..".into());
+        }
+        for component in &to_components[common..] {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let text = name.to_str()?;
+            if text.is_empty() || !text.is_ascii() {
+                return None;
+            }
+            parts.push(text.to_owned());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("/"))
+        }
+    }
+
+    fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+        let first = paths.first()?;
+        let mut common: Vec<Component<'_>> = first.components().collect();
+        for path in &paths[1..] {
+            let components: Vec<Component<'_>> = path.components().collect();
+            let mut same = 0;
+            while same < common.len()
+                && same < components.len()
+                && common[same] == components[same]
+            {
+                same += 1;
+            }
+            common.truncate(same);
+        }
+        if common.is_empty() {
+            return None;
+        }
+        let mut ancestor = PathBuf::new();
+        for component in common {
+            ancestor.push(component.as_os_str());
+        }
+        Some(ancestor)
+    }
+
+    fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    pub(crate) fn plan_sherpa_launch(
+        targets: &[&Path],
+        extra_cwd_candidates: &[&Path],
+    ) -> std::result::Result<SherpaLaunchPlan, String> {
+        if targets.is_empty() {
+            return Err("原生语音引擎启动计划缺少文件参数".into());
+        }
+        let resolved = targets
+            .iter()
+            .map(|path| resolve_native_path(path))
+            .collect::<std::result::Result<Vec<PathBuf>, String>>()?;
+        let mut candidates = Vec::new();
+        for target in &resolved {
+            if let Some(parent) = target.parent() {
+                push_unique(&mut candidates, parent.to_path_buf());
+            }
+        }
+        for extra in extra_cwd_candidates {
+            push_unique(&mut candidates, resolve_native_path(extra)?);
+        }
+        if let Some(ancestor) = common_ancestor(&resolved) {
+            push_unique(&mut candidates, ancestor);
+        }
+        let mut rejected = Vec::new();
+        for candidate in candidates {
+            if !candidate.is_dir() {
+                rejected.push(format!("{}（不是目录）", candidate.display()));
+                continue;
+            }
+            let mut relative = Vec::with_capacity(resolved.len());
+            let mut ok = true;
+            for target in &resolved {
+                match relative_ascii(&candidate, target) {
+                    Some(path) => relative.push(path),
+                    None => {
+                        rejected.push(format!(
+                            "{} 相对 {} 含非 ASCII 分量或不在同一根目录",
+                            target.display(),
+                            candidate.display()
+                        ));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(SherpaLaunchPlan {
+                    cwd: candidate,
+                    relative,
+                });
+            }
+        }
+        Err(format!(
+            "无法为原生语音引擎构造纯 ASCII 相对参数路径（不依赖 8.3 短名或 ANSI 转换）：{}",
+            rejected.join("; ")
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn test_root(tag: &str) -> PathBuf {
+            let root = std::env::temp_dir().join(format!(
+                "lyon-sherpa-plan-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        }
+
+        #[test]
+        fn win_p1_16_planner_uses_unicode_cwd_and_ascii_relative_paths() {
+            let root = test_root("unicode");
+            let voice = root.join("张三 with space").join("voice");
+            let model_dir = voice.join("models").join("sensevoice-small");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            let model = model_dir.join("model.int8.onnx");
+            let tokens = model_dir.join("tokens.txt");
+            let wav = voice.join(".lyon-recording-1.wav");
+            std::fs::write(&model, b"m").unwrap();
+            std::fs::write(&tokens, b"t").unwrap();
+            std::fs::write(&wav, b"w").unwrap();
+
+            let plan = plan_sherpa_launch(&[&model, &tokens, &wav], &[]).unwrap();
+            assert!(plan.cwd.ends_with("sensevoice-small"));
+            assert!(plan.cwd.to_string_lossy().contains("张三 with space"));
+            assert_eq!(
+                plan.relative,
+                [
+                    "model.int8.onnx".to_owned(),
+                    "tokens.txt".to_owned(),
+                    "../../.lyon-recording-1.wav".to_owned()
+                ]
+            );
+            assert!(plan.relative.iter().all(|arg| arg.is_ascii()));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn win_p1_16_planner_fails_explicitly_when_both_roots_need_non_ascii_names() {
+            let root = test_root("nonascii");
+            let model_dir = root.join("模型目录");
+            let wav_dir = root.join("临时目录");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::create_dir_all(&wav_dir).unwrap();
+            let model = model_dir.join("model.int8.onnx");
+            let wav = wav_dir.join("record.wav");
+            std::fs::write(&model, b"m").unwrap();
+            std::fs::write(&wav, b"w").unwrap();
+
+            let error = plan_sherpa_launch(&[&model, &wav], &[]).unwrap_err();
+            assert!(error.contains("ASCII"), "{error}");
+            assert!(error.contains("8.3"), "{error}");
+            assert!(error.contains("ANSI"), "{error}");
+
+            // A writable private directory inside the model dir would still work:
+            // moving up out of a Unicode cwd only needs `..`.
+            let local_wav = root.join("临时目录").join("记录.wav");
+            assert!(plan_sherpa_launch(&[&model, &local_wav], &[]).is_err());
+            let inside = model_dir.join("record.wav");
+            std::fs::write(&inside, b"w").unwrap();
+            let plan = plan_sherpa_launch(&[&model, &inside], &[]).unwrap();
+            assert_eq!(plan.cwd, model_dir);
+            assert_eq!(plan.relative, ["model.int8.onnx", "record.wav"]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn win_p1_16_relative_paths_resolve_before_planning() {
+            let root = test_root("relative");
+            let model_dir = root.join("models").join("sensevoice-small");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            let model = model_dir.join("model.onnx");
+            let tokens = model_dir.join("tokens.txt");
+            std::fs::write(&model, b"m").unwrap();
+            std::fs::write(&tokens, b"t").unwrap();
+
+            let resolved = resolve_native_path(Path::new("some/../relative/model.onnx")).unwrap();
+            assert!(resolved.is_absolute());
+            #[cfg(windows)]
+            assert_eq!(
+                resolved,
+                std::env::current_dir().unwrap().join("relative/model.onnx")
+            );
+            #[cfg(not(windows))]
+            assert_eq!(
+                resolved,
+                std::path::absolute(Path::new("some/../relative/model.onnx")).unwrap()
+            );
+
+            #[cfg(windows)]
+            {
+                let cwd = std::env::current_dir().unwrap();
+                let depth = cwd
+                    .components()
+                    .filter(|component| matches!(component, Component::Normal(_)))
+                    .count();
+                let mut relative = PathBuf::new();
+                for _ in 0..depth {
+                    relative.push("..");
+                }
+                let absolute_model = std::path::absolute(&model).unwrap();
+                let stripped = absolute_model.strip_prefix("/").unwrap();
+                relative.push(stripped);
+                let plan = plan_sherpa_launch(&[&relative, &tokens], &[]).unwrap();
+                assert_eq!(plan.cwd, model_dir);
+                assert_eq!(plan.relative, ["model.onnx", "tokens.txt"]);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn win_p1_16_unix_resolve_preserves_symlink_parent_component() {
+            let root = test_root("symlink");
+            let actual = root.join("actual");
+            let selected = root.join("selected");
+            std::fs::create_dir_all(actual.join("deep")).unwrap();
+            std::fs::create_dir_all(&selected).unwrap();
+            let validated = actual.join("model.onnx");
+            let shadow = selected.join("model.onnx");
+            std::fs::write(&validated, b"validated-model").unwrap();
+            std::fs::write(&shadow, b"shadow-model").unwrap();
+            std::os::unix::fs::symlink(actual.join("deep"), selected.join("link")).unwrap();
+
+            let path = selected.join("link").join("..").join("model.onnx");
+            let resolved = resolve_native_path(&path).unwrap();
+            assert!(resolved.is_absolute());
+            assert_eq!(resolved, std::path::absolute(&path).unwrap());
+            assert!(
+                resolved.to_string_lossy().contains("link/.."),
+                "lexical parent collapse would bypass the symlink: {}",
+                resolved.display()
+            );
+            assert_ne!(resolved, shadow, "the shadow model must not be selected");
+            assert_eq!(std::fs::read(&resolved).unwrap(), b"validated-model");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
+
 pub fn sherpa_bin_path() -> Option<(PathBuf, PathBuf)> {
     sherpa_bin_in(&voice_data_dir_checked().ok()?.join("runtime"))
 }
@@ -2574,30 +3773,39 @@ fn runtime_dir_in_for(base: &Path, host: Host) -> Option<PathBuf> {
 /// loader needs from that host's release layout, a non-empty file where the
 /// loader looks (in `bin`, the executable's directory, or in `lib`, which the
 /// launcher puts on `PATH`): a stub, a half-unpacked archive or another
-/// platform's libraries is not installed.
+/// platform's libraries is not installed. `bin` and `lib` themselves must be
+/// real directories: a linked one is never followed, whatever it points at.
 fn runtime_complete_for(dir: &Path, host: Host) -> bool {
-    if !nonempty_file(&dir.join("bin").join(host.exe())) {
+    if !is_real_directory(dir) {
+        return false;
+    }
+    let bin = dir.join("bin");
+    let lib = dir.join("lib");
+    if !is_real_directory(&bin) || !nonempty_file(&bin.join(host.exe())) {
         return false;
     }
     if host == Host::Windows {
         // The loader takes bin/onnxruntime.dll from the executable's own directory
         // before anything on PATH, so a copy that is present but empty shadows a
         // valid lib/onnxruntime.dll: lib is only accepted when bin has no copy.
-        let beside = dir.join("bin").join("onnxruntime.dll");
+        let beside = bin.join("onnxruntime.dll");
         return if std::fs::symlink_metadata(&beside).is_ok() {
             nonempty_file(&beside)
         } else {
-            nonempty_file(&dir.join("lib").join("onnxruntime.dll"))
+            is_real_directory(&lib) && nonempty_file(&lib.join("onnxruntime.dll"))
         };
     }
-    [dir.join("bin"), dir.join("lib")]
+    [bin, lib]
         .iter()
-        .any(|place| host.has_dependencies(place))
+        .any(|place| is_real_directory(place) && host.has_dependencies(place))
 }
 
-/// `path` is a file with bytes in it.
+/// `path` is itself a regular file with bytes in it. The link is never followed:
+/// a symbolic link — even one pointing at a real file — is not a payload file.
 fn nonempty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file() && meta.len() > 0
+    })
 }
 
 /// Whether `dir` directly holds a non-empty file whose lower-case name passes `wanted`.
@@ -2611,8 +3819,10 @@ fn nonempty_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> bool {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             wanted(&name)
                 && entry
+                    // The link is never followed: only the entry itself counts.
                     .metadata()
                     .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+                && std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.file_type().is_file())
         })
 }
 
@@ -2623,7 +3833,7 @@ pub fn native_model_dir(id: &str) -> Option<PathBuf> {
         models_root.join(spec.id),
         models_root.join(spec.extracted_dir),
     ] {
-        if cand.is_dir() && has_native_model_files(&cand, spec.kind) {
+        if is_real_directory(&cand) && has_native_model_files(&cand, spec.kind) {
             return Some(cand);
         }
     }
@@ -2685,6 +3895,9 @@ pub(crate) fn whisper_model_files(dir: &Path) -> Option<(PathBuf, PathBuf, PathB
 /// non-empty selectors inference uses: a SenseVoice model and its tokens, or a
 /// Whisper encoder, decoder and tokens.
 fn has_native_model_files(dir: &Path, kind: &str) -> bool {
+    if !is_real_directory(dir) {
+        return false;
+    }
     if kind == "sensevoice" {
         sense_voice_model_file(dir).is_some() && sense_voice_tokens_file(dir).is_some()
     } else {
@@ -2702,7 +3915,14 @@ fn model_dir_in(unpacked: &Path, spec: &NativeModelSpec) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|dir| dir.is_dir() && has_native_model_files(dir, spec.kind))
+        .find(|dir| is_real_directory(dir) && has_native_model_files(dir, spec.kind))
+}
+
+/// Whether `path` is a directory and not a link to one: the payload directories
+/// are unpacked by [`unpack`], which never creates links, so a link here is an
+/// archive trying to have its contents recognised somewhere else.
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
 /// The one native model Lyon uses, whatever a legacy config or language says.
@@ -2728,6 +3948,12 @@ const TOTAL: Duration = Duration::from_secs(600);
 const UNPACK: Duration = Duration::from_secs(300);
 /// Above every published archive: a source that sends more is not sending the archive.
 const ARCHIVE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+/// Above every published archive once expanded: a stream that keeps expanding
+/// past this is a decompression bomb, not a payload.
+const UNPACKED_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+/// A real release has a few hundred entries below a modest path depth.
+const MAX_MEMBER_COUNT: usize = 20_000;
+const MAX_MEMBER_PATH_LEN: usize = 4096;
 /// The time zones of mainland China.
 const MAINLAND_ZONES: &[&str] = &[
     "Asia/Shanghai",
@@ -2744,6 +3970,8 @@ struct Limits {
     stall: Duration,
     total: Duration,
     unpack: Duration,
+    unpacked_limit: u64,
+    member_limit: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -2751,6 +3979,8 @@ const LIMITS: Limits = Limits {
     stall: STALL,
     total: TOTAL,
     unpack: UNPACK,
+    unpacked_limit: UNPACKED_LIMIT,
+    member_limit: MAX_MEMBER_COUNT,
 };
 
 /// Where the user seems to be, which decides whether Gitee or GitHub is tried first.
@@ -3255,18 +4485,29 @@ fn redact(text: &str) -> String {
     out
 }
 
-/// A directory below `parent` that is removed when the guard is dropped.
+/// A directory below `parent` that is removed when the guard is dropped. It is
+/// created exclusively — `create_dir`, never `create_dir_all`, so an object that
+/// already stands at the chosen name is never accepted and nothing below an
+/// existing one is written into — under an unpredictable name, with mode 0700
+/// so nothing outside this process can read the payload while it is unpacked.
 struct Staging(PathBuf);
 
 impl Staging {
-    fn new(parent: &Path, what: &str) -> Staging {
-        let path = parent.join(format!(
-            ".lyon-voice-{what}-{}-{}",
-            std::process::id(),
-            crate::platform::serial()
-        ));
-        let _ = std::fs::create_dir_all(&path);
-        Staging(path)
+    /// Makes a new staging directory below `parent`. `parent` must exist: a
+    /// missing parent is an error, not something to create on the user's behalf.
+    fn create(parent: &Path, what: &str) -> std::io::Result<Staging> {
+        for _ in 0..8 {
+            let random = crate::voice_daemon::random_bytes::<16>()
+                .ok_or_else(|| std::io::Error::other("OS random source unavailable"))?;
+            let name = format!(".lyon-voice-{what}-{}", hex(&random));
+            let path = parent.join(name);
+            match private_create_dir(&path) {
+                Ok(()) => return Ok(Staging(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::other("could not make a fresh staging directory"))
     }
 
     fn path(&self) -> &Path {
@@ -3276,7 +4517,54 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = remove_path(&self.0);
+    }
+}
+
+/// Signals a blocking extraction worker to stop when the future awaiting it is
+/// dropped, so cancellation is cooperative and the worker cannot publish later.
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Lower-case hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Makes `path` as a directory only this user can enter (0700 on Unix). It must
+/// not exist: an existing object is `AlreadyExists`, never replaced.
+fn private_create_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
     }
 }
 
@@ -3334,7 +4622,7 @@ async fn fetch_gitee_within(
     dest: &Path,
     limits: Limits,
 ) -> Attempt<()> {
-    let staging = Staging::new(parent, "gitee");
+    let staging = Staging::create(parent, "gitee").map_err(|e| format!("无法创建临时目录：{e}"))?;
     let stderr = staging.path().join("clone.stderr");
     let mut command = tokio::process::Command::new("git");
     command
@@ -3490,9 +4778,426 @@ fn check_sum(sums: &Path, archive: &str, digest: impl std::fmt::LowerHex) -> Att
     }
 }
 
-/// Unpacks the tar.bz2 at `archive` into the empty `into` with the system tar,
-/// cut off after `limits.unpack`. Bytes that are not a bzip2 stream are refused first.
-async fn unpack(archive: &Path, into: &Path, limits: Limits) -> Attempt<()> {
+/// How a failed decompression or extraction step is reported to the user.
+fn unpack_error(error: impl std::fmt::Display) -> String {
+    format!("解压原生语音包失败：{error}")
+}
+
+/// Fails once the extraction deadline has passed; checked between members and
+/// between chunks so a decompression bomb cannot run without bound.
+fn check_unpack_deadline(deadline: Instant) -> Attempt<()> {
+    if Instant::now() >= deadline {
+        Err("解压超时".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn check_unpack_cancel(cancel: &AtomicBool) -> Attempt<()> {
+    if cancel.load(Ordering::SeqCst) {
+        Err("安装已取消".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// The bzip2 stream itself is guarded: every read enforces cancellation, the
+/// unpack deadline (including while tar skips over member data), and the
+/// expanded-byte bound. A tar terminator alone never ends the check: both
+/// passes drain the decoder through its verified EOF so the bzip2 footer and
+/// final checksum are validated.
+struct CheckedReader {
+    inner: bzip2::read::BzDecoder<BufReader<std::fs::File>>,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    total: u64,
+    limit: u64,
+}
+
+impl CheckedReader {
+    fn new(file: std::fs::File, limits: Limits, deadline: Instant, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: bzip2::read::BzDecoder::new(BufReader::new(file)),
+            deadline,
+            cancel,
+            total: 0,
+            limit: limits.unpacked_limit,
+        }
+    }
+
+    fn check_bounds(&self) -> std::io::Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "安装已取消",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "解压超时",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for CheckedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check_bounds()?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.total);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "解压后体积超出上限",
+                )),
+            };
+        }
+        let cap = remaining.min(buf.len() as u64) as usize;
+        let read = self.inner.read(&mut buf[..cap])?;
+        self.total += read as u64;
+        Ok(read)
+    }
+}
+
+/// One in-process bzip2/tar stream over `archive`.
+type TarStream = tar::Archive<CheckedReader>;
+type TarMember<'a> = tar::Entry<'a, CheckedReader>;
+
+fn open_tar(
+    archive: &Path,
+    limits: Limits,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+) -> Attempt<TarStream> {
+    let file = std::fs::File::open(archive).map_err(|e| format!("无法读取下载的文件：{e}"))?;
+    Ok(tar::Archive::new(CheckedReader::new(
+        file, limits, deadline, cancel,
+    )))
+}
+
+/// Consumes the rest of the decompressed stream through EOF so bzip2 validates
+/// its footer and checksum instead of stopping at tar's archive terminator.
+fn drain_tar(stream: TarStream) -> Attempt<()> {
+    let mut reader = stream.into_inner();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        if reader.read(&mut buffer).map_err(unpack_error)? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+const MAX_MEMBER_META_LEN: usize = MAX_MEMBER_PATH_LEN + 1024;
+
+#[derive(Default)]
+struct PendingMeta {
+    long_name: Option<String>,
+    long_link: bool,
+    pax_path: Option<String>,
+    pax_size: Option<u64>,
+    pax_seen: bool,
+}
+
+impl PendingMeta {
+    fn has_any(&self) -> bool {
+        self.long_name.is_some()
+            || self.long_link
+            || self.pax_path.is_some()
+            || self.pax_size.is_some()
+            || self.pax_seen
+    }
+}
+
+fn read_extension_data(mut entry: TarMember<'_>) -> Attempt<Vec<u8>> {
+    let size = entry.header().size().unwrap_or(0);
+    if size > MAX_MEMBER_META_LEN as u64 {
+        return Err("压缩包元数据过大：已拒绝解压".to_owned());
+    }
+    let mut data = vec![0u8; size as usize];
+    if !data.is_empty() {
+        entry.read_exact(&mut data).map_err(unpack_error)?;
+    }
+    Ok(data)
+}
+
+fn parse_pending_pax(data: &[u8], pending: &mut PendingMeta) -> Attempt<()> {
+    let mut saw_path = false;
+    for field in tar::PaxExtensions::new(data) {
+        let field = field.map_err(unpack_error)?;
+        match field.key_bytes() {
+            b"path" => {
+                if saw_path {
+                    return Err("压缩包路径元数据重复：已拒绝解压".to_owned());
+                }
+                saw_path = true;
+                let value = std::str::from_utf8(field.value_bytes())
+                    .map_err(|_| "压缩包里的路径不受信任（非 UTF-8）：已拒绝解压".to_owned())?;
+                pending.pax_path = Some(value.to_owned());
+            }
+            b"size" => {
+                let value = std::str::from_utf8(field.value_bytes())
+                    .ok()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .ok_or_else(|| "压缩包大小元数据无效：已拒绝解压".to_owned())?;
+                if pending.pax_size.is_some() {
+                    return Err("压缩包大小元数据重复：已拒绝解压".to_owned());
+                }
+                pending.pax_size = Some(value);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Yields the next real member, consuming GNU/PAX metadata headers with a
+/// bounded allocation so tar cannot reserve an attacker-declared extension size.
+fn next_member<'a>(
+    entries: &mut tar::Entries<'a, CheckedReader>,
+    pending: &mut PendingMeta,
+    limits: Limits,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    raw_count: &mut usize,
+) -> Attempt<Option<(TarMember<'a>, PathBuf, bool)>> {
+    loop {
+        let Some(entry) = entries.next() else {
+            if pending.has_any() {
+                return Err("压缩包元数据后没有成员：已拒绝解压".to_owned());
+            }
+            return Ok(None);
+        };
+        check_unpack_cancel(cancel)?;
+        check_unpack_deadline(deadline)?;
+        *raw_count += 1;
+        if *raw_count > limits.member_limit {
+            return Err("压缩包条目过多：已拒绝解压".to_owned());
+        }
+        let entry = entry.map_err(unpack_error)?;
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::GNULongName {
+            if pending.long_name.is_some() {
+                return Err("压缩包路径元数据重复：已拒绝解压".to_owned());
+            }
+            let data = read_extension_data(entry)?;
+            let data = data.strip_suffix(b"\0").unwrap_or(&data);
+            let name = std::str::from_utf8(data)
+                .map_err(|_| "压缩包里的路径不受信任（非 UTF-8）：已拒绝解压".to_owned())?;
+            pending.long_name = Some(name.to_owned());
+            continue;
+        }
+        if kind == tar::EntryType::GNULongLink {
+            if pending.long_link {
+                return Err("压缩包链接元数据重复：已拒绝解压".to_owned());
+            }
+            read_extension_data(entry)?;
+            pending.long_link = true;
+            continue;
+        }
+        if kind == tar::EntryType::XHeader {
+            if pending.pax_seen {
+                return Err("压缩包元数据重复：已拒绝解压".to_owned());
+            }
+            let data = read_extension_data(entry)?;
+            parse_pending_pax(&data, pending)?;
+            pending.pax_seen = true;
+            continue;
+        }
+        if let Some(pax_size) = pending.pax_size.take() {
+            if pax_size != entry.header().size().unwrap_or(0) {
+                return Err("压缩包大小元数据不一致：已拒绝解压".to_owned());
+            }
+        }
+        let name_override = pending.long_name.take().or_else(|| pending.pax_path.take());
+        pending.long_link = false;
+        pending.pax_seen = false;
+        let (path, is_dir) = member_of(&entry, name_override.as_deref())?;
+        return Ok(Some((entry, path, is_dir)));
+    }
+}
+
+/// The member's path and whether it is a directory, refused when it is a link,
+/// a special entry, or a name that could leave the unpack directory. Only
+/// regular files and directories are ever accepted.
+fn member_of(entry: &TarMember<'_>, override_name: Option<&str>) -> Attempt<(PathBuf, bool)> {
+    let is_dir = match entry.header().entry_type() {
+        tar::EntryType::Regular => false,
+        tar::EntryType::Directory => true,
+        tar::EntryType::Symlink => return Err("压缩包里有符号链接：已拒绝解压".to_owned()),
+        tar::EntryType::Link => return Err("压缩包里有硬链接：已拒绝解压".to_owned()),
+        _ => return Err("压缩包条目类型不受支持：已拒绝解压".to_owned()),
+    };
+    let raw = entry.path_bytes();
+    if raw.len() > MAX_MEMBER_PATH_LEN {
+        return Err("压缩包里的路径过长：已拒绝解压".to_owned());
+    }
+    let fallback = std::str::from_utf8(&raw)
+        .map_err(|_| "压缩包里的路径不受信任（非 UTF-8）：已拒绝解压".to_owned())?;
+    let name = override_name.unwrap_or(fallback);
+    if name.len() > MAX_MEMBER_PATH_LEN {
+        return Err("压缩包里的路径过长：已拒绝解压".to_owned());
+    }
+    let name = if is_dir { name.strip_suffix('/').unwrap_or(name) } else { name };
+    check_member_name(name)?;
+    Ok((PathBuf::from(name), is_dir))
+}
+
+/// The listing pass: decodes the whole stream without writing a byte, refusing
+/// an archive with any link, special entry or untrusted member name.
+fn list_members(mut stream: TarStream, limits: Limits, deadline: Instant, cancel: &AtomicBool) -> Attempt<Vec<PathBuf>> {
+    let mut members = Vec::new();
+    {
+        let mut entries = stream.entries().map_err(unpack_error)?.raw(true);
+        let mut pending = PendingMeta::default();
+        let mut raw_count = 0usize;
+        while let Some((_, path, _)) = next_member(
+            &mut entries,
+            &mut pending,
+            limits,
+            deadline,
+            cancel,
+            &mut raw_count,
+        )? {
+            if members.len() >= limits.member_limit {
+                return Err("压缩包条目过多：已拒绝解压".to_owned());
+            }
+            members.push(path);
+        }
+    }
+    drain_tar(stream)?;
+    Ok(members)
+}
+
+/// The extraction pass: writes regular files and directories only, never
+/// creating or following a link, keeping execute bits where the archive had
+/// them and failing on a truncated entry or a name that already exists.
+#[cfg(test)]
+static TEST_CANCEL_MEMBER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_CANCEL_MEMBER_HIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn extract_members(
+    mut stream: TarStream,
+    into: &Path,
+    limits: Limits,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Attempt<()> {
+    let mut total = 0u64;
+    {
+        let mut entries = stream.entries().map_err(unpack_error)?.raw(true);
+        let mut pending = PendingMeta::default();
+        let mut raw_count = 0usize;
+        while let Some((mut entry, path, is_dir)) = next_member(
+            &mut entries,
+            &mut pending,
+            limits,
+            deadline,
+            cancel,
+            &mut raw_count,
+        )? {
+        let dest = into.join(&path);
+        if is_dir {
+            if path != Path::new(".") {
+                std::fs::create_dir_all(&dest).map_err(unpack_error)?;
+            }
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(unpack_error)?;
+        }
+        let mode = entry.header().mode().unwrap_or(0o644);
+        let size = entry.header().size().unwrap_or(0);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(unpack_error)?;
+        let mut written = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            check_unpack_cancel(cancel)?;
+            check_unpack_deadline(deadline)?;
+            let read = entry.read(&mut buffer).map_err(unpack_error)?;
+            if read == 0 {
+                break;
+            }
+            written += read as u64;
+            total += read as u64;
+            if total > limits.unpacked_limit {
+                return Err("解压原生语音包失败：解压后体积超出上限".to_owned());
+            }
+            file.write_all(&buffer[..read]).map_err(unpack_error)?;
+        }
+        if written != size {
+            return Err("解压原生语音包失败：压缩包数据不完整".to_owned());
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(perm)).map_err(unpack_error)?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        #[cfg(test)]
+        {
+            let configured = TEST_CANCEL_MEMBER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if configured.is_some_and(|marker| path == Path::new(&marker)) {
+                TEST_CANCEL_MEMBER_HIT.store(true, Ordering::SeqCst);
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        }
+    }
+    drain_tar(stream)?;
+    Ok(())
+}
+
+/// A member name that stays inside the unpack directory: relative, without a
+/// `..` component, without control characters, and without a Windows drive or
+/// UNC prefix, whichever platform unpacks it.
+fn check_member_name(name: &str) -> Attempt<()> {
+    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
+        return Err(format!("压缩包里的路径不受信任（{name}）：已拒绝解压"));
+    }
+    if name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+        || name.split('/').any(|part| part.is_empty() && name != part || part == "..")
+    {
+        return Err(format!("压缩包里的路径不受信任（{name}）：已拒绝解压"));
+    }
+    Ok(())
+}
+
+/// Unpacks the tar.bz2 at `archive` into the empty `into` entirely in process:
+/// a streaming `bzip2::read::BzDecoder` feeds `tar::Archive`, so the system
+/// `tar` — absent from Windows, or Git Bash's ahead of it on PATH — cannot
+/// change what is extracted. Bytes that are not a bzip2 stream are refused
+/// first. The stream is read twice: a listing pass that validates every member
+/// name and type before anything is written, then an extraction pass. Links of
+/// either kind and special entries are refused. Both passes run on a blocking
+/// worker that owns the staging directory and polls a cancellation signal;
+/// the caller checks the same signal before publishing and drops the future's
+/// guard to stop a detached worker, whose staging directory is removed when it
+/// exits. After extraction the directory is walked without following links,
+/// and anything that is not a plain file or a directory — or a listed member
+/// that is missing — fails the attempt.
+fn unpack(archive: &Path, into: &Path, limits: Limits, cancel: &Arc<AtomicBool>) -> Attempt<()> {
+    check_unpack_cancel(cancel)?;
     let mut head = [0u8; 3];
     let mut file = std::fs::File::open(archive).map_err(|e| format!("无法读取下载的文件：{e}"))?;
     file.read_exact(&mut head)
@@ -3500,20 +5205,65 @@ async fn unpack(archive: &Path, into: &Path, limits: Limits) -> Attempt<()> {
     if &head != b"BZh" {
         return Err("收到的不是 tar.bz2 文件（可能是错误页）".to_owned());
     }
-    let stderr = archive.with_extension("tar.stderr");
-    let mut command = tokio::process::Command::new("tar");
-    command.arg("-xjf").arg(archive).arg("-C").arg(into);
-    let status = run_bounded(
-        &mut command,
-        &stderr,
-        limits.unpack,
-        "解压原生语音包失败（需要系统 tar）",
-    )
-    .await
-    .map_err(|reason| format!("解压原生语音包失败：{reason}"))?;
-    if !status.success() {
-        let said = last_stderr(&stderr).unwrap_or_else(|| "没有输出".to_owned());
-        return Err(format!("解压原生语音包失败：{said}"));
+    let deadline = Instant::now() + limits.unpack;
+    let listing = open_tar(archive, limits, deadline, cancel.clone())?;
+    let members = list_members(listing, limits, deadline, cancel)?;
+    check_unpack_cancel(cancel)?;
+    let extraction = open_tar(archive, limits, deadline, cancel.clone())?;
+    extract_members(extraction, into, limits, deadline, cancel)?;
+    check_unpack_cancel(cancel)?;
+    verify_unpacked(into, &members)?;
+    Ok(())
+}
+
+/// Unpacks an offline voice tar.bz2 with the same native decoder the Rust
+/// installer uses, for `install.ps1` to call through a hidden CLI flag instead
+/// of an external `tar`. `into` must be an empty directory.
+pub fn unpack_voice_archive(archive: &Path, into: &Path) -> Result<()> {
+    std::fs::create_dir_all(into)?;
+    if std::fs::read_dir(into)?.next().is_some() {
+        return Err("解压目标目录必须是空目录".into());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    unpack(archive, into, LIMITS, &cancel).map_err(|error| error.into())
+}
+
+/// Walks `root` without following links: every entry is a plain file or a
+/// directory, nothing is a link of either kind, and every `member` of the
+/// listing stands below `root` as what tar said it is.
+fn verify_unpacked(root: &Path, members: &[PathBuf]) -> Attempt<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("无法检查解压结果：{e}"))? {
+            let entry = entry.map_err(|e| format!("无法检查解压结果：{e}"))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("无法检查解压结果：{e}"))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                return Err(format!("解压结果里有符号链接（{}）：已拒绝安装", path.display()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{FileTypeExt, MetadataExt};
+                if kind.is_symlink_dir() || meta.file_attributes() & 0x0400 != 0 {
+                    return Err(format!("解压结果里有链接（{}）：已拒绝安装", path.display()));
+                }
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if !meta.is_file() {
+                return Err(format!("解压结果里有不支持的文件类型（{}）：已拒绝安装", path.display()));
+            }
+        }
+    }
+    for member in members {
+        let path = root.join(member);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return Err(format!("解压结果缺少 {}：已拒绝安装", member.display()));
+        };
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(format!("解压结果里的 {} 不是普通文件：已拒绝安装", member.display()));
+        }
     }
     Ok(())
 }
@@ -3534,72 +5284,6 @@ async fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
-}
-
-/// The same for a guard being dropped, which cannot wait on the runtime.
-fn rename_retry_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last = None;
-    for attempt in 0..RENAME_TRIES {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) => last = Some(error),
-        }
-        if attempt + 1 < RENAME_TRIES {
-            std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
-}
-
-/// What stood at a publication target — a directory, a regular file or a
-/// symlink — moved out of the way. It goes back where it was when the guard is
-/// dropped unless the publication committed, so a publication that fails or is
-/// cancelled while retrying leaves neither the target missing nor the old
-/// target under an `.unusable` name.
-struct Aside {
-    target: PathBuf,
-    path: PathBuf,
-    moved: bool,
-}
-
-impl Aside {
-    /// A new sibling name for the old target, on the same filesystem.
-    fn name_for(target: &Path) -> PathBuf {
-        target.with_extension(format!(
-            "unusable-{}-{}",
-            std::process::id(),
-            crate::platform::serial()
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The old target has been moved to [`Aside::path`]; from here on it must
-    /// be put back or deleted with [`Aside::commit`].
-    fn moved(&mut self) {
-        self.moved = true;
-    }
-
-    /// Puts the old target back where it was.
-    fn restore(&mut self) -> std::io::Result<()> {
-        if !self.moved {
-            return Ok(());
-        }
-        rename_retry_blocking(&self.path, &self.target)?;
-        self.moved = false;
-        Ok(())
-    }
-
-    /// Deletes the old target — regular file, symlink or directory — now that
-    /// the new one is in place. A symlink is removed itself, never followed.
-    fn commit(&mut self) {
-        if self.moved {
-            let _ = remove_path(&self.path);
-            self.moved = false;
-        }
-    }
 }
 
 /// Whether anything stands at `path` — a directory, a regular file or a link,
@@ -3693,45 +5377,46 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-impl Drop for Aside {
-    fn drop(&mut self) {
-        if self.moved {
-            let _ = self.restore();
-        }
+/// Moves `from` onto `to`. When something already stands at `to`, the two names
+/// are exchanged in one step with `renameat2(RENAME_EXCHANGE)`, so the target is
+/// never missing and never holds a half-published tree; the old tree then stands
+/// at `from` and is deleted. Without the exchange there is no way to publish
+/// atomically over an existing target, so the publication fails with the target
+/// untouched rather than moving it aside.
+async fn replace_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !destination_present(to)? {
+        return rename_retry(from, to).await;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd"))]
+    {
+        exchange_paths(from, to)?;
+        // `from` now holds the old tree; its removal is not what makes the
+        // publication visible, so a failure here is only reported.
+        return remove_path(from).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd")))]
+    {
+        let _ = from;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot atomically replace an existing target on this platform",
+        ))
     }
 }
 
-/// Moves `from` onto `to`. What already stands at `to` — a directory, a regular
-/// file or a symlink — is moved aside first; if the move fails or the task is
-/// cancelled before the new directory is in place, the guard puts the old one
-/// back, and once it is in place the old one is deleted, so no `.unusable` name
-/// stays behind either way. The caller only installs what it found unusable.
-async fn replace_directory(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut old = None;
-    if destination_present(to)? {
-        let mut aside = Aside {
-            target: to.to_path_buf(),
-            path: Aside::name_for(to),
-            moved: false,
-        };
-        rename_retry(to, aside.path()).await?;
-        aside.moved();
-        old = Some(aside);
-    }
-    match rename_retry(from, to).await {
-        Ok(()) => {
-            if let Some(old) = &mut old {
-                old.commit();
-            }
-            Ok(())
-        }
-        Err(error) => {
-            if let Some(old) = &mut old {
-                let _ = old.restore();
-            }
-            Err(error)
-        }
-    }
+/// Swaps the two names in one step with `renameat2(RENAME_EXCHANGE)`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd"))]
+fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        a,
+        rustix::fs::CWD,
+        b,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(std::io::Error::from)
 }
 
 /// Fetches, unpacks and installs one source's archive into a staging directory
@@ -3743,7 +5428,8 @@ async fn try_source(
     fetcher: &dyn Fetcher,
     limits: Limits,
 ) -> Attempt<PathBuf> {
-    let staging = Staging::new(&plan.root, "staging");
+    let staging = Staging::create(&plan.root, "staging")
+        .map_err(|e| format!("无法创建临时目录（{}）：{e}", plan.root.display()))?;
     let archive = staging.path().join("download.tar.bz2");
     fetcher.fetch(source, &plan.archive, &archive).await?;
     if let Some(pinned) = &plan.sha256 {
@@ -3755,18 +5441,35 @@ async fn try_source(
         }
     }
     let unpacked = staging.path().join("unpacked");
-    std::fs::create_dir_all(&unpacked).map_err(|e| format!("无法创建临时目录：{e}"))?;
-    unpack(&archive, &unpacked, limits).await?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = CancelOnDrop::new(cancel.clone());
+    let worker_staging = staging;
+    let worker_archive = archive;
+    let worker_unpacked = unpacked.clone();
+    let worker_cancel = cancel.clone();
+    let (_staging, unpacked, result) = tokio::task::spawn_blocking(move || {
+        let result = std::fs::create_dir(&worker_unpacked)
+            .map_err(|e| format!("无法创建临时目录：{e}"))
+            .and_then(|_| unpack(&worker_archive, &worker_unpacked, limits, &worker_cancel));
+        (worker_staging, worker_unpacked, result)
+    })
+    .await
+    .map_err(|e| format!("解压任务异常：{e}"))?;
+    result?;
+    check_unpack_cancel(&cancel)?;
     let found = plan
         .payload
         .recognize(&unpacked)
         .ok_or_else(|| format!("包里没有完整的 {}（文件缺失或为空）", plan.payload.noun()))?;
+    check_unpack_cancel(&cancel)?;
     let name = plan
         .payload
         .install_as(&found)
         .filter(|name| !name.is_empty())
         .ok_or("包里的目录没有名字")?;
     let target = plan.root.join(&name);
+    check_unpack_cancel(&cancel)?;
+    guard.disarm();
     replace_directory(&found, &target)
         .await
         .map_err(|e| format!("无法安装到 {}：{e}", target.display()))?;
@@ -4021,16 +5724,31 @@ pub fn cleanup_legacy_voice_assets_once() {
     });
 }
 
+pub(crate) fn download_client() -> Result<reqwest::Client> {
+    Ok(crate::platform::with_system_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(CONNECT)
+            .user_agent("Lyon-Voice/0.38.4"),
+    )
+    .build()?)
+}
+
+pub(crate) fn transcription_client(active_model: Option<&Model>) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    let builder = match active_model {
+        Some(model) => model.configure_client(builder),
+        None => crate::platform::with_system_proxy(builder),
+    };
+    Ok(builder.build()?)
+}
+
 pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let spec = find_native_spec(model_id).ok_or_else(|| {
         format!(
             "未知原生语音模型：{model_id}（Lyon 内置模型只有 sensevoice-small）"
         )
     })?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(CONNECT)
-        .user_agent("Lyon-Voice/0.38.4")
-        .build()?;
+    let client = download_client()?;
     let network = Network {
         client: &client,
         limits: LIMITS,
@@ -4151,7 +5869,8 @@ pub fn strip_sensevoice_tags(raw: &str) -> String {
 /// (0600) at creation, independent of the umask.
 pub(crate) struct TempRecording {
     path: std::path::PathBuf,
-    file: std::fs::File,
+    file: Option<std::fs::File>,
+    deleted: bool,
 }
 
 impl TempRecording {
@@ -4175,7 +5894,13 @@ impl TempRecording {
                 options.mode(0o600);
             }
             match options.open(&path) {
-                Ok(file) => return Ok(Self { path, file }),
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        deleted: false,
+                    })
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -4188,7 +5913,31 @@ impl TempRecording {
 
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
-        self.file.write_all(bytes)
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("recording already closed"))?
+            .write_all(bytes)
+    }
+
+    fn close(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+            drop(file);
+        }
+        Ok(())
+    }
+
+    /// Closes the writer, then removes the scratch file with bounded retries for
+    /// transient Windows sharing violations. Returns the last error instead of
+    /// silently ignoring a failed cleanup.
+    fn delete(&mut self) -> std::io::Result<()> {
+        if self.deleted {
+            return Ok(());
+        }
+        let result = self.close().and_then(|()| remove_recording_file(&self.path));
+        self.deleted = true;
+        result
     }
 
     fn path(&self) -> &Path {
@@ -4198,7 +5947,279 @@ impl TempRecording {
 
 impl Drop for TempRecording {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Err(error) = self.delete() {
+            eprintln!(
+                "warning: failed to remove temporary recording {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn remove_recording_file(path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..40 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(32)
+                    || error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                last = Some(error);
+                if attempt + 1 < 40 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("recording removal failed")))
+}
+
+fn native_recording_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(root) = voice_data_dir_checked() {
+        dirs.push(root);
+    }
+    let temp = std::env::temp_dir();
+    if !dirs.contains(&temp) {
+        dirs.push(temp);
+    }
+    dirs
+}
+
+/// Writes `audio_bytes` into a private recording inside the first usable
+/// candidate directory. A read-only or unusable preferred root falls through to
+/// the next candidate; every failed candidate's scratch file is removed by its
+/// guard before moving on.
+fn create_private_recording(
+    audio_bytes: &[u8],
+    candidate_dirs: &[PathBuf],
+) -> Result<TempRecording> {
+    let mut last_error: Option<String> = None;
+    for candidate in candidate_dirs {
+        let dir = match sherpa_launch::resolve_native_path(candidate) {
+            Ok(dir) => dir,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            last_error = Some(format!(
+                "无法创建录音临时文件：无法准备目录 {}：{error}",
+                dir.display()
+            ));
+            continue;
+        }
+        if !dir.is_dir() {
+            last_error = Some(format!(
+                "无法创建录音临时文件：{} 不是目录",
+                dir.display()
+            ));
+            continue;
+        }
+        let mut guard = match TempRecording::create(&dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                last_error = Some(format!("无法创建录音临时文件：{error}"));
+                continue;
+            }
+        };
+        if let Err(error) = guard.write(audio_bytes) {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        if let Err(error) = guard.close() {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        return Ok(guard);
+    }
+    Err(last_error
+        .unwrap_or_else(|| "无法创建录音临时文件：无可用的临时目录".into())
+        .into())
+}
+
+#[cfg(any(windows, test))]
+fn create_recording_with_plan_in(
+    audio_bytes: &[u8],
+    model_files: &[PathBuf],
+    candidate_dirs: &[PathBuf],
+) -> std::result::Result<(TempRecording, sherpa_launch::SherpaLaunchPlan), String> {
+    if model_files.is_empty() {
+        return Err("原生语音模型缺少文件路径".into());
+    }
+    let mut last_error: Option<String> = None;
+    for candidate in candidate_dirs {
+        let dir = match sherpa_launch::resolve_native_path(candidate) {
+            Ok(dir) => dir,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            last_error = Some(format!(
+                "无法创建录音临时文件：无法准备目录 {}：{error}",
+                dir.display()
+            ));
+            continue;
+        }
+        if !dir.is_dir() {
+            last_error = Some(format!(
+                "无法创建录音临时文件：{} 不是目录",
+                dir.display()
+            ));
+            continue;
+        }
+        let mut guard = match TempRecording::create(&dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                last_error = Some(format!("无法创建录音临时文件：{error}"));
+                continue;
+            }
+        };
+        if let Err(error) = guard.write(audio_bytes) {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        if let Err(error) = guard.close() {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        let wav_path = match sherpa_launch::resolve_native_path(guard.path()) {
+            Ok(path) => path,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let mut targets: Vec<&Path> = model_files.iter().map(PathBuf::as_path).collect();
+        targets.push(&wav_path);
+        match sherpa_launch::plan_sherpa_launch(&targets, &[]) {
+            Ok(plan) => return Ok((guard, plan)),
+            Err(error) => {
+                last_error = Some(error);
+                drop(guard);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "无法创建录音临时文件：无可用的临时目录".into()))
+}
+
+struct NativeDecoderGuard {
+    child: Option<tokio::process::Child>,
+    recording: Option<TempRecording>,
+}
+
+impl Drop for NativeDecoderGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Err(error) = child.start_kill() {
+                eprintln!("warning: failed to kill native decoder child: {error}");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(None) => {
+                        eprintln!("warning: native decoder child did not exit after kill");
+                        break;
+                    }
+                    Err(error) => {
+                        eprintln!("warning: native decoder child wait failed: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mut recording) = self.recording.take() {
+            if let Err(error) = recording.delete() {
+                eprintln!(
+                    "warning: failed to remove temporary recording {}: {error}",
+                    recording.path().display()
+                );
+            }
+        }
+    }
+}
+
+async fn run_native_decoder(
+    mut cmd: tokio::process::Command,
+    recording: TempRecording,
+) -> std::result::Result<std::process::Output, String> {
+    use tokio::io::AsyncReadExt;
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("启动原生离线语音引擎失败：{error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "原生离线语音引擎缺少 stdout 管道".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "原生离线语音引擎缺少 stderr 管道".to_string())?;
+    let mut guard = NativeDecoderGuard {
+        child: Some(child),
+        recording: Some(recording),
+    };
+    let result = async {
+        let child = guard
+            .child
+            .as_mut()
+            .ok_or_else(|| "native decoder child missing".to_string())?;
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        let (status, stdout, stderr) = tokio::try_join!(
+            async { child.wait().await.map_err(|e| format!("等待原生离线语音引擎失败：{e}")) },
+            async {
+                let mut bytes = Vec::new();
+                stdout
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|e| format!("读取原生离线语音输出失败：{e}"))?;
+                Ok::<_, String>(bytes)
+            },
+            async {
+                let mut bytes = Vec::new();
+                stderr
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|e| format!("读取原生离线语音输出失败：{e}"))?;
+                Ok::<_, String>(bytes)
+            }
+        )?;
+        Ok::<_, String>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+    .await;
+    match result {
+        Ok(output) => {
+            guard.child = None;
+            let mut recording = guard
+                .recording
+                .take()
+                .ok_or_else(|| "recording guard missing".to_string())?;
+            recording
+                .delete()
+                .map_err(|error| format!("删除录音临时文件失败：{error}"))?;
+            Ok(output)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -4206,44 +6227,70 @@ async fn try_sherpa_native_stt(
     cfg: &VoiceConfig,
     audio_bytes: &[u8],
     language: Option<&str>,
-    allow_install: bool,
 ) -> Result<(String, String, String)> {
     let model_id = preferred_native_model_id(cfg);
-    let spec = find_native_spec(model_id).unwrap();
-    let (bin, lib, model_dir) = if allow_install {
-        ensure_native_model_installed(model_id).await?
+    let spec = find_native_spec(model_id).ok_or("未知原生语音模型")?;
+    let (bin, lib) = sherpa_bin_path()
+        .ok_or("本地原生语音模型未安装：缺少 sherpa-onnx 运行时（请显式运行 /voice setup）")?;
+    let bin = sherpa_launch::resolve_native_path(&bin)?;
+    let lib = sherpa_launch::resolve_native_path(&lib)?;
+    let model_dir = native_model_dir(model_id)
+        .ok_or_else(|| format!("本地原生语音模型 {model_id} 未安装（请显式运行 /voice setup）"))?;
+    let model_dir = sherpa_launch::resolve_native_path(&model_dir)?;
+
+    let sense_files = if spec.kind == "sensevoice" {
+        Some((
+            sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?,
+            sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?,
+        ))
     } else {
-        let (bin, lib) = sherpa_bin_path()
-            .ok_or("本地原生语音模型未安装：缺少 sherpa-onnx 运行时（录音不会自动下载）")?;
-        let model_dir = native_model_dir(model_id)
-            .ok_or_else(|| format!("本地原生语音模型 {model_id} 未安装（录音不会自动下载）"))?;
-        (bin, lib, model_dir)
+        None
     };
+    let whisper_files = if spec.kind == "sensevoice" {
+        None
+    } else {
+        Some(
+            whisper_model_files(&model_dir)
+                .ok_or("未找到 Whisper encoder.onnx / decoder.onnx / tokens.txt")?,
+        )
+    };
+    let mut model_targets: Vec<PathBuf> = Vec::new();
+    if let Some((model_file, tokens_file)) = &sense_files {
+        model_targets.push(model_file.clone());
+        model_targets.push(tokens_file.clone());
+    }
+    if let Some((encoder, decoder, tokens)) = &whisper_files {
+        model_targets.push(encoder.clone());
+        model_targets.push(decoder.clone());
+        model_targets.push(tokens.clone());
+    }
+    let candidate_dirs = native_recording_candidate_dirs();
 
     // The recording is private microphone audio: it goes to a fresh file created
     // exclusively (a planted symlink or an old recording is never written through)
     // with owner-only permissions fixed at creation, not left to the umask, in the
     // per-user voice directory when it is trusted and in the system temp dir
     // otherwise (macOS sandbox and containers without a writable home). The guard
-    // removes the file on every exit path, including a cancelled future.
-    let wav_dir = voice_data_dir_checked()
-        .ok()
-        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
-        .unwrap_or_else(std::env::temp_dir);
-    let mut _wav = match TempRecording::create(&wav_dir) {
-        Ok(guard) => guard,
-        Err(error) => return Err(format!("无法创建录音临时文件：{error}").into()),
-    };
-    if let Err(error) = _wav.write(audio_bytes) {
-        return Err(format!("无法写入录音临时文件：{error}").into());
-    }
-    let tmp_wav = _wav.path();
+    // removes the file on every exit path, including a cancelled future. On Windows
+    // the launch plan keeps only ASCII relative model/tokens/WAV arguments in the
+    // child while the Unicode working directory stays native.
+    #[cfg(windows)]
+    let (recording, plan) =
+        create_recording_with_plan_in(audio_bytes, &model_targets, &candidate_dirs)?;
+    #[cfg(not(windows))]
+    let recording = create_private_recording(audio_bytes, &candidate_dirs)?;
 
     // A decoder that never exits must not hold the caller's finalization open
     // for good: dropping the future (cancellation, a timeout in the caller) kills
     // the child instead of leaving it running without a reader.
     let mut cmd = tokio::process::Command::new(&bin);
-    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        cmd.current_dir(&plan.cwd);
+    }
     if lib.is_dir() {
         #[cfg(target_os = "linux")]
         {
@@ -4267,8 +6314,13 @@ async fn try_sherpa_native_stt(
         }
         #[cfg(windows)]
         {
-            let existing = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{existing}", lib.display()));
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            let mut joined = lib.as_os_str().to_os_string();
+            if !existing.is_empty() {
+                joined.push(";");
+                joined.push(existing);
+            }
+            cmd.env("PATH", joined);
         }
     }
 
@@ -4278,10 +6330,31 @@ async fn try_sherpa_native_stt(
         .to_string();
     cmd.arg(format!("--num-threads={threads}"));
 
-    if spec.kind == "sensevoice" {
-        let model_file = sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?;
-        let tokens_file =
-            sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
+    #[cfg(windows)]
+    let (path_args, wav_arg) = {
+        if plan.relative.len() != model_targets.len() + 1 {
+            return Err(format!(
+                "原生语音引擎启动计划参数数量不匹配：期望 {}，实际 {}",
+                model_targets.len() + 1,
+                plan.relative.len()
+            )
+            .into());
+        }
+        (
+            plan.relative[..model_targets.len()].to_vec(),
+            std::ffi::OsString::from(plan.relative[model_targets.len()].as_str()),
+        )
+    };
+    #[cfg(not(windows))]
+    let (path_args, wav_arg) = {
+        let args: Vec<String> = model_targets
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        (args, recording.path().as_os_str().to_os_string())
+    };
+
+    if sense_files.is_some() {
         let sv_lang = match normalize_language(&cfg.language).as_str() {
             "zh" | "zh-TW" => "zh",
             "en" => "en",
@@ -4290,16 +6363,14 @@ async fn try_sherpa_native_stt(
             "yue" => "yue",
             _ => "auto",
         };
-        cmd.arg(format!("--sense-voice-model={}", model_file.display()))
-            .arg(format!("--tokens={}", tokens_file.display()))
+        cmd.arg(format!("--sense-voice-model={}", path_args[0]))
+            .arg(format!("--tokens={}", path_args[1]))
             .arg(format!("--sense-voice-language={sv_lang}"))
             .arg("--sense-voice-use-itn=true");
     } else {
-        let (enc, dec, tok) = whisper_model_files(&model_dir)
-            .ok_or("未找到 Whisper encoder.onnx / decoder.onnx / tokens.txt")?;
-        cmd.arg(format!("--whisper-encoder={}", enc.display()))
-            .arg(format!("--whisper-decoder={}", dec.display()))
-            .arg(format!("--tokens={}", tok.display()));
+        cmd.arg(format!("--whisper-encoder={}", path_args[0]))
+            .arg(format!("--whisper-decoder={}", path_args[1]))
+            .arg(format!("--tokens={}", path_args[2]));
         if let Some(l) = language {
             cmd.arg(format!("--whisper-language={l}"));
         }
@@ -4307,10 +6378,9 @@ async fn try_sherpa_native_stt(
             cmd.arg("--whisper-task=translate");
         }
     }
-    cmd.arg(&tmp_wav);
+    cmd.arg(wav_arg);
 
-    let out = cmd.output().await;
-    let o = out.map_err(|e| format!("启动原生离线语音引擎失败：{e}"))?;
+    let o = run_native_decoder(cmd, recording).await?;
     let stdout = String::from_utf8_lossy(&o.stdout);
     let stderr = String::from_utf8_lossy(&o.stderr);
     if let Some((text, lang)) = parse_sherpa_output(&stdout, &stderr) {
@@ -4324,7 +6394,6 @@ async fn try_local_stt(
     cfg: &VoiceConfig,
     audio_bytes: &[u8],
     language: Option<&str>,
-    allow_install: bool,
 ) -> Result<(String, String, String)> {
     let local_engine = cfg.local_engine.trim().to_ascii_lowercase();
     let model_id = preferred_native_model_id(cfg);
@@ -4345,32 +6414,21 @@ async fn try_local_stt(
                     if warm && let Ok(res) = crate::voice_daemon::transcribe_pcm_warm(part, rate, cfg).await {
                         return Ok(res);
                     }
-                    try_sherpa_native_stt(cfg, &encode_wav(part, rate), language, false).await
+                    try_sherpa_native_stt(cfg, &encode_wav(part, rate), language).await
                 }).await;
             }
             if warm && let Ok(res) = crate::voice_daemon::transcribe_pcm_warm(&pcm, rate, cfg).await {
                 return Ok(res);
             }
         }
-        match try_sherpa_native_stt(cfg, audio_bytes, language, false).await {
+        match try_sherpa_native_stt(cfg, audio_bytes, language).await {
             Ok(res) => return Ok(res),
             Err(e) if native_explicit => return Err(e),
             Err(_) => {}
         }
     }
 
-    // 2. Explicit audio files (never microphone capture) may provision a missing native model.
-    //    The legacy local HTTP STT route and `whisper-cli` subprocess were removed:
-    //    microphone audio only ever reaches the bundled native sherpa-onnx runtime.
-    if allow_install && native_mode && !native_ready {
-        match try_sherpa_native_stt(cfg, audio_bytes, language, true).await {
-            Ok(res) => return Ok(res),
-            Err(e) if native_explicit => return Err(e),
-            Err(_) => {}
-        }
-    }
-
-    Err("内置离线语音模型 sensevoice-small（int8）尚未就绪：请运行 `lyon install` 安装内置模型，或在 Lyon 中运行 `/voice` 查看语音状态。".into())
+    Err("内置离线语音模型 sensevoice-small（int8）尚未就绪：请显式运行 `/voice setup` 安装内置模型（不会自动下载）。".into())
 }
 
 /// Stage 4 optional semantic & code-term polish with strict anti-fabrication Diff Guard.
@@ -4690,6 +6748,100 @@ pub fn normalize_cjk_latin(raw: &str) -> String {
 /// active chat model under the strict anti-fabrication guard, with a short
 /// timeout. Returns `None` (so the caller keeps the Layer 1 text) when offline,
 /// unconfigured, slow, or when the model would alter paths/numbers/identifiers.
+pub fn polish_enabled(cfg: &VoiceConfig) -> bool {
+    cfg.polish || !cfg.translate_to.trim().is_empty()
+}
+
+type PolicyWatch = tokio::sync::watch::Sender<u64>;
+
+static POLICY_TX: LazyLock<PolicyWatch> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+fn bump_policy_epoch(tx: &PolicyWatch) -> u64 {
+    tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    *tx.borrow()
+}
+
+fn epoch_of(tx: &PolicyWatch) -> u64 {
+    *tx.borrow()
+}
+
+async fn revoked_at(tx: &PolicyWatch, epoch: u64) {
+    let mut rx = tx.subscribe();
+    loop {
+        if *rx.borrow_and_update() != epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Invalidates every in-flight polish/translation request immediately.
+pub fn revoke_polish_policy() {
+    bump_policy_epoch(&POLICY_TX);
+}
+
+fn policy_epoch() -> u64 {
+    epoch_of(&POLICY_TX)
+}
+
+async fn policy_revoked(epoch: u64) {
+    revoked_at(&POLICY_TX, epoch).await
+}
+
+/// Sanitized endpoint identity: scheme://host[:port], never credentials or path.
+pub fn endpoint_identity(model: &Model) -> String {
+    model
+        .base
+        .host_str()
+        .map(|host| match model.base.port() {
+            Some(port) => format!("{}://{host}:{port}", model.base.scheme()),
+            None => format!("{}://{host}", model.base.scheme()),
+        })
+        .unwrap_or_else(|| "无法解析的地址".to_owned())
+}
+
+/// True only when the user confirmed this exact endpoint and model.
+pub fn consent_matches(cfg: &VoiceConfig, model: &Model) -> bool {
+    !cfg.consent_endpoint.is_empty()
+        && cfg.consent_endpoint == endpoint_identity(model)
+        && cfg.consent_model == model.name
+}
+
+/// Transcript polish/translation may contact a model only with explicit consent
+/// bound to the endpoint and model, and only while polish/translation is enabled.
+pub fn polish_allowed(cfg: &VoiceConfig, model: &Model) -> bool {
+    polish_enabled(cfg) && consent_matches(cfg, model)
+}
+
+/// Sanitized disclosure shown before voice transcription/polish: destination,
+/// model, and exactly what text (never raw audio) leaves the process.
+pub fn privacy_disclosure(cfg: &VoiceConfig, active_model: Option<&Model>) -> String {
+    let wants_remote = polish_enabled(cfg);
+    let transcript = if wants_remote {
+        match active_model {
+            Some(model) => {
+                let state = if consent_matches(cfg, model) {
+                    "已确认"
+                } else {
+                    "未确认：不会发送，运行 /voice consent on 确认"
+                };
+                format!(
+                    "转写文本+工作区词表 -> {} ({}) [{state}]",
+                    endpoint_identity(model),
+                    model.name
+                )
+            }
+            None => "仅本地处理（未配置打磨模型）".to_owned(),
+        }
+    } else {
+        "仅本地处理（未开启精校/翻译，不发送转写文本）".to_owned()
+    };
+    format!("隐私披露：音频仅在本机识别，不上传原始音频；文本用途：{transcript}")
+}
+
 pub async fn polish_clause_async(
     client: &reqwest::Client,
     active_model: &Model,
@@ -4697,14 +6849,38 @@ pub async fn polish_clause_async(
     cfg: &VoiceConfig,
     workspace: Option<&Path>,
 ) -> Option<String> {
-    if !cfg.polish || clause.trim().chars().count() < 2 {
+    polish_clause_async_at(client, active_model, clause, cfg, workspace, policy_epoch()).await
+}
+
+/// Epoch captured when a polish task is queued: if the policy is revoked before
+/// the task starts, it sends nothing even though it has not started yet.
+pub fn current_policy_epoch() -> u64 {
+    policy_epoch()
+}
+
+pub async fn polish_clause_async_at(
+    client: &reqwest::Client,
+    active_model: &Model,
+    clause: &str,
+    cfg: &VoiceConfig,
+    workspace: Option<&Path>,
+    epoch: u64,
+) -> Option<String> {
+    if !polish_allowed(cfg, active_model) || clause.trim().chars().count() < 2 {
         return None;
     }
     let vocab = build_stt_prompt(workspace, cfg);
     let timeout = Duration::from_millis(2_500);
-    match tokio::time::timeout(timeout, polish_transcript(client, active_model, clause, cfg, &vocab)).await {
-        Ok(Some(polished)) => Some(polished),
-        _ => None,
+    tokio::select! {
+        biased;
+        _ = policy_revoked(epoch) => None,
+        result = tokio::time::timeout(
+            timeout,
+            polish_transcript(client, active_model, clause, cfg, &vocab),
+        ) => match result {
+            Ok(Some(polished)) => Some(polished),
+            _ => None,
+        },
     }
 }
 
@@ -4739,6 +6915,24 @@ impl Default for StreamSession {
             fallback_indexes: Vec::new(),
             fallback_pcm: std::collections::HashMap::new(),
             failed: None,
+        }
+    }
+}
+
+fn replace_task(
+    slot: &mut Option<tokio::task::JoinHandle<Option<String>>>,
+    handle: Option<tokio::task::JoinHandle<Option<String>>>,
+) {
+    if let Some(previous) = slot.take() {
+        previous.abort();
+    }
+    *slot = handle;
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        for handle in self.polish.iter_mut().flatten() {
+            handle.abort();
         }
     }
 }
@@ -4923,7 +7117,7 @@ impl StreamSession {
             self.fallback_indexes.push(index);
             self.fallback_pcm.insert(index, pcm);
             if let Some(slot) = self.polish.get_mut(index) {
-                *slot = handle;
+                replace_task(slot, handle);
             }
         }
     }
@@ -4936,7 +7130,7 @@ impl StreamSession {
             return;
         }
         if let Some(slot) = self.polish.get_mut(index) {
-            *slot = handle;
+            replace_task(slot, handle);
         }
     }
 
@@ -4944,15 +7138,40 @@ impl StreamSession {
     /// `None` (polish off or no model) keeps the raw clause text.
     pub fn attach_polish(&mut self, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
         if let Some(slot) = self.polish.last_mut() {
-            *slot = handle;
+            replace_task(slot, handle);
         }
     }
 
     /// Layer 2 task for the clause at `index`; out of range is ignored.
     pub fn attach_polish_at(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
         if let Some(slot) = self.polish.get_mut(index) {
-            *slot = handle;
+            replace_task(slot, handle);
         }
+    }
+
+    /// Immediately revokes queued/in-flight optional Layer 2 polish requests
+    /// (essential fallback decodes for previously committed audio are kept).
+    #[allow(dead_code)]
+    pub fn cancel_polish(&mut self) {
+        for (index, slot) in self.polish.iter_mut().enumerate() {
+            if !self.fallback_indexes.contains(&index)
+                && let Some(handle) = slot.take()
+            {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Aborts every pending task, including essential streaming fallbacks, when
+    /// the recording or voice privacy policy is cancelled.
+    pub fn abort_all_tasks(&mut self) {
+        for slot in &mut self.polish {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+        self.fallback_indexes.clear();
+        self.fallback_pcm.clear();
     }
 
     /// Layer 2 tasks for the last `handles.len()` clauses, oldest first.
@@ -4961,7 +7180,7 @@ impl StreamSession {
         let first = self.polish.len().saturating_sub(n);
         if let Some(slots) = self.polish.get_mut(first..) {
             for (slot, handle) in slots.iter_mut().zip(handles) {
-                *slot = handle;
+                replace_task(slot, handle);
             }
         }
     }
@@ -5218,14 +7437,13 @@ pub async fn transcribe_pcm(
         cfg,
         active_model,
         workspace,
-        false,
     )
     .await
 }
 
 /// Full transcription pipeline from arbitrary audio bytes (`.wav/.mp3/.m4a/.ogg/.flac/.webm`).
-/// Explicit audio files may provision a missing native model; microphone capture goes
-/// through [`transcribe_pcm`], which never downloads during recording.
+/// Transcription never provisions a missing native model implicitly: both explicit
+/// audio files and microphone capture require an explicit `/voice setup` install.
 pub async fn transcribe_audio_bytes(
     audio_bytes: &[u8],
     filename: &str,
@@ -5243,7 +7461,6 @@ pub async fn transcribe_audio_bytes(
         cfg,
         active_model,
         workspace,
-        true,
     )
     .await
 }
@@ -5256,14 +7473,12 @@ async fn transcribe_audio_bytes_inner(
     cfg: &VoiceConfig,
     active_model: Option<&Model>,
     workspace: Option<&Path>,
-    allow_install: bool,
 ) -> Result<TranscriptionResult> {
     let started = Instant::now();
+    let epoch = policy_epoch();
     let _ = (filename, mime, audio_ms);
     let lang_param = iso639_param(&cfg.language);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let client = transcription_client(active_model)?;
 
     // The built-in model is the only engine: a legacy `backend`/`source`/endpoint
     // is normalised away on load, so the native route always runs and nothing
@@ -5272,11 +7487,10 @@ async fn transcribe_audio_bytes_inner(
         cfg,
         audio_bytes,
         lang_param.as_deref(),
-        allow_install,
     )
     .await
     .map_err(|e| {
-        format!("语音识别失败（{e}）。请运行 /voice 检查内置 SenseVoice-Small 状态。")
+        format!("语音识别失败（{e}）。请运行 /voice setup 显式安装内置模型，或用 /voice 查看状态。")
     })?;
 
     // Stage 5: hallucination & silence-artifact guard, then Layer 1 (instant, offline).
@@ -5294,7 +7508,7 @@ async fn transcribe_audio_bytes_inner(
         && !cfg.translate_to.trim().eq_ignore_ascii_case("en");
     let (final_text, polished) = if (cfg.polish || translate)
         && let Some(m) = active_model
-        && let Some(improved) = polish_clause_async(&client, m, &clean, cfg, workspace).await
+        && let Some(improved) = polish_clause_async_at(&client, m, &clean, cfg, workspace, epoch).await
     {
         let changed = improved != clean;
         (improved, changed)
@@ -5341,7 +7555,7 @@ pub fn diagnose() -> String {
     let native_state = if sherpa_bin_path().is_some() && native_model_dir(native_id).is_some() {
         format!("已就绪 ({native_id} · 离线可用)")
     } else {
-        format!("未安装（运行 /voice 自动下载内置 {native_id}）")
+        format!("未安装（运行 /voice setup 显式安装内置 {native_id}）")
     };
     let source_state = format!("内置 SenseVoice-Small ({native_id})");
     format!(
@@ -5364,6 +7578,78 @@ pub fn diagnose() -> String {
     )
 }
 
+/// How Linux speech is invoked: `--` always precedes the text so a reply that
+/// starts with `-` cannot become an option, Chinese text gets a Chinese voice on
+/// espeak, and `spd-say` is told to wait so that a later cancel interrupts it
+/// (`-C`) instead of only killing the client process. Shared by the daemon's
+/// reply speaker and the tests so both spell the invocation the same way.
+pub(crate) mod tts {
+    #[derive(Debug)]
+    pub(crate) struct TtsCommand {
+        pub program: &'static str,
+        pub args: Vec<std::ffi::OsString>,
+    }
+
+    /// `spd-say -C`: stops whatever the speech daemon is still saying.
+    pub(crate) fn tts_cancel_command() -> Option<TtsCommand> {
+        which_tts("spd-say").then(|| TtsCommand {
+            program: "spd-say",
+            args: vec!["-C".into()],
+        })
+    }
+
+    /// The first Linux synthesizer that is installed, with `text` as its last argument.
+    pub(crate) fn tts_command_for(text: &str) -> Option<TtsCommand> {
+        let program = ["spd-say", "espeak-ng", "espeak"]
+            .into_iter()
+            .find(|bin| which_tts(bin))?;
+        Some(TtsCommand {
+            program,
+            args: tts_args_for(program, text),
+        })
+    }
+
+    /// The arguments for `program` and `text`: `-w` so spd-say waits (and `-C` can
+    /// interrupt it), `-v zh` for Chinese text on espeak, `--`, then the spoken text.
+    pub(crate) fn tts_args_for(program: &str, text: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        if program == "spd-say" {
+            args.push("-w".into());
+        } else if text.chars().any(is_cjk_char) {
+            args.extend(["-v".into(), "zh".into()]);
+        }
+        args.push("--".into());
+        args.push(speech_safe(text).into());
+        args
+    }
+
+    pub(crate) fn which_tts(bin: &str) -> bool {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
+    }
+
+    pub(crate) fn is_cjk_char(c: char) -> bool {
+        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF)
+    }
+
+    /// Spoken text with option-looking and shell-looking tokens removed, so a reply
+    /// quoting a command line is read as words, never as flags for the synthesizer.
+    pub(crate) fn speech_safe(text: &str) -> String {
+        text.split_whitespace()
+            .filter(|word| {
+                let flags_only = word.starts_with('-')
+                    && word.trim_start_matches('-').chars().all(|c| c.is_ascii_alphanumeric());
+                !flags_only
+                    && !word.contains(['$', '`', ';', '&', '|'])
+                    && !word.starts_with('(')
+                    && !word.ends_with(')')
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5375,6 +7661,58 @@ mod tests {
         let mut vad = VadTracker::new(false, 850);
         vad.heard_speech = true;
         for _ in 0..1600 { assert!(!vad.push(&[0; 160]).1); }
+    }
+
+    #[test]
+    fn vad_speech_threshold_and_silence_stop_boundaries_at_16khz() {
+        // 160 samples at 16 kHz = 10 ms chunks.
+        let speech = [1000i16; 160];
+        let silence = [0i16; 160];
+        // 210 ms of speech is below the 220 ms threshold: not yet speech, and
+        // trailing silence never starts counting without speech.
+        let mut vad = VadTracker::new(true, 600);
+        for _ in 0..21 {
+            assert!(!vad.push(&speech).1);
+        }
+        assert!(!vad.heard_speech);
+        for _ in 0..1000 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert_eq!(vad.trailing_silence_ms, 0);
+        // The 22nd 10 ms chunk reaches exactly 220 ms and counts as speech.
+        let mut vad = VadTracker::new(true, 600);
+        for _ in 0..21 {
+            assert!(!vad.push(&speech).1);
+        }
+        assert!(!vad.push(&speech).1);
+        assert!(vad.heard_speech);
+        assert_eq!(vad.trailing_silence_ms, 0);
+        // Silence below the 600 ms stop threshold keeps running; the 60th chunk
+        // (exactly 600 ms) stops once, and only when speech was heard.
+        for _ in 0..59 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert_eq!(vad.trailing_silence_ms, 590);
+        assert!(vad.push(&silence).1);
+        assert_eq!(vad.trailing_silence_ms, 600);
+        // A speech chunk resets trailing silence before the next pause.
+        let mut vad = VadTracker::new(true, 600);
+        vad.heard_speech = true;
+        for _ in 0..50 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert!(!vad.push(&speech).1);
+        assert_eq!(vad.trailing_silence_ms, 0);
+        // Manual finish (auto_stop=false) never stops on silence; cancellation is
+        // the caller dropping the recording instead of waiting for auto-stop.
+        let mut vad = VadTracker::new(false, 600);
+        for _ in 0..22 {
+            vad.push(&speech);
+        }
+        for _ in 0..10_000 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert_eq!(vad.trailing_silence_ms, 100_000);
     }
 
     #[test]
@@ -5464,6 +7802,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("未检测到有效人声"), "{err}");
+    }
+
+    #[test]
+    fn r64_audio_length_boundary_is_quarter_second() {
+        let tone = |n: usize| -> Vec<i16> {
+            (0..n)
+                .map(|i| {
+                    (8000.0
+                        * (i as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin())
+                        as i16
+                })
+                .collect()
+        };
+        let err = condition_audio(tone(3999), SAMPLE_RATE)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("录音过短"), "{err}");
+        assert!(
+            condition_audio(tone(4000), SAMPLE_RATE).is_ok(),
+            "4000 samples is exactly 250 ms"
+        );
+        assert!(
+            condition_audio(tone(4001), SAMPLE_RATE).is_ok(),
+            "4001 samples is over 250 ms"
+        );
     }
 
     #[test]
@@ -5813,6 +8176,8 @@ mod tests {
             stall: Duration::from_secs(1),
             total: Duration::from_secs(3),
             unpack: Duration::from_secs(60),
+            unpacked_limit: UNPACKED_LIMIT,
+            member_limit: MAX_MEMBER_COUNT,
         }
     }
 
@@ -5860,20 +8225,34 @@ mod tests {
         names
     }
 
-    /// Whether the system `tar` can unpack bzip2 archives, as the installer needs.
-    fn tar_handles_bzip2() -> bool {
-        let probe = scratch("tar-probe");
-        let src = probe.0.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("f"), b"x").unwrap();
-        std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(probe.0.join("p.tar.bz2"))
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()
-            .is_ok_and(|out| out.status.success())
+    /// Whether an existing target can be exchanged onto `from` in one step here:
+    /// without `renameat2(RENAME_EXCHANGE)` [`replace_directory`] refuses with
+    /// `Unsupported` rather than moving the target aside.
+    const ATOMIC_REPLACE: bool = cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ));
+
+    /// Publishes `from` over `to` and says whether it replaced it. On a platform
+    /// without the exchange the call refuses and `to` stays exactly where it was.
+    async fn replaces_existing(from: &Path, to: &Path) -> bool {
+        let result = replace_directory(from, to).await;
+        if ATOMIC_REPLACE {
+            result.unwrap();
+            return true;
+        }
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported,
+            "a platform without the exchange must refuse rather than move the target aside"
+        );
+        assert!(
+            destination_present(to).unwrap(),
+            "the destination is never left missing"
+        );
+        false
     }
 
     fn git_works() -> bool {
@@ -5883,31 +8262,66 @@ mod tests {
             .is_ok_and(|out| out.status.success())
     }
 
+    /// One member of a synthetic tar.bz2, written exactly as given so tests can
+    /// send hostile names and types that system tar would refuse to create.
+    struct RawMember<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        kind: tar::EntryType,
+        link: Option<&'a str>,
+        mode: u32,
+    }
+
+    impl<'a> RawMember<'a> {
+        fn file(name: &'a str, data: &'a [u8]) -> Self {
+            Self { name, data, kind: tar::EntryType::Regular, link: None, mode: 0o644 }
+        }
+        fn symlink(name: &'a str, target: &'a str) -> Self {
+            Self { name, data: &[], kind: tar::EntryType::Symlink, link: Some(target), mode: 0o777 }
+        }
+        fn hardlink(name: &'a str, of: &'a str) -> Self {
+            Self { name, data: &[], kind: tar::EntryType::Link, link: Some(of), mode: 0o644 }
+        }
+        fn special(name: &'a str, kind: tar::EntryType) -> Self {
+            Self { name, data: &[], kind, link: None, mode: 0o644 }
+        }
+    }
+
+    /// Builds a tar.bz2 in process — no system tar, no Python: GNU headers keep
+    /// member names literal, so `..`, absolute and drive paths survive intact.
+    fn packed_members(members: &[RawMember<'_>]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for member in members {
+                let mut header = tar::Header::new_gnu();
+                let name = member.name.as_bytes();
+                assert!(name.len() < 100, "fixture name too long: {}", member.name);
+                header.as_old_mut().name.fill(0);
+                header.as_old_mut().name[..name.len()].copy_from_slice(name);
+                header.set_mode(member.mode);
+                header.set_size(member.data.len() as u64);
+                header.set_entry_type(member.kind);
+                if let Some(link) = member.link {
+                    header.set_link_name_literal(link).unwrap();
+                }
+                header.set_cksum();
+                builder.append(&header, member.data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
     /// A tar.bz2 fixture holding `files` at those relative paths, as the releases ship them.
     fn packed(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let work = scratch("pack");
-        let src = work.0.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        for (name, bytes) in files {
-            let path = src.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, bytes).unwrap();
-        }
-        let archive = work.0.join("fixture.tar.bz2");
-        let made = std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()
-            .unwrap();
-        assert!(
-            made.status.success(),
-            "tar -cjf: {}",
-            String::from_utf8_lossy(&made.stderr)
-        );
-        std::fs::read(&archive).unwrap()
+        let members: Vec<RawMember<'_>> = files
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        packed_members(&members)
     }
 
     /// The sense-voice model archive: `model.int8.onnx` and `tokens.txt`, both with bytes.
@@ -6276,10 +8690,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_falls_over_at_once_and_stops_at_the_first_success() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("failover");
         let scripted = Scripted::new([
             Reply::Status(404),
@@ -6356,10 +8766,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_installs_both_regions_in_their_order_for_runtime_and_model() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         for (region, want) in [
             (Region::Mainland, vec!["Gitee", "GitHub 项目发布"]),
             (Region::Overseas, vec!["GitHub 项目发布", "Gitee"]),
@@ -6393,10 +8799,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_leaves_bad_payloads_for_the_next_source() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let page = b"<!DOCTYPE html><html><body>404 Not Found</body></html>".to_vec();
         let model = sense_voice_archive();
         let short = model[..model.len() / 2].to_vec();
@@ -6437,10 +8839,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_replaces_an_unusable_directory_and_leaves_others_alone() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("replace");
         let broken = root.0.join(NATIVE_MODELS[0].id);
         std::fs::create_dir_all(&broken).unwrap();
@@ -6452,7 +8850,22 @@ mod tests {
         std::fs::write(other.join("base-tokens.txt"), b"working-tokens").unwrap();
         let scripted = Scripted::new([Reply::Serve(sense_voice_archive())]);
         let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
-        let installed = install(&plan, &scripted, quick()).await.unwrap();
+        let installed = install(&plan, &scripted, quick()).await;
+        if !ATOMIC_REPLACE {
+            // Without the exchange primitive the publication is refused outright and
+            // the unusable directory stays exactly where it was, never moved aside.
+            let error = installed.unwrap_err().to_string();
+            assert!(error.contains("无法安装到"), "{error}");
+            assert_eq!(std::fs::read(broken.join("partial.txt")).unwrap(), b"half");
+            assert!(has_native_model_files(&other, "whisper"));
+            assert_eq!(
+                entries(&root.0),
+                vec!["sensevoice-small".to_owned(), "whisper-base".to_owned()],
+                "a refused publication leaves no staging or staging-remnant behind"
+            );
+            return;
+        }
+        let installed = installed.unwrap();
         assert_eq!(installed, broken);
         assert!(has_native_model_files(&installed, NATIVE_MODELS[0].kind));
         assert!(
@@ -6468,6 +8881,452 @@ mod tests {
             entries(&root.0),
             vec!["sensevoice-small".to_owned(), "whisper-base".to_owned()]
         );
+    }
+
+    /// A tar.bz2 holding `files` plus a symbolic link `link -> target`, as a
+    /// hostile or corrupted mirror could serve.
+    fn packed_with_symlink(files: &[(&str, &[u8])], link: (&str, &str)) -> Vec<u8> {
+        let mut members: Vec<RawMember<'_>> = files
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        members.push(RawMember::symlink(link.0, link.1));
+        packed_members(&members)
+    }
+
+    /// A tar.bz2 holding `files` plus a hard link `alias` of `of`.
+    fn packed_with_hardlink(files: &[(&str, &[u8])], alias: &str, of: &str) -> Vec<u8> {
+        let mut members: Vec<RawMember<'_>> = files
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        members.push(RawMember::hardlink(alias, of));
+        packed_members(&members)
+    }
+
+    /// A tar.bz2 holding exactly the named entries, including a `..` component
+    /// or an absolute name, which `tar -cjf` would refuse: the GNU headers carry
+    /// literal member names, as a hostile mirror could send.
+    fn packed_raw(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<RawMember<'_>> = members
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        packed_members(&entries)
+    }
+
+    /// R-TL-P0-6: an archive carrying a symbolic link is refused before anything
+    /// is unpacked into the install root, and nothing stays behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_symlink_is_refused_and_nothing_is_installed() {
+        let root = scratch("refuse-link");
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let bytes = packed_with_symlink(
+            &[
+                (format!("{dir}/model.int8.onnx").as_str(), b"onnx" as &[u8]),
+                (format!("{dir}/tokens.txt").as_str(), b"tokens\n" as &[u8]),
+            ],
+            ("escape", "/etc/passwd"),
+        );
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("a link must be refused");
+        assert!(error.to_string().contains("符号链接"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
+    }
+
+    /// R-TL-P0-6: an archive carrying a hard link is refused the same way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_hardlink_is_refused() {
+        let root = scratch("refuse-hard");
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let bytes = packed_with_hardlink(
+            &[
+                (format!("{dir}/model.int8.onnx").as_str(), b"onnx" as &[u8]),
+                (format!("{dir}/tokens.txt").as_str(), b"tokens\n" as &[u8]),
+            ],
+            "alias",
+            &format!("{dir}/tokens.txt"),
+        );
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("a link must be refused");
+        assert!(error.to_string().contains("硬链接"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
+    }
+
+    /// R-TL-P0-6: special entries (FIFO, devices) are refused before writing.
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_special_entry_is_refused() {
+        let root = scratch("refuse-special");
+        let bytes = packed_members(&[
+            RawMember::file("pkg/model.int8.onnx", b"onnx"),
+            RawMember::special("pkg/pipe", tar::EntryType::Fifo),
+        ]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("a FIFO must be refused");
+        assert!(error.to_string().contains("条目类型不受支持"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
+    }
+
+    /// R-TL-P0-6: an archive whose member name leaves the unpack directory —
+    /// `..`, an absolute path, a Windows drive/UNC path, an ADS stream or a
+    /// backslash — is refused before extraction.
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_escaping_member_name_is_refused() {
+        for name in [
+            "../escape",
+            "/etc/escape",
+            "C:\\escape",
+            "\\\\server\\share\\escape",
+            "pkg/model.int8.onnx:stream",
+            "pkg\\escape",
+            "a/../../escape",
+        ] {
+            let root = scratch("refuse-name");
+            let bytes = packed_raw(&[(name, b"x" as &[u8])]);
+            let scripted = Scripted::new([Reply::Serve(bytes)]);
+            let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+            let error = install(&plan, &scripted, quick()).await.err().expect("an escaping name must be refused");
+            assert!(error.to_string().contains("不受信任"), "{name}: {error}");
+            assert_eq!(entries(&root.0), Vec::<String>::new(), "{name}: nothing stays behind");
+        }
+    }
+
+    /// R-TL-P0-6: a member name that is a plain name inside the tree is accepted
+    /// by the name check itself, and every escaping form is refused.
+    #[test]
+    fn r_tl_p0_6_member_name_check() {
+        for good in ["pkg", "pkg/bin/tool", "./pkg/tool", "pkg/./tool"] {
+            check_member_name(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "",
+            "/abs",
+            "../up",
+            "pkg/../up",
+            "a/../../up",
+            "C:\\drive",
+            "\\\\server\\share",
+            "pkg\\tool",
+            "pkg:stream",
+            "pkg/\u{1}x",
+            "pkg//tool",
+        ] {
+            assert!(check_member_name(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    /// R-TL-P0-6: the staging directory is made exclusively with an unpredictable
+    /// name and private permissions; a missing parent is an error.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_6_staging_is_exclusive_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = scratch("staging");
+        let staging = Staging::create(&parent.0, "unit").unwrap();
+        let name = staging.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".lyon-voice-unit-"), "{name}");
+        assert!(!name.contains(&std::process::id().to_string()), "no pid in {name}");
+        let mode = std::fs::metadata(staging.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // An object at the chosen name is never accepted: the same name cannot be
+        // created again, and a stale object below the parent is left alone.
+        assert!(std::fs::remove_dir(staging.path()).is_ok());
+        std::fs::write(staging.path(), b"stale").unwrap();
+        let second = Staging::create(&parent.0, "unit").unwrap();
+        assert_ne!(second.path(), staging.path());
+        assert_eq!(std::fs::read(staging.path()).unwrap(), b"stale");
+        let missing = parent.0.join("missing");
+        assert!(Staging::create(&missing, "unit").is_err(), "a missing parent is an error");
+    }
+
+    /// R-TL-P0-6: a payload file is recognised only when the entry itself is a
+    /// regular file; a symbolic link to a real model is not a model.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_6_payload_recognition_does_not_follow_links() {
+        let work = scratch("recognise");
+        let real = scratch("recognise-real");
+        let real = real.0.clone();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("model.int8.onnx"), b"onnx").unwrap();
+        std::fs::write(real.join("tokens.txt"), b"tokens\n").unwrap();
+        let linked = work.0.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(real.join("model.int8.onnx"), linked.join("model.int8.onnx")).unwrap();
+        std::os::unix::fs::symlink(real.join("tokens.txt"), linked.join("tokens.txt")).unwrap();
+        assert!(has_native_model_files(&real, "sensevoice"));
+        assert!(!has_native_model_files(&linked, "sensevoice"), "links are not a payload");
+        std::fs::remove_file(linked.join("model.int8.onnx")).unwrap();
+        std::fs::write(linked.join("model.int8.onnx"), b"onnx").unwrap();
+        assert!(!has_native_model_files(&linked, "sensevoice"), "one link still fails");
+        // A directory reached through a link is not a payload directory either.
+        let via_link = work.0.join("via-link");
+        std::os::unix::fs::symlink(&real, &via_link).unwrap();
+        assert!(model_dir_in(&work.0, &NATIVE_MODELS[0]).is_none(), "a linked directory is not recognised");
+        // A real directory holding the model is recognised.
+        let plain = work.0.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("model.int8.onnx"), b"onnx").unwrap();
+        std::fs::write(plain.join("tokens.txt"), b"tokens\n").unwrap();
+        assert_eq!(model_dir_in(&work.0, &NATIVE_MODELS[0]), Some(plain));
+    }
+
+    /// Extraction is entirely in process: it succeeds even when PATH is empty or
+    /// starts with a directory whose fake `tar` fails and touches a marker.
+    #[test]
+    fn r_tl_p0_6_extraction_needs_no_external_tar_on_path() {
+        if std::env::var_os("LYON_TEST_UNPACK_CHILD").is_none() {
+            let poison = scratch("poison-path");
+            #[cfg(unix)]
+            let marker = poison.0.join("tar-was-called");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let fake = poison.0.join("tar");
+                std::fs::write(
+                    &fake,
+                    format!("#!/bin/sh\necho called > '{}'\nexit 97\n", marker.display()),
+                )
+                .unwrap();
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut paths: Vec<std::ffi::OsString> = Vec::new();
+            #[cfg(unix)]
+            paths.push(poison.0.clone().into());
+            paths.push(std::ffi::OsString::new());
+            for path in paths {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--nocapture", "--test-threads=1", "r_tl_p0_6_extraction_needs_no_external_tar_on_path"])
+                    .env("PATH", &path)
+                    .env("LYON_TEST_UNPACK_CHILD", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "PATH={path:?}\n{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            #[cfg(unix)]
+            assert!(!marker.exists(), "external tar must never be run");
+            return;
+        }
+        let root = scratch("pathless-unpack");
+        let archive = root.0.join("in.tar.bz2");
+        let into = root.0.join("out");
+        std::fs::write(&archive, packed(&[("pkg/model.int8.onnx", b"onnx"), ("pkg/tokens.txt", b"t\n")])).unwrap();
+        std::fs::create_dir(&into).unwrap();
+        unpack_voice_archive(&archive, &into).unwrap();
+        assert_eq!(std::fs::read(into.join("pkg/model.int8.onnx")).unwrap(), b"onnx");
+        let nonempty = root.0.join("nonempty");
+        std::fs::create_dir(&nonempty).unwrap();
+        std::fs::write(nonempty.join("keep"), b"old").unwrap();
+        let error = unpack_voice_archive(&archive, &nonempty).err().expect("non-empty target refused");
+        assert!(error.to_string().contains("空目录"), "{error}");
+        assert_eq!(std::fs::read(nonempty.join("keep")).unwrap(), b"old");
+    }
+
+    /// A bad archive leaves an existing complete install byte-for-byte intact and
+    /// removes its staging directory, and an expired extraction deadline fails
+    /// cleanly with nothing left behind.
+    #[tokio::test]
+    async fn r_tl_p0_6_bad_archive_keeps_old_install_and_timeout_cleans_staging() {
+        let root = scratch("keep-old");
+        let model = root.0.join(NATIVE_MODELS[0].id);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.int8.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
+        let scripted = Scripted::new([Reply::Serve(b"BZh9 truncated garbage".to_vec())]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("corrupt bzip2 refused");
+        assert!(error.to_string().contains("解压原生语音包失败"), "{error}");
+        assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "no staging left");
+        assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx");
+        assert_eq!(std::fs::read(model.join("tokens.txt")).unwrap(), b"old-tokens");
+
+        let root = scratch("deadline");
+        let scripted = Scripted::new([Reply::Serve(sense_voice_archive())]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let limits = Limits { unpack: Duration::ZERO, ..quick() };
+        let error = install(&plan, &scripted, limits).await.err().expect("expired deadline refused");
+        assert!(error.to_string().contains("解压超时"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left after timeout");
+    }
+
+    /// Truncating a valid compressed stream or corrupting its BZip2 footer must
+    /// fail even though every TAR member and terminator was already decoded.
+    #[tokio::test]
+    async fn r_tl_p0_6_truncated_and_corrupt_bzip_footer_are_refused() {
+        let valid = sense_voice_archive();
+        let mut corrupt_crc = valid.clone();
+        *corrupt_crc.last_mut().unwrap() ^= 0xFF;
+        let mut corrupt_magic = valid.clone();
+        corrupt_magic[valid.len() - 6] ^= 0xFF;
+        let cases = [
+            ("truncated 1", valid[..valid.len() - 1].to_vec()),
+            ("truncated 8", valid[..valid.len() - 8].to_vec()),
+            ("corrupt footer crc", corrupt_crc),
+            ("corrupt footer magic", corrupt_magic),
+        ];
+        for (label, bad) in cases {
+            let root = scratch("bad-footer");
+            let model = root.0.join(NATIVE_MODELS[0].id);
+            std::fs::create_dir_all(&model).unwrap();
+            std::fs::write(model.join("model.int8.onnx"), b"old-onnx").unwrap();
+            std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
+            let scripted = Scripted::new([Reply::Serve(bad)]);
+            let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+            let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+            assert!(error.contains("解压原生语音包失败"), "{label}: {error}");
+            assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "{label}: staging left");
+            assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx", "{label}");
+            assert_eq!(std::fs::read(model.join("tokens.txt")).unwrap(), b"old-tokens", "{label}");
+        }
+    }
+
+    fn bzip_tar(tar_bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn r_tl_p0_6_listing_and_metadata_obey_member_and_size_bounds() {
+        let root = scratch("member-bound");
+        let bytes = packed(&[("pkg/a", b"a"), ("pkg/b", b"b"), ("pkg/c", b"c")]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let limits = Limits { member_limit: 2, ..quick() };
+        let error = install(&plan, &scripted, limits).await.unwrap_err().to_string();
+        assert!(error.contains("条目过多"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+
+        let root = scratch("unpacked-bound");
+        let large = vec![0u8; 64 * 1024];
+        let bytes = packed(&[("pkg/a", &large)]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let limits = Limits { unpacked_limit: 1024, ..quick() };
+        let error = install(&plan, &scripted, limits).await.unwrap_err().to_string();
+        assert!(error.contains("体积超出上限") || error.contains("超过上限"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..10].copy_from_slice(b"longname\0\0");
+        header.set_mode(0o644);
+        header.set_size((MAX_MEMBER_META_LEN + 1) as u64);
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_cksum();
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[0u8; 512]);
+        let root = scratch("meta-bound");
+        let scripted = Scripted::new([Reply::Serve(bzip_tar(&raw))]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+        assert!(error.contains("元数据过大"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+
+        let long_name = format!("pkg/{}.bin", "a".repeat(MAX_MEMBER_PATH_LEN));
+        let mut name_data = long_name.into_bytes();
+        name_data.push(0);
+        let mut ext = tar::Header::new_gnu();
+        ext.as_old_mut().name[..17].copy_from_slice(b"././@LongLink\0\0\0\0");
+        ext.set_mode(0o644);
+        ext.set_size(name_data.len() as u64);
+        ext.set_entry_type(tar::EntryType::GNULongName);
+        ext.set_cksum();
+        let mut raw = ext.as_bytes().to_vec();
+        raw.extend_from_slice(&name_data);
+        let pad = (512 - (name_data.len() % 512)) % 512;
+        raw.extend_from_slice(&vec![0u8; pad]);
+        let mut file = tar::Header::new_gnu();
+        file.as_old_mut().name[..3].copy_from_slice(b"pkg");
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_cksum();
+        raw.extend_from_slice(file.as_bytes());
+        raw.extend_from_slice(&[b'x']);
+        raw.extend_from_slice(&vec![0u8; 511]);
+        raw.extend_from_slice(&[0u8; 1024]);
+        let root = scratch("path-bound");
+        let scripted = Scripted::new([Reply::Serve(bzip_tar(&raw))]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+        assert!(error.contains("路径过长"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+    }
+
+    #[tokio::test]
+    async fn r_tl_p0_6_cancel_during_extraction_keeps_old_install() {
+        let root = scratch("cancel-extract");
+        let model = root.0.join(NATIVE_MODELS[0].id);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.int8.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
+        let marker = "pkg/__test_cancel_marker__".to_owned();
+        *TEST_CANCEL_MEMBER.lock().unwrap() = Some(marker.clone());
+        TEST_CANCEL_MEMBER_HIT.store(false, Ordering::SeqCst);
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let model_name = format!("{dir}/model.int8.onnx");
+        let tokens_name = format!("{dir}/tokens.txt");
+        let bytes = packed(&[
+            (marker.as_str(), b"marker" as &[u8]),
+            (model_name.as_str(), b"new-onnx" as &[u8]),
+            (tokens_name.as_str(), b"new-tokens" as &[u8]),
+        ]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let result = install(&plan, &scripted, quick()).await;
+        *TEST_CANCEL_MEMBER.lock().unwrap() = None;
+        let error = result.unwrap_err().to_string();
+        assert!(TEST_CANCEL_MEMBER_HIT.load(Ordering::SeqCst), "cancel hook never reached extraction");
+        assert!(error.contains("安装已取消"), "{error}");
+        assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "staging left");
+        assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx");
+        assert_eq!(std::fs::read(model.join("tokens.txt")).unwrap(), b"old-tokens");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_tl_p0_6_unpack_keeps_exec_bits_and_plain_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("modes");
+        let mut tool = RawMember::file("pkg/bin/sherpa-onnx", b"#!/bin/sh\n");
+        tool.mode = 0o755;
+        let mut data = RawMember::file("pkg/lib/data", b"data");
+        data.mode = 0o600;
+        let archive = root.0.join("modes.tar.bz2");
+        let into = root.0.join("out");
+        std::fs::write(&archive, packed_members(&[tool, data])).unwrap();
+        std::fs::create_dir(&into).unwrap();
+        unpack_voice_archive(&archive, &into).unwrap();
+        assert_eq!(std::fs::metadata(into.join("pkg/bin/sherpa-onnx")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(into.join("pkg/lib/data")).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    /// R-TL-P0-6: publication swaps the finished tree in with one rename when the
+    /// target exists, so the target is never missing; the old tree is removed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn r_tl_p0_6_publication_exchanges_and_never_leaves_the_target_missing() {
+        let root = scratch("exchange");
+        let from = root.0.join("new");
+        let to = root.0.join("old");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("payload"), b"new").unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("payload"), b"old").unwrap();
+        replace_directory(&from, &to).await.unwrap();
+        assert_eq!(std::fs::read(to.join("payload")).unwrap(), b"new");
+        assert!(!from.exists(), "the old tree is removed");
+        assert_eq!(entries(&root.0), vec!["old".to_owned()]);
     }
 
     /// One reply of the loopback server.
@@ -6540,10 +9399,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_http_reports_status_timeouts_and_stalls() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let client = reqwest::Client::builder()
             .no_proxy()
             .user_agent("lyon-test")
@@ -6596,6 +9451,7 @@ mod tests {
             stall: Duration::from_millis(300),
             total: Duration::from_secs(5),
             unpack: Duration::from_secs(60),
+            ..quick()
         };
         let started = Instant::now();
         let reason = fetch_http(&client, &format!("{base}/{archive}"), &dest, limits)
@@ -6696,10 +9552,6 @@ mod tests {
     async fn native_download_gitee_rejoins_parts_and_checks_the_sum() {
         if !git_works() {
             eprintln!("skipping: git is not installed");
-            return;
-        }
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
             return;
         }
         let name = NATIVE_MODELS[0].archive_name;
@@ -6900,10 +9752,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_runtime_installs_from_the_first_source_only() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("runtime-first");
         let scripted = Scripted::new([
             Reply::Serve(runtime_archive()),
@@ -6962,10 +9810,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_rejects_incomplete_runtime_payloads() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let current = host();
         let other = if current == Host::Windows {
             Host::Linux
@@ -7043,10 +9887,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_windows_provider_only_dll_fails_over() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         // The verified Windows release layout minus onnxruntime.dll: only its
         // provider DLL is left, which the loader cannot start the executable with.
         let only_provider: Vec<(String, &'static [u8])> =
@@ -7104,10 +9944,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_rejects_incomplete_sensevoice_payloads() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let dir = NATIVE_MODELS[0].extracted_dir;
         let model = format!("{dir}/model.int8.onnx");
         let tokens = format!("{dir}/tokens.txt");
@@ -7140,10 +9976,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_aborted_attempts_leave_no_staging() {
-        if !git_works() || !tar_handles_bzip2() {
-            eprintln!("skipping: git or tar with bzip2 is not installed");
-            return;
-        }
         // An HTTP attempt abandoned mid-transfer leaves nothing behind.
         let (base, _) = serve_http(vec![Served::Stalling {
             sent: 8,
@@ -7344,6 +10176,72 @@ mod tests {
         ));
     }
 
+    /// R-TL-P0-6: `bin` and `lib` must be real directories. A link standing where
+    /// either belongs is never followed, so pointing at a complete runtime does not
+    /// make a payload recognised.
+    #[cfg(unix)]
+    #[test]
+    fn native_download_runtime_rejects_a_linked_bin_or_lib() {
+        let root = scratch("host-links");
+        let real = root.0.join("real");
+        let lay = |dir: &Path, files: &[(&str, &[u8])]| {
+            for (name, bytes) in files {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+            }
+        };
+        let unix: &[(&str, &[u8])] = &[
+            ("bin/sherpa-onnx-offline", b"binary"),
+            ("lib/libonnxruntime.so.1.17.1", b"ort"),
+            ("lib/libsherpa-onnx-c-api.so", b"api"),
+        ];
+        lay(&real, unix);
+        assert!(runtime_complete_for(&real, Host::Linux), "the real layout is recognised");
+
+        // A real `bin` beside a linked `lib`, then a linked `bin` beside a real `lib`.
+        let linked_lib = root.0.join("linked-lib");
+        lay(&linked_lib, &unix[..1]);
+        std::os::unix::fs::symlink(real.join("lib"), linked_lib.join("lib")).unwrap();
+        assert!(
+            !runtime_complete_for(&linked_lib, Host::Linux),
+            "a linked lib is not a runtime"
+        );
+        let linked_bin = root.0.join("linked-bin");
+        lay(&linked_bin, &unix[1..]);
+        std::os::unix::fs::symlink(real.join("bin"), linked_bin.join("bin")).unwrap();
+        assert!(
+            !runtime_complete_for(&linked_bin, Host::Linux),
+            "a linked bin is not a runtime"
+        );
+
+        // The same on Windows, where a linked `lib` is the only place the loader
+        // would find onnxruntime.dll.
+        let real_win = root.0.join("real-win");
+        lay(
+            &real_win,
+            &[
+                ("bin/sherpa-onnx-offline.exe", b"binary"),
+                ("lib/onnxruntime.dll", b"ort"),
+            ],
+        );
+        assert!(runtime_complete_for(&real_win, Host::Windows));
+        let linked_win = root.0.join("linked-win");
+        lay(&linked_win, &[("bin/sherpa-onnx-offline.exe", b"binary")]);
+        std::os::unix::fs::symlink(real_win.join("lib"), linked_win.join("lib")).unwrap();
+        assert!(
+            !runtime_complete_for(&linked_win, Host::Windows),
+            "a linked lib holding onnxruntime.dll is not a runtime"
+        );
+
+        // Neither linked layout is found as an installed runtime below a base.
+        let base = scratch("host-links-base");
+        std::fs::rename(&linked_lib, base.0.join("linked-lib")).unwrap();
+        std::fs::rename(&linked_bin, base.0.join("linked-bin")).unwrap();
+        assert!(sherpa_bin_in(&base.0).is_none(), "a linked runtime is never installed");
+        assert!(runtime_dir_in(&base.0).is_none(), "no candidate below the base is complete");
+    }
+
     #[test]
     fn native_download_model_selectors_ignore_empty_files() {
         // Fixed INT8 requirement: an empty INT8 file next to a valid FP one never
@@ -7418,37 +10316,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_download_publication_restores_the_old_target_when_cancelled_or_failed() {
-        // The new directory cannot be renamed in, so the publication keeps retrying
-        // with the old target already moved aside; an abort while it retries must put
-        // the old target back and leave no `.unusable` directory.
-        let root = scratch("publish-abort");
-        let target = root.0.join("sensevoice-small");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("old.onnx"), b"old").unwrap();
-        let missing = root.0.join("missing-staging");
-        let aborted = tokio::time::timeout(
-            Duration::from_millis(80),
-            replace_directory(&missing, &target),
-        )
-        .await;
-        assert!(
-            aborted.is_err(),
-            "the failing rename retried past the abort"
-        );
-        assert_eq!(
-            std::fs::read(target.join("old.onnx")).unwrap(),
-            b"old",
-            "the old target was not put back after the abort"
-        );
-        assert_eq!(
-            entries(&root.0),
-            vec!["sensevoice-small".to_owned()],
-            "an .unusable directory stayed behind after the abort"
-        );
-
-        // The same when the retries run out and the publication reports the error.
-        let root = scratch("publish-failed");
+    async fn native_download_publication_leaves_the_old_target_untouched_when_it_fails() {
+        // A staging directory that cannot be exchanged in makes the publication fail
+        // outright: the old target is never moved aside, so it stays in place and no
+        // `.unusable` directory appears.
+        let root = scratch("publish-missing");
         let target = root.0.join("sensevoice-small");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("old.onnx"), b"old").unwrap();
@@ -7457,7 +10329,7 @@ mod tests {
         assert_eq!(
             std::fs::read(target.join("old.onnx")).unwrap(),
             b"old",
-            "the old target was not put back after the failure"
+            "the old target was disturbed by a failed publication"
         );
         assert_eq!(
             entries(&root.0),
@@ -7476,7 +10348,18 @@ mod tests {
         let from = root.0.join("new-model");
         std::fs::create_dir_all(&from).unwrap();
         std::fs::write(from.join("model.onnx"), b"new").unwrap();
-        replace_directory(&from, &target).await.unwrap();
+        if !replaces_existing(&from, &target).await {
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"old file",
+                "the old file stays at the destination"
+            );
+            assert_eq!(
+                entries(&root.0),
+                vec!["new-model".to_owned(), "sensevoice-small".to_owned()]
+            );
+            return;
+        }
         assert!(
             target.is_dir()
                 && !std::fs::symlink_metadata(&target)
@@ -7503,7 +10386,16 @@ mod tests {
             let from = root.0.join("new-model");
             std::fs::create_dir_all(&from).unwrap();
             std::fs::write(from.join("model.onnx"), b"new").unwrap();
-            replace_directory(&from, &target).await.unwrap();
+            if !replaces_existing(&from, &target).await {
+                assert!(
+                    std::fs::symlink_metadata(&target)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "the link stays at the destination"
+                );
+                return;
+            }
             assert_eq!(std::fs::read(target.join("model.onnx")).unwrap(), b"new");
             assert_eq!(
                 std::fs::read(elsewhere.0.join("keep.txt")).unwrap(),
@@ -8276,6 +11168,7 @@ mod tests {
         assert!(update.contains("install_builtin_voice"), "lyon install bundles the voice model");
         // A voice runtime failure after the executable is installed must not propagate.
         let install = update.split("fn install_with<").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(install.contains("skip_voice_env: Option<&OsStr>"), "install_with takes injected skip_voice_env:\n{install}");
         assert!(install.contains("Err(error) => crate::t!("), "voice errors fold into the report:\n{install}");
         assert!(!install.contains("?"), "no `?` after the executable copy:\n{install}");
     }
@@ -8373,8 +11266,8 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "victim");
             // RFC 6455 nonces and masks come from the OS CSPRNG: two draws never
             // coincide, never come back all-zero, and the nonce is 16 bytes of base64.
-            let a = crate::voice_daemon::random_bytes_for_test::<32>().expect("OS random source");
-            let b = crate::voice_daemon::random_bytes_for_test::<32>().expect("OS random source");
+            let a = crate::voice_daemon::random_bytes::<32>().expect("OS random source");
+            let b = crate::voice_daemon::random_bytes::<32>().expect("OS random source");
             assert_ne!(a, b, "two draws differ");
             assert!(a.iter().any(|&x| x != 0) && b.iter().any(|&x| x != 0), "not a zero buffer");
             assert!(a.iter().any(|&x| x != 0xFF), "not a constant buffer");
@@ -9032,10 +11925,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_windows_empty_bin_dll_does_not_shadow_valid_lib() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         // The release layout with bin/onnxruntime.dll emptied while lib keeps a valid
         // copy: the loader would take the empty bin copy first, so this must not install.
         let mut files = runtime_release(Host::Windows, true, true);
@@ -9344,7 +12233,16 @@ mod tests {
             let from = root.0.join("new-model");
             std::fs::create_dir_all(&from).unwrap();
             std::fs::write(from.join("model.onnx"), b"new").unwrap();
-            replace_directory(&from, &target).await.unwrap();
+            if !replaces_existing(&from, &target).await {
+                assert!(
+                    std::fs::symlink_metadata(&target)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "the dangling link stays at the destination"
+                );
+                return;
+            }
             assert_eq!(
                 std::fs::read(target.join("model.onnx")).unwrap(),
                 b"new",
@@ -9430,73 +12328,7 @@ mod tests {
         }
     }
 
-    /// How Linux speech is invoked: `--` always precedes the text so a reply that
-    /// starts with `-` cannot become an option, Chinese text gets a Chinese voice on
-    /// espeak, and `spd-say` is told to wait so that a later cancel interrupts it
-    /// (`-C`) instead of only killing the client process.
-    #[derive(Debug)]
-    pub(crate) struct TtsCommand {
-        pub program: &'static str,
-        pub args: Vec<std::ffi::OsString>,
-    }
-
-    /// `spd-say -C`: stops whatever the speech daemon is still saying.
-    pub(crate) fn tts_cancel_command() -> Option<TtsCommand> {
-        which_tts("spd-say").then(|| TtsCommand {
-            program: "spd-say",
-            args: vec!["-C".into()],
-        })
-    }
-
-    /// The first Linux synthesizer that is installed, with `text` as its last argument.
-    pub(crate) fn tts_command_for(text: &str) -> Option<TtsCommand> {
-        let program = ["spd-say", "espeak-ng", "espeak"]
-            .into_iter()
-            .find(|bin| which_tts(bin))?;
-        Some(TtsCommand {
-            program,
-            args: tts_args_for(program, text),
-        })
-    }
-
-    /// The arguments for `program` and `text`: `-w` so spd-say waits (and `-C` can
-    /// interrupt it), `-v zh` for Chinese text on espeak, `--`, then the spoken text.
-    pub(crate) fn tts_args_for(program: &str, text: &str) -> Vec<std::ffi::OsString> {
-        let mut args: Vec<std::ffi::OsString> = Vec::new();
-        if program == "spd-say" {
-            args.push("-w".into());
-        } else if text.chars().any(is_cjk_char) {
-            args.extend(["-v".into(), "zh".into()]);
-        }
-        args.push("--".into());
-        args.push(speech_safe(text).into());
-        args
-    }
-
-    fn which_tts(bin: &str) -> bool {
-        std::env::var_os("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
-    }
-
-    fn is_cjk_char(c: char) -> bool {
-        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF)
-    }
-
-    /// Spoken text with option-looking and shell-looking tokens removed, so a reply
-    /// quoting a command line is read as words, never as flags for the synthesizer.
-    pub(crate) fn speech_safe(text: &str) -> String {
-        text.split_whitespace()
-            .filter(|word| {
-                let flags_only = word.starts_with('-')
-                    && word.trim_start_matches('-').chars().all(|c| c.is_ascii_alphanumeric());
-                !flags_only
-                    && !word.contains(['$', '`', ';', '&', '|'])
-                    && !word.starts_with('(')
-                    && !word.ends_with(')')
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
+    use super::tts::{speech_safe, tts_args_for, tts_command_for, tts_cancel_command};
 
     #[test]
     fn lnx_p2_1_rust_tts_safety() {
@@ -9799,6 +12631,253 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn win_p1_16_private_recording_plan_falls_back_across_readonly_and_failing_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "lyon-p1-16-recordings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("model")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = root.join("model").join("model.int8.onnx");
+        let tokens = root.join("model").join("tokens.txt");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&tokens, b"t").unwrap();
+        let model_files = vec![model, tokens];
+
+        let not_a_dir = root.join("blocked");
+        std::fs::write(&not_a_dir, b"file").unwrap();
+        let readonly = root.join("readonly");
+        let fallback = root.join("fallback");
+        std::fs::create_dir_all(&readonly).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let (guard, plan) = create_recording_with_plan_in(
+            b"audio-bytes",
+            &model_files,
+            &[not_a_dir, readonly.clone(), fallback.clone()],
+        )
+        .expect("fallback recording is planned");
+        if euid != 0 {
+            assert_eq!(guard.path().parent(), Some(fallback.as_path()));
+            assert!(std::fs::read_dir(&readonly).unwrap().next().is_none());
+        }
+        assert_eq!(plan.relative.len(), 3);
+        assert_eq!(plan.relative[0], "model.int8.onnx");
+        assert_eq!(plan.relative[1], "tokens.txt");
+        assert!(plan.relative[2].is_ascii());
+        assert!(plan.relative[2].starts_with("../"));
+        assert_eq!(std::fs::read(guard.path()).unwrap(), b"audio-bytes");
+        let recorded = guard.path().to_path_buf();
+        drop(guard);
+        assert!(!recorded.exists(), "fallback recording is removed on drop");
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Every candidate's scratch file is cleaned when planning fails because
+        // both roots need non-ASCII path names and 8.3 aliases are not used.
+        let unicode_model = root.join("模型目录");
+        let unicode_candidate = root.join("临时目录");
+        std::fs::create_dir_all(&unicode_model).unwrap();
+        std::fs::create_dir_all(&unicode_candidate).unwrap();
+        let unicode_target = unicode_model.join("model.int8.onnx");
+        std::fs::write(&unicode_target, b"m").unwrap();
+        let error = create_recording_with_plan_in(
+            b"secret",
+            &[unicode_target],
+            &[unicode_candidate.clone()],
+        )
+        .err()
+        .expect("unreachable ASCII-relative plan must fail");
+        assert!(error.contains("ASCII"), "{error}");
+        assert!(error.contains("8.3"), "{error}");
+        assert!(
+            std::fs::read_dir(&unicode_candidate).unwrap().next().is_none(),
+            "failed planning removes the scratch recording"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn win_p1_16_fake_sherpa_reads_relative_wav_from_unicode_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "lyon-p1-16-fake-{}-张三 with space",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let voice = root.join("voice");
+        let model_dir = voice.join("models").join("sensevoice-small");
+        let runtime_bin_dir = root.join("runtime").join("bin");
+        let out_dir = root.join("out");
+        for dir in [&model_dir, &runtime_bin_dir, &out_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = model_dir.join("model.int8.onnx");
+        let tokens = model_dir.join("tokens.txt");
+        std::fs::write(&model, b"model-data").unwrap();
+        std::fs::write(&tokens, b"token-data").unwrap();
+        let exe = runtime_bin_dir.join("sherpa-onnx-offline");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nout=\"{}\"\npwd > \"$out/cwd.txt\"\n\
+             : > \"$out/args.txt\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$out/args.txt\"; done\n\
+             for last do :; done\ncp \"$last\" \"$out/read.wav\"\n\
+             printf '%s\\n' '{{\"text\":\"<|zh|>你好 世界<|nospeech|>\",\"lang\":\"zh\"}}'\n",
+            out_dir.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let audio = b"RIFF-private-fixed-wav-bytes";
+        let (guard, plan) = create_recording_with_plan_in(
+            audio,
+            &[model, tokens],
+            &[voice.clone()],
+        )
+        .expect("unicode root recording is planned");
+        assert!(plan.cwd.ends_with("sensevoice-small"));
+        assert!(plan.relative.iter().all(|arg| arg.is_ascii()));
+        assert_eq!(plan.relative[0], "model.int8.onnx");
+        assert_eq!(plan.relative[1], "tokens.txt");
+        assert!(plan.relative[2].ends_with(".wav"));
+
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.current_dir(&plan.cwd);
+        cmd.env("LYON_TEST_SHREPA_OUT", &out_dir);
+        cmd.arg("--num-threads=2")
+            .arg(format!("--sense-voice-model={}", plan.relative[0]))
+            .arg(format!("--tokens={}", plan.relative[1]))
+            .arg(&plan.relative[2]);
+        let recording_path = guard.path().to_path_buf();
+        let output = run_native_decoder(cmd, guard)
+            .await
+            .expect("fake sherpa runs through the production decoder runner");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (text, lang) = parse_sherpa_output(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        )
+        .expect("deterministic recognition output");
+        assert_eq!(text, "你好 世界");
+        assert_eq!(lang, "zh");
+
+        let cwd_seen = std::fs::read_to_string(out_dir.join("cwd.txt")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd_seen.trim()).unwrap(),
+            std::fs::canonicalize(&plan.cwd).unwrap(),
+            "child cwd is the Unicode model directory"
+        );
+        let args_seen = std::fs::read_to_string(out_dir.join("args.txt")).unwrap();
+        let args: Vec<&str> = args_seen.lines().collect();
+        assert_eq!(
+            args,
+            [
+                "--num-threads=2",
+                "--sense-voice-model=model.int8.onnx",
+                "--tokens=tokens.txt",
+                plan.relative[2].as_str()
+            ]
+        );
+        assert!(args.iter().all(|arg| arg.is_ascii()));
+        assert_eq!(std::fs::read(out_dir.join("read.wav")).unwrap(), audio);
+        assert!(
+            !recording_path.exists(),
+            "completed decode deletes the scratch recording"
+        );
+
+        // Cancellation while a real blocking child has the WAV open kills and
+        // reaps the child before the recording is removed (important on Windows,
+        // where an open reader causes a sharing violation).
+        let names_before = std::fs::read_dir(&voice).unwrap().count();
+        let model_files = vec![
+            model_dir.join("model.int8.onnx"),
+            model_dir.join("tokens.txt"),
+        ];
+        let blocking_exe = runtime_bin_dir.join("sherpa-blocking");
+        let blocking_script = format!(
+            "#!/bin/sh\nset -eu\nout=\"{}\"\nfor last do :; done\n\
+             exec 9<\"$last\"\n\
+             cat \"$last\" > \"$out/cancel-read.wav\"\n\
+             printf '%s\\n' \"$$\" > \"$out/cancel-pid.txt\"\n\
+             : > \"$out/cancel-ready\"\nexec sleep 60\n",
+            out_dir.display()
+        );
+        std::fs::write(&blocking_exe, blocking_script).unwrap();
+        std::fs::set_permissions(&blocking_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (recording, plan) = create_recording_with_plan_in(
+            b"secret",
+            &model_files,
+            &[voice.clone()],
+        )
+        .expect("planned before cancellation");
+        let cancelled_path = recording.path().to_path_buf();
+        let mut cmd = tokio::process::Command::new(&blocking_exe);
+        cmd.current_dir(&plan.cwd);
+        cmd.env("LYON_TEST_SHREPA_OUT", &out_dir);
+        cmd.arg(format!("--sense-voice-model={}", plan.relative[0]))
+            .arg(format!("--tokens={}", plan.relative[1]))
+            .arg(&plan.relative[2]);
+        let mut future = Box::pin(run_native_decoder(cmd, recording));
+        let ready = out_dir.join("cancel-ready");
+        tokio::select! {
+            result = &mut future => {
+                panic!(
+                    "blocking fake decoder unexpectedly finished: {:?}",
+                    result.map(|output| output.status)
+                );
+            }
+            _ = async {
+                for _ in 0..1000 {
+                    if ready.exists() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("blocking fake decoder never opened the WAV");
+            } => {}
+        }
+        assert_eq!(
+            std::fs::read(out_dir.join("cancel-read.wav")).unwrap(),
+            b"secret",
+            "blocking decoder opened and read the WAV before cancellation"
+        );
+        assert_eq!(
+            std::fs::read_dir(&voice).unwrap().count(),
+            names_before + 1,
+            "scratch recording exists while the child blocks"
+        );
+        let pid = std::fs::read_to_string(out_dir.join("cancel-pid.txt"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        drop(future);
+        assert!(
+            unsafe { libc::kill(pid, 0) } != 0,
+            "cancelled decode left child {pid} running"
+        );
+        assert!(
+            !cancelled_path.exists(),
+            "cancelled decode removed the recording after terminating the child"
+        );
+        assert_eq!(
+            std::fs::read_dir(&voice).unwrap().count(),
+            names_before,
+            "cancelled decode leaves no recording"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// F6: the legacy engine and model path are normalised away with the rest of
     /// the stale shape, so a migrated config is capture-ready as soon as the
     /// native assets exist instead of being locked out forever.
@@ -9829,6 +12908,32 @@ mod tests {
         assert_eq!(current.schema_version, VOICE_SCHEMA_VERSION);
     }
 
+    /// WIN-P1-15: the `UnsafeCell` import belongs to the module that uses it, so the
+    /// Windows build compiles without a sibling-only import inside `winmm_capture`.
+    #[test]
+    fn voice_r64_unsafecell_import_lives_in_the_consuming_capture_module() {
+        let source = include_str!("voice.rs");
+        let production = &source[..source.find("\nmod tests {").expect("tests module")];
+        let winmm = production.find("mod winmm_capture").expect("winmm_capture");
+        let platform = production
+            .rfind("mod platform_capture")
+            .expect("platform_capture");
+        assert!(winmm < platform, "winmm_capture precedes platform_capture");
+        assert!(
+            !production[winmm..platform].contains("UnsafeCell"),
+            "winmm_capture must not carry the UnsafeCell import"
+        );
+        let import = production
+            .rfind("use std::cell::UnsafeCell;")
+            .expect("UnsafeCell import");
+        assert!(import > platform, "the import must live in platform_capture");
+        assert_eq!(
+            production.matches("use std::cell::UnsafeCell;").count(),
+            1,
+            "exactly one UnsafeCell import"
+        );
+    }
+
     #[test]
     fn voice_v3_normalize_legacy_migrates_v0_json_and_preserves_v3_toggles() {
         let legacy_json = r#"{
@@ -9851,7 +12956,7 @@ mod tests {
         assert_eq!(cfg.model, BUILTIN_MODEL_ID);
         assert_eq!(cfg.local_engine, "native");
         assert!(cfg.local_http_url.is_empty());
-        assert!(cfg.polish, "v0 -> v3 one-time migration enables Layer-2 polish");
+        assert!(!cfg.polish, "legacy default-on polish is not informed consent");
         assert!(cfg.streaming_subtitles, "v0 -> v3 one-time migration enables live subtitles");
         assert!(!cfg.normalize_legacy(), "migrated v3 config is stable");
 
@@ -9931,5 +13036,652 @@ mod tests {
             assert!(victim.is_file(), "symlink target must remain untouched");
             assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-delete");
         }
+    }
+
+    fn fake_chat_server(
+        delay: std::time::Duration,
+        body_text: Option<&'static str>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(delay);
+                if let Some(text) = body_text {
+                    let body = json!({"choices":[{"message":{"content":text}}]}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    #[tokio::test]
+    async fn voice_remote_polish_requires_endpoint_bound_consent_and_cancels_on_revoke() {
+        let clause = "帮我修一下 terminal.rs 的 bug";
+        let (base, hits) = fake_chat_server(Duration::ZERO, Some(clause));
+        let model = Model::new(&base, None, "m").unwrap();
+        let client = reqwest::Client::new();
+
+        // Default off / legacy migration is not consent.
+        let default = VoiceConfig::default();
+        assert!(!default.polish);
+        assert!(!polish_allowed(&default, &model));
+        assert_eq!(polish_clause_async(&client, &model, clause, &default, None).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "default config must not contact model");
+
+        let polish_only = VoiceConfig { polish: true, ..Default::default() };
+        assert_eq!(polish_clause_async(&client, &model, clause, &polish_only, None).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "polish without confirmed endpoint must not send");
+
+        let mut consented = VoiceConfig { polish: true, ..Default::default() };
+        consented.consent_endpoint = endpoint_identity(&model);
+        consented.consent_model = model.name.clone();
+        assert!(polish_allowed(&consented, &model));
+        assert!(privacy_disclosure(&consented, Some(&model)).contains("已确认"));
+        assert!(!privacy_disclosure(&polished_unconsented(&consented), Some(&model)).contains("已确认"));
+        let out = polish_clause_async(&client, &model, clause, &consented, None).await;
+        assert_eq!(out.as_deref(), Some(clause));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Endpoint change invalidates the binding.
+        let (other_base, other_hits) = fake_chat_server(Duration::ZERO, Some(clause));
+        let other = Model::new(&other_base, None, "m").unwrap();
+        assert!(!consent_matches(&consented, &other));
+        assert_eq!(polish_clause_async(&client, &other, clause, &consented, None).await, None);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        // Revoke during an in-flight request cancels it immediately.
+        let (slow_base, slow_hits) = fake_chat_server(Duration::from_secs(2), Some(clause));
+        let slow = Model::new(&slow_base, None, "m").unwrap();
+        let mut slow_cfg = VoiceConfig { polish: true, ..Default::default() };
+        slow_cfg.consent_endpoint = endpoint_identity(&slow);
+        slow_cfg.consent_model = slow.name.clone();
+        let task = tokio::spawn({
+            let client = client.clone();
+            let cfg = slow_cfg.clone();
+            async move { polish_clause_async(&client, &slow, clause, &cfg, None).await }
+        });
+        for _ in 0..50 {
+            if slow_hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(slow_hits.load(Ordering::SeqCst) > 0, "request reached endpoint");
+        let start = Instant::now();
+        revoke_polish_policy();
+        assert_eq!(task.await.unwrap(), None);
+        assert!(start.elapsed() < Duration::from_millis(500), "revoke canceled in-flight request");
+
+        // Revoking without any subscriber must still be retained: the next authorized
+        // request captures the new epoch and must succeed instead of being cancelled.
+        revoke_polish_policy();
+        let reauthorized = polish_clause_async(&client, &model, clause, &consented, None).await;
+        assert_eq!(reauthorized.as_deref(), Some(clause), "reauthorized request must not be cancelled");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn policy_epoch_retains_revocation_before_subscription() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let epoch = epoch_of(&tx);
+        drop(rx);
+        let next = bump_policy_epoch(&tx);
+        assert_ne!(next, epoch);
+        assert_eq!(epoch_of(&tx), next, "watch value must stay authoritative without receivers");
+        tokio::time::timeout(Duration::from_millis(100), revoked_at(&tx, epoch))
+            .await
+            .expect("revocation before subscription is retained");
+    }
+
+    #[tokio::test]
+    async fn policy_epoch_reauthorization_survives_until_next_revoke() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        bump_policy_epoch(&tx);
+        drop(rx);
+        let current = epoch_of(&tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), revoked_at(&tx, current))
+                .await
+                .is_err(),
+            "a request started after revocation must not be cancelled"
+        );
+        bump_policy_epoch(&tx);
+        tokio::time::timeout(Duration::from_millis(100), revoked_at(&tx, current))
+            .await
+            .expect("only a later revocation cancels the reauthorized request");
+    }
+
+    #[tokio::test]
+    async fn policy_epoch_revoke_cancels_in_flight_wait() {
+        let tx = Arc::new(tokio::sync::watch::channel(0u64).0);
+        let epoch = epoch_of(&tx);
+        let waiter_tx = tx.clone();
+        let mut waiter = tokio::spawn(async move { revoked_at(&waiter_tx, epoch).await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "waiter is in flight before revocation");
+        bump_policy_epoch(&tx);
+        tokio::time::timeout(Duration::from_millis(200), &mut waiter)
+            .await
+            .expect("revocation wakes the in-flight waiter")
+            .unwrap();
+    }
+
+    fn polished_unconsented(cfg: &VoiceConfig) -> VoiceConfig {
+        let mut c = cfg.clone();
+        c.consent_endpoint.clear();
+        c
+    }
+
+    #[tokio::test]
+    async fn streaming_abort_all_tasks_cancels_queued_polish_and_fallback() {
+        let mut session = StreamSession::default();
+        session.committed.push("a".into());
+        let h = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(30)).await; Some("x".to_string()) });
+        session.attach_polish(Some(h));
+        session.abort_all_tasks();
+        assert!(session.polish.iter().all(Option::is_none));
+        assert!(session.fallback_indexes.is_empty());
+    }
+
+
+    #[test]
+    fn r_tl_p0_6_windows_installer_extracts_voice_without_external_tar() {
+        let ps1 = include_str!("../install.ps1");
+        let code: Vec<&str> =
+            ps1.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).collect();
+        let code = code.join("\n");
+        assert!(!code.contains("tar.exe"), "no system or Git Bash tar.exe call:\n{code}");
+        assert!(!code.contains("-xjf"), "no external tar extraction flags");
+        assert!(!code.contains("ExtractToDirectory"), "no bulk ZIP extraction");
+        assert!(code.contains("--extract-voice-archive=$archive"), "voice archive goes through lyon.exe");
+        assert!(code.contains("--extract-voice-into=$stage"), "voice extraction targets a private stage");
+        let voice = code.find("function Save-VoiceAsset").expect("Save-VoiceAsset");
+        let tail = &code[voice..];
+        assert!(tail.contains("& $exe \"--extract-voice-archive=$archive\""));
+        assert!(tail.contains("function Install-Voice([Net.Http.HttpClient]$client, [string]$tmp, [string]$exe)"));
+        assert!(tail.contains("Save-VoiceAsset $client $tmp $voiceModel $voiceModelsDir 'model' $exe"));
+        assert!(tail.contains("Save-VoiceAsset $client $tmp $voiceRuntime $voiceRuntimeDir 'runtime' $exe"));
+        assert!(tail.contains("if ($LASTEXITCODE -ne 0"), "extraction exit status is checked");
+        assert!(tail.contains("Test-VoicePayload $kind $staged"), "payload checked before publication");
+        let main = include_str!("../src/main.rs");
+        assert!(main.contains("voice::unpack_voice_archive(&archive, &into)"));
+        assert!(main.contains("extract_voice_archive: Option<PathBuf>")
+            && main.contains("#[arg(long, hide = true"));
+    }
+
+    #[test]
+    fn r_tl_p0_6_x_windows_installer_contract_offline_zip() {
+        let raw = include_str!("../install.ps1");
+        let ps1: Vec<&str> = raw.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).collect();
+        let code = ps1.join("\n");
+        let find = |needle: &str| ps1.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing {needle}"));
+        // Both offline and remote flows hash the stream, bound it, and extract
+        // through the same production helper before any version probe.
+        let expand = find("function Expand-LyonExecutable");
+        let expand_end = find("function Initialize-LyonPathScopes");
+        let body = &ps1[expand..expand_end];
+        let max_check = body.iter().position(|l| l.contains("if ($stream.Length -gt $maxExeBytes)"))
+            .expect("archive size check");
+        let required = body.iter().position(|l| l.contains("Assert-ArchiveHash $stream $name $sums -Required:$Required"))
+            .expect("checksum validation");
+        let zip_open = body.iter().position(|l| l.contains("ZipArchive]::new($stream"))
+            .expect("zip open");
+        assert!(max_check < required && required < zip_open, "size check, checksum, then ZIP parse");
+        assert!(code.contains("Expand-LyonExecutable $stream $name $sums $stage -Required:$isZip -IsZip:$isZip"));
+        assert!(code.contains("Expand-LyonExecutable $stream $asset (Join-Path $tmp 'SHA256SUMS') $stage -Required -IsZip"));
+        assert_eq!(code.matches("Expand-LyonExecutable").count(), 3);
+        assert_eq!(code.matches("Copy-BoundedStream").count(), 3);
+        assert!(code.contains("Copy-BoundedStream $entryStream $stage $entry.Length $maxExeBytes"));
+        assert!(code.contains("Copy-BoundedStream $stream $stage $stream.Length $maxExeBytes"));
+        assert!(!code.contains("ExtractToFile"));
+        assert!(!code.contains("ExtractToDirectory"));
+        assert!(code.contains("if ($Required) { throw \"Missing SHA256SUMS beside $name\" }"));
+        assert!(code.contains("if ($hashes.Count -gt 1) { throw \"Duplicate SHA-256 entries"));
+        assert!(code.contains("if ($hashes.Count -eq 0) { throw \"Missing SHA-256 for $name in SHA256SUMS\" }"));
+        assert!(code.contains("if ($digest -ne $hashes[0].ToLowerInvariant()) { throw \"Mismatched SHA-256"));
+        assert!(code.contains("SHA256SUMS must not have a BOM"));
+        assert!(code.contains("SHA256SUMS is not valid UTF-8"));
+        assert!(code.contains("$maxManifestBytes = 1MB") && code.contains("$maxExeBytes = 512MB"));
+        // Exact single regular root entry; no traversal, absolute, drive, UNC, ADS,
+        // symlink or reparse metadata, empty exe or extra entries can pass.
+        assert_eq!(code.matches("Expected exactly one regular lyon.exe in the ZIP").count(), 2);
+        assert_eq!(code.matches("if ($zip.Entries.Count -ne 1)").count(), 1);
+        assert_eq!(code.matches("if ($entry.FullName -cne 'lyon.exe' -or $entry.Length -le 0").count(), 1);
+        assert_eq!(code.matches("($entry.ExternalAttributes -band 0x410)").count(), 1);
+        assert_eq!(code.matches("-band 0xF000) -notin 0,0x8000").count(), 1);
+        assert_eq!(code.matches("Staged lyon.exe is missing or empty").count(), 1);
+        assert_eq!(code.matches("$newVer = Get-ExeVersion $stage 'staged lyon.exe'").count(), 2);
+        assert_eq!(code.matches("if ($stage -and (Test-Path -LiteralPath $stage -PathType Leaf))").count(), 2);
+        let ver_fn = find("function Get-ExeVersion([string]$path, [string]$label)");
+        let ver_body = ps1[ver_fn..ver_fn + 10].join("\n");
+        assert!(ver_body.contains("$code -ne 0") && ver_body.contains("if ($code -ne 0 -or $text -notmatch '\\ALyon ([0-9]+\\.[0-9]+\\.[0-9]+"));
+        let replace = find("[IO.File]::Replace($stage, $exe, $backup)");
+        assert!(replace < find("function Restore-PreviousExe"));
+        // One shared transaction verifies the installed executable, snapshots
+        // both PATH scopes, applies them, then commits by deleting the backup.
+        let trans = find("function Install-LyonStagedExe");
+        let trans_end = find("function Install-LyonFile");
+        let tb = &ps1[trans..trans_end];
+        let tfind = |needle: &str| tb.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing transaction {needle}"));
+        let swap = tfind("$backup = Install-StagedExe $stage $exe");
+        let installed = tfind("$installedVer = Get-ExeVersion $exe 'installed lyon.exe'");
+        let snapshots = tfind("$pathSnapshot = Initialize-LyonPathScopes");
+        let scopes = tfind("Set-LyonPathScopes $installDir $pathSnapshot");
+        let committed = scopes + tb[scopes..].iter().position(|l| l.contains("$swapped = $false")).expect("commit clears swapped");
+        let cleanup = tfind("Remove-Item -LiteralPath $backup -Force");
+        assert!(swap < installed && installed < snapshots && snapshots < scopes && scopes < committed && committed < cleanup);
+        let tb_text = tb.join("\n");
+        assert!(tb_text.contains("Restore-LyonPathScopes $pathSnapshot"));
+        assert!(tb_text.contains("Restore-PreviousExe $exe $backup"));
+        let init = find("function Initialize-LyonPathScopes");
+        let init_text = ps1[init..init + 6].join("\n");
+        assert!(init_text.contains("'User','Process'"));
+        let restore = find("function Restore-LyonPathScopes");
+        let restore_text = ps1[restore..restore + 8].join("\n");
+        assert!(restore_text.contains("'User','Process'"));
+        // Voice files are installed into models/ and runtime/ under <voice>; opt-out stays.
+        assert!(code.contains("-SkipVoice") && code.contains("LYON_SKIP_VOICE"));
+        assert!(code.contains("Write-Warning \"voice bundle not installed;"));
+    }
+    #[cfg(unix)]
+    fn installer_zip(data: &[u8], forged_uncompressed: Option<u32>) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("lyon.exe", zip::write::FileOptions::default()).unwrap();
+        w.write_all(data).unwrap();
+        let mut bytes: Vec<u8> = w.finish().unwrap().into_inner();
+        let mut patched = 0;
+        for i in 0..bytes.len().saturating_sub(46) {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                bytes[i + 4..i + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+                bytes[i + 38..i + 42].copy_from_slice(&(0o100644u32 << 16).to_le_bytes());
+                if let Some(declared) = forged_uncompressed {
+                    bytes[i + 24..i + 28].copy_from_slice(&declared.to_le_bytes());
+                }
+                patched += 1;
+            } else if let Some(declared) = forged_uncompressed {
+                if &bytes[i..i + 4] == b"PK\x03\x04" {
+                    bytes[i + 22..i + 26].copy_from_slice(&declared.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(patched, 1, "one central directory record");
+        bytes
+    }
+
+    /// Drives the production PowerShell functions under `pwsh` with hostile
+    /// manifest/ZIP fixtures and a fake Windows version/probe/PATH boundary.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_6_windows_installer_pwsh_fixtures() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let pwsh = std::env::var_os("LYON_PWSH")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let path = std::env::var_os("PATH")?;
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("pwsh"))
+                    .find(|candidate| candidate.is_file())
+            });
+        let Some(pwsh) = pwsh else {
+            eprintln!("skipping pwsh installer fixtures: pwsh not found");
+            return;
+        };
+        let root = scratch("pwsh-installer");
+        let base = &root.0;
+        let fixtures = base.join("fixtures");
+        let hash_hex = |bytes: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            hex(&h.finalize())
+        };
+        let zip_new = installer_zip(b"MZnew-payload", None);
+        let zip_forged = installer_zip(b"MZforged-payload-long", Some(4));
+        let forged_central = zip_forged.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        assert_eq!(u32::from_le_bytes(zip_forged[forged_central + 24..forged_central + 28].try_into().unwrap()), 4);
+        let name = "lyon-windows-x86_64.zip";
+        let manifest = |hash: &str, entry: &str| format!("{hash}  {entry}\n");
+        let write_variant = |variant: &str, archive: &[u8], sums: Option<String>| {
+            let dir = fixtures.join(variant);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), archive).unwrap();
+            if let Some(sums) = sums {
+                std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+            }
+        };
+        let good_zip_hash = hash_hex(&zip_new);
+        let good_forged_hash = hash_hex(&zip_forged);
+        write_variant("missing_manifest", &zip_new, None);
+        write_variant("missing_entry", &zip_new, Some(manifest(&good_zip_hash, "other.zip")));
+        write_variant("malformed", &zip_new, Some("not-a-checksum line\n".into()));
+        write_variant(
+            "duplicate",
+            &zip_new,
+            Some(format!("{good_zip_hash}  {name}\n{good_zip_hash}  {name}\n")),
+        );
+        write_variant("mismatch", &zip_new, Some(manifest(&"0".repeat(64), name)));
+        write_variant("valid", &zip_new, Some(manifest(&good_zip_hash, name)));
+        write_variant("forged", &zip_forged, Some(manifest(&good_forged_hash, name)));
+        let bare = fixtures.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("lyon.exe"), b"MZbare-new").unwrap();
+        let hash_dir = fixtures.join("hash");
+        std::fs::create_dir_all(&hash_dir).unwrap();
+        let payload = b"MZpayload-hash";
+        std::fs::write(hash_dir.join("payload.bin"), payload).unwrap();
+        let payload_hash = hash_hex(payload);
+        std::fs::write(hash_dir.join("valid.sums"), manifest(&payload_hash, "payload.bin")).unwrap();
+        std::fs::write(
+            hash_dir.join("missing_entry.sums"),
+            manifest(&payload_hash, "other.bin"),
+        )
+        .unwrap();
+        std::fs::write(hash_dir.join("malformed.sums"), "not-a-checksum line\n").unwrap();
+        std::fs::write(
+            hash_dir.join("duplicate.sums"),
+            format!("{payload_hash}  payload.bin\n{payload_hash}  payload.bin\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            hash_dir.join("mismatch.sums"),
+            manifest(&"f".repeat(64), "payload.bin"),
+        )
+        .unwrap();
+        let version_dir = fixtures.join("version");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        for (file, body) in [
+            ("ok.sh", "#!/bin/sh\necho 'Lyon 1.2.3'\n"),
+            ("fail.sh", "#!/bin/sh\necho 'Lyon 1.2.3'\nexit 7\n"),
+            ("unexpected.sh", "#!/bin/sh\necho 'Lyon nope'\n"),
+            ("silent.sh", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let path = version_dir.join(file);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let harness = base.join("harness.ps1");
+        let script = r###"
+param([string]$Prod, [string]$Root)
+$ErrorActionPreference = 'Stop'
+$raw = Get-Content -LiteralPath $Prod -Raw
+$start = $raw.IndexOf('    $maxManifestBytes = 1MB')
+$end = $raw.IndexOf('    if ($File) {', $start)
+if ($start -lt 0 -or $end -le $start) { throw 'cannot locate installer definitions' }
+Invoke-Expression ($raw.Substring($start, $end - $start))
+
+function Fail([string]$Message) { throw "FIXTURE ASSERT: $Message" }
+function Assert-Equal($Actual, $Expected, [string]$Message) {
+    if ($Actual -cne $Expected) { Fail "${Message}: got '$Actual', want '$Expected'" }
+}
+function Expect-Throw([scriptblock]$Block, [string]$Needle) {
+    $threw = $false
+    try { & $Block | Out-Null } catch {
+        $threw = $true
+        if ($Needle -and $_.Exception.Message -notmatch [regex]::Escape($Needle)) {
+            Fail "want '$Needle', got '$($_.Exception.Message)'"
+        }
+    }
+    if (!$threw) { Fail "expected failure containing '$Needle'" }
+}
+$fx = Join-Path $Root 'fixtures'
+$installs = Join-Path $Root 'installs'
+$archiveName = 'lyon-windows-x86_64.zip'
+
+function Reset-Paths {
+    $script:PathMap = @{ User = 'C:\old-user'; Process = 'C:\old-process' }
+    $script:FailPathScope = ''
+    $script:ProbeMode = 'ok'
+    $env:LYON_INSTALL_SOURCE = ''
+    $env:LYON_NO_TELEMETRY = '1'
+}
+$script:OldExe = "#!/bin/sh`necho 'Lyon 0.9.0'`n"
+function Prepare-Install([string]$Dir) {
+    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+    [IO.Directory]::CreateDirectory($Dir) | Out-Null
+    $old = Join-Path $Dir 'lyon.exe'
+    [IO.File]::WriteAllText($old, $script:OldExe)
+    & chmod 755 $old
+}
+function Assert-NoStaging([string]$Dir, [string]$Label) {
+    $left = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Name -ne 'lyon.exe' })
+    if ($left.Count -ne 0) { Fail "$Label left staging/backup: $($left.Name -join ',')" }
+}
+function Assert-PathOld([string]$Label) {
+    Assert-Equal $script:PathMap['User'] 'C:\old-user' "$Label user PATH"
+    Assert-Equal $script:PathMap['Process'] 'C:\old-process' "$Label process PATH"
+}
+
+# Direct checksum function fixtures: missing/malformed/duplicate/mismatch and stream rewind.
+$hashDir = Join-Path $fx 'hash'
+$bytes = [IO.File]::ReadAllBytes((Join-Path $hashDir 'payload.bin'))
+$s = [IO.MemoryStream]::new($bytes)
+Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'valid.sums')
+Assert-Equal $s.Position 0 'valid checksum rewinds stream'
+$s.Position = 0
+Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'absent.sums')
+Assert-Equal $s.Position 0 'bare executable without manifest rewinds stream'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'absent.sums') -Required } 'Missing SHA256SUMS'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'missing_entry.sums') } 'Missing SHA-256'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'malformed.sums') } 'Malformed'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'duplicate.sums') } 'Duplicate'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'mismatch.sums') } 'Mismatched'
+
+# Real version probe fixtures: success, non-zero exit, unexpected text, no output, missing file.
+$ver = Join-Path $fx 'version'
+Assert-Equal (Get-ExeVersion (Join-Path $ver 'ok.sh') 'ok') '1.2.3' 'valid version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'fail.sh') 'fail' } 'Unexpected version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'unexpected.sh') 'unexpected' } 'Unexpected version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'silent.sh') 'silent' } 'Unexpected version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'not-there.sh') 'missing' } ''
+
+# Mock only the Windows execution/PATH boundary; extraction, hashing and
+# transaction/rollback are the production functions.
+function Get-LyonPathScope([string]$scope) { return $script:PathMap[$scope] }
+function Set-LyonPathScope([string]$scope, $value) {
+    if ($script:FailPathScope -ceq $scope) {
+        $script:FailPathScope = ''
+        throw "simulated PATH failure for $scope"
+    }
+    $script:PathMap[$scope] = $value
+}
+function Get-ExeVersion([string]$path, [string]$label) {
+    if ($script:ProbeMode -ceq 'stage_fail' -and $label -eq 'staged lyon.exe') {
+        throw "Unexpected version output from ${label}: stage boom"
+    }
+    if ($script:ProbeMode -ceq 'installed_mismatch' -and $label -eq 'installed lyon.exe') {
+        return '9.9.9'
+    }
+    return '1.2.3'
+}
+$script:BeaconMode = 'ok'
+function Send-InstallBeacon([string]$src, [string]$prevVer, [string]$newVer) {
+    if ($script:BeaconMode -ceq 'throw') { throw 'beacon down' }
+}
+function Run-Flow([string]$Archive, [string]$Dir, [string]$Probe = 'ok', [string]$FailScope = '') {
+    Reset-Paths
+    $script:ProbeMode = $Probe
+    $script:FailPathScope = $FailScope
+    Prepare-Install $Dir
+    $script:LastError = $null
+    try { Install-LyonFile $Archive $Dir $true } catch { $script:LastError = $_.Exception.Message }
+    $script:ProbeMode = 'ok'
+    $script:FailPathScope = ''
+}
+
+# Missing/malformed/duplicate/mismatched manifests reject before changing the exe or PATH.
+$cases = @(
+    @('missing_manifest', 'Missing SHA256SUMS'),
+    @('missing_entry', 'Missing SHA-256'),
+    @('malformed', 'Malformed SHA256SUMS'),
+    @('duplicate', 'Duplicate SHA-256'),
+    @('mismatch', 'Mismatched SHA-256')
+)
+foreach ($case in $cases) {
+    $variant = $case[0]
+    $dir = Join-Path $installs $variant
+    Run-Flow (Join-Path (Join-Path $fx $variant) $archiveName) $dir
+    if (!$script:LastError) { Fail "$variant unexpectedly succeeded" }
+    if ($script:LastError -notmatch [regex]::Escape($case[1])) { Fail "$variant wrong error: $($script:LastError)" }
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $dir 'lyon.exe'))) $script:OldExe "$variant old exe"
+    Assert-PathOld $variant
+    Assert-NoStaging $dir $variant
+}
+
+# Forged ZIP uncompressed length: Copy-BoundedStream must observe actual bytes.
+$forgedDir = Join-Path $installs 'forged'
+Run-Flow (Join-Path (Join-Path $fx 'forged') $archiveName) $forgedDir
+if (!$script:LastError) { $len = (Get-Item (Join-Path $forgedDir 'lyon.exe')).Length; Fail "forged ZIP unexpectedly succeeded (exe bytes=$len)" }
+if ($script:LastError -notmatch 'Executable|declared|size|CRC') { Fail "forged ZIP error: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $forgedDir 'lyon.exe'))) $script:OldExe 'forged old exe'
+Assert-PathOld 'forged'
+Assert-NoStaging $forgedDir 'forged'
+
+# Failed or unexpected staged/installed probes keep the old executable and PATH.
+$probeDir = Join-Path $installs 'stage_fail'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $probeDir 'stage_fail'
+if (!$script:LastError -or $script:LastError -notmatch 'Unexpected version output') { Fail "stage probe: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $probeDir 'lyon.exe'))) $script:OldExe 'stage probe old exe'
+Assert-PathOld 'stage probe'
+Assert-NoStaging $probeDir 'stage probe'
+
+$installedDir = Join-Path $installs 'installed_mismatch'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $installedDir 'installed_mismatch'
+if (!$script:LastError -or $script:LastError -notmatch 'Installed lyon.exe reports') { Fail "installed probe: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $installedDir 'lyon.exe'))) $script:OldExe 'installed probe old exe'
+Assert-PathOld 'installed probe'
+Assert-NoStaging $installedDir 'installed probe'
+
+# Partial PATH commitment: User applies, Process fails, both scopes restore
+# and the previous executable is restored with no staging/backup left.
+$partialDir = Join-Path $installs 'path_partial'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $partialDir 'ok' 'Process'
+if (!$script:LastError -or $script:LastError -notmatch 'simulated PATH failure for Process') {
+    Fail "partial PATH error: $($script:LastError)"
+}
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $partialDir 'lyon.exe'))) $script:OldExe 'partial PATH old exe'
+Assert-PathOld 'partial PATH'
+Assert-NoStaging $partialDir 'partial PATH'
+
+# Bare executable without a manifest is allowed and installs both scopes.
+$bareDir = Join-Path $installs 'bare'
+Run-Flow (Join-Path (Join-Path $fx 'bare') 'lyon.exe') $bareDir
+if ($script:LastError) { Fail "bare install failed: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $bareDir 'lyon.exe'))) 'MZbare-new' 'bare new exe'
+if (!$script:PathMap['User'].EndsWith($bareDir) -or !$script:PathMap['Process'].EndsWith($bareDir)) {
+    Fail "bare PATH not committed: $($script:PathMap['User']) / $($script:PathMap['Process'])"
+}
+Assert-NoStaging $bareDir 'bare'
+
+# Success commits executable and both PATH scopes with no backup or staging.
+$okDir = Join-Path $installs 'success'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $okDir
+if ($script:LastError) { Fail "success flow failed: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $okDir 'lyon.exe'))) 'MZnew-payload' 'success new exe'
+if (!$script:PathMap['User'].EndsWith($okDir) -or !$script:PathMap['Process'].EndsWith($okDir)) {
+    Fail "success PATH not committed: $($script:PathMap['User']) / $($script:PathMap['Process'])"
+}
+Assert-NoStaging $okDir 'success'
+
+# Reporting failure after commit is nonfatal and leaves the committed exe/PATH.
+$postDir = Join-Path $installs 'post_commit'
+Reset-Paths
+Prepare-Install $postDir
+$script:BeaconMode = 'throw'
+$env:LYON_INSTALL_SOURCE = 'fixture'
+try { Install-LyonFile (Join-Path (Join-Path $fx 'valid') $archiveName) $postDir $true }
+catch { Fail "post-commit reporting escaped rollback: $($_.Exception.Message)" }
+$script:BeaconMode = 'ok'
+$env:LYON_INSTALL_SOURCE = ''
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $postDir 'lyon.exe'))) 'MZnew-payload' 'post-commit exe'
+if (!$script:PathMap['User'].EndsWith($postDir) -or !$script:PathMap['Process'].EndsWith($postDir)) {
+    Fail 'post-commit reporting reverted PATH'
+}
+Assert-NoStaging $postDir 'post-commit'
+Write-Output 'PWSh installer fixtures passed'
+"###;
+        std::fs::write(&harness, script).unwrap();
+        let prod = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1");
+        let output = Command::new(&pwsh)
+            .args(["-NoLogo", "-NoProfile", "-File"])
+            .arg(&harness)
+            .arg(&prod)
+            .arg(base)
+            .output()
+            .expect("run pwsh fixture harness");
+        assert!(
+            output.status.success(),
+            "pwsh harness failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("PWSh installer fixtures passed"));
+    }
+
+    struct DropMark(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropMark {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn wait_marked(mark: &std::sync::atomic::AtomicBool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !mark.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stalled task was not aborted");
+    }
+
+    fn stalled(mark: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> (tokio::task::JoinHandle<Option<String>>, tokio::sync::oneshot::Receiver<()>) {
+        let mark = mark.clone();
+        let (started, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _mark = DropMark(mark);
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+            None
+        });
+        (handle, rx)
+    }
+
+    #[tokio::test]
+    async fn cancelled_stream_session_aborts_stalled_polish_and_attachment_replacement() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut session = StreamSession::default();
+        session.committed.push("raw".into());
+        session.polish.push(None);
+        let (handle, started) = stalled(&dropped);
+        session.attach_polish(Some(handle));
+        started.await.unwrap();
+        drop(session);
+        wait_marked(&dropped).await;
+
+        let replaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut session = StreamSession::default();
+        session.committed.push("raw".into());
+        session.polish.push(None);
+        let (handle, started) = stalled(&replaced);
+        session.attach_polish(Some(handle));
+        started.await.unwrap();
+        session.attach_polish(None);
+        wait_marked(&replaced).await;
     }
 }

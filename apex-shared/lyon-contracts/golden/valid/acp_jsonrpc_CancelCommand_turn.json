@@ -1,0 +1,8 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "session_id": "ses_1",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "CancelCommand"
+}

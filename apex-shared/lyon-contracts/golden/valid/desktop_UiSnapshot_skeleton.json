@@ -1,0 +1,16 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "captured_at_ms": 1767225600600,
+    "mode": "skeleton",
+    "node_count": 1,
+    "root": {
+      "name": "Notes",
+      "ref_id": "@s1:e10",
+      "role": "window"
+    },
+    "snapshot_id": "snap_1043",
+    "surface_id": "s1"
+  },
+  "type": "UiSnapshot"
+}

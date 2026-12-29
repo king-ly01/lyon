@@ -94,7 +94,7 @@ pub(super) fn encode(
             Value::Array(definitions.into_iter().map(|tool| json!({"type": "function", "function": tool})).collect());
     }
     if let Some(effort) = effort {
-        let spec = detect_effort_spec(Api::Ollama, model, None);
+        let spec = detect_effort_spec(Api::Ollama, model, None, "");
         match spec.mode {
             EffortMode::Binary if spec.source == "family" || wire::thinking_on(effort) => {
                 body["think"] = json!(wire::thinking_on(effort));
@@ -247,6 +247,11 @@ impl<'a> State<'a> {
             usage: super::Usage { prompt, completion, total: prompt.saturating_add(completion), cached: 0, reasoning: 0 },
             parts: Vec::new(),
         })
+    }
+
+    pub(super) fn usage(&self) -> super::Usage {
+        let [prompt, completion] = self.usage.values();
+        super::Usage { prompt, completion, total: prompt.saturating_add(completion), cached: 0, reasoning: 0 }
     }
 }
 

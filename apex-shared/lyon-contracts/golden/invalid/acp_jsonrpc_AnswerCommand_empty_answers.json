@@ -1,0 +1,10 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_answers_empty",
+  "payload": {
+    "answers": [],
+    "request_id": "req-10",
+    "session_id": "ses_1"
+  },
+  "type": "AnswerCommand"
+}

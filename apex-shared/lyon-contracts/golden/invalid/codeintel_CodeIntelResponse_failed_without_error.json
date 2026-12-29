@@ -1,0 +1,11 @@
+{
+  "contract": "codeintel",
+  "expected_error": "codeintel_error",
+  "payload": {
+    "action": "definition",
+    "diagnostics_budget_ms": 100,
+    "elapsed_ms": 12.0,
+    "ok": false
+  },
+  "type": "CodeIntelResponse"
+}
