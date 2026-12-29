@@ -8,6 +8,7 @@ use lyon_contracts::validate::msghub_rules as validate_mh;
 use serde_json::Value;
 
 use crate::compiler::LocalSkillStore;
+use crate::ui_anchor;
 
 /// Deterministic step executor used by 0-Token skill replay (e.g., local tool/desktopd dispatch).
 pub trait StepExecutor {
@@ -336,6 +337,47 @@ impl<E: StepExecutor, F: FnMut(&CompiledSkill, &SkillStep, &str) -> io::Result<V
     }
 }
 
+/// Captures the UPDATED UI snapshot for a drifted step (`k` only, never the whole skill).
+pub type UiSnapshotProvider<'a> =
+    dyn FnMut(&SkillStep) -> io::Result<lyon_contracts::desktop::UiSnapshot> + 'a;
+
+/// UI-tree anchor self-healer: on a micro-verify failure of step `k` it captures the updated UI
+/// snapshot, re-scores candidate nodes (role / accessible name / text label / bounds proximity)
+/// and patches ONLY step `k`'s selector. Re-verification, version bump, CAS persistence and the
+/// 0-Token resume at `k+1` are done by [`run_compiled_skill`].
+pub struct UiAnchorSelfHeal<'a, E> {
+    exec: Rc<RefCell<&'a mut E>>,
+    snapshot: &'a mut UiSnapshotProvider<'a>,
+}
+
+impl<E: StepExecutor> SelfHealHandler for UiAnchorSelfHeal<'_, E> {
+    fn heal_step(
+        &mut self,
+        _skill: &CompiledSkill,
+        failed_step: &SkillStep,
+        reason: &str,
+    ) -> io::Result<(SkillStep, Option<Value>, Value)> {
+        let snapshot = (self.snapshot)(failed_step)?;
+        let patched_input = ui_anchor::repair_ui_input(&snapshot, &failed_step.input)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "ui anchor repair failed for step `{}`: no node in snapshot `{}` matches the anchor (verify drift: {reason})",
+                        failed_step.step_id, snapshot.snapshot_id
+                    ),
+                )
+            })?;
+        let mut patched_step = failed_step.clone();
+        patched_step.input = patched_input;
+        let healed_out = self
+            .exec
+            .borrow_mut()
+            .execute(&patched_step.tool, &patched_step.input)?;
+        Ok((patched_step, None, healed_out))
+    }
+}
+
 /// Loads `skill_id` from `store` and replays it deterministically with **0 LLM tokens**
 /// (no self-heal: any micro-verify drift aborts fail-closed).
 pub fn run_skill<E: StepExecutor>(
@@ -361,6 +403,28 @@ pub fn run_skill_with_heal<E: StepExecutor>(
     let mut healer = SelectorSelfHeal {
         exec: Rc::clone(&shared),
         repair,
+    };
+    run_compiled_skill(
+        &mut skill,
+        &mut SharedExecutor(shared),
+        &mut healer,
+        Some(store),
+    )
+}
+
+/// `run_skill_with_heal` for UI-tree steps: drifted selectors are repaired by anchor scoring
+/// against the freshly captured snapshot, then re-verified, CAS-persisted and resumed at `k+1`.
+pub fn run_skill_with_ui_heal<E: StepExecutor>(
+    skill_id: &str,
+    store: &LocalSkillStore,
+    executor: &mut E,
+    snapshot: &mut UiSnapshotProvider<'_>,
+) -> io::Result<SkillRunReport> {
+    let mut skill = store.load(skill_id)?;
+    let shared = Rc::new(RefCell::new(executor));
+    let mut healer = UiAnchorSelfHeal {
+        exec: Rc::clone(&shared),
+        snapshot,
     };
     run_compiled_skill(
         &mut skill,

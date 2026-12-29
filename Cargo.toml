@@ -34,14 +34,18 @@ lyon-core = { path = "crates/lyon-core" }
 lyon-tui = { path = "crates/lyon-tui" }
 lyon-server = { path = "crates/lyon-server" }
 lyon-desktop-client = { path = "crates/lyon-desktop-client" }
-lyon-codeintel = { path = "crates/lyon-codeintel", optional = true }
+lyon-codeintel = { path = "crates/lyon-codeintel", optional = true, default-features = false, features = ["grammar-go"] }
 lyon-memory = { path = "crates/lyon-memory", optional = true }
 lyon-compiler = { path = "crates/lyon-compiler", optional = true }
 lyon-p5 = { path = "crates/lyon-p5", optional = true }
 
 [features]
 default = ["codeintel", "memory", "compiler", "p5"]
+# Only the tree-sitter runtime + Go grammar are linked into the default binary to keep it < 12 MiB
+# (G-02/G-04); every other dialect is resolved from `dlopen`ed language packs.
 codeintel = ["dep:lyon-codeintel"]
+# Opt-in static build with all five grammar tables (larger binary).
+codeintel-full-grammars = ["codeintel", "lyon-codeintel/grammars-full"]
 memory = ["dep:lyon-memory"]
 compiler = ["dep:lyon-compiler"]
 p5 = ["dep:lyon-p5"]
@@ -81,3 +85,23 @@ lto = true
 codegen-units = 1
 panic = "abort"
 opt-level = "z"
+
+# tree-sitter runtime + generated grammar tables are C code; compile them optimized even in
+# debug/test builds so AST indexing stays well under the 100k-LOC RepoMap benchmark.
+[profile.dev.package.tree-sitter]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-rust]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-go]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-python]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-javascript]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-typescript]
+opt-level = 3

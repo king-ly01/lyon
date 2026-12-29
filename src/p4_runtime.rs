@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lyon_compiler::{
-    compile_skill, run_skill_with_heal, LocalSkillStore, RecordedToolCall, SelectorRepair,
-    StepExecutor, TrajectoryTrace,
+    compile_skill, run_skill_with_heal, run_skill_with_ui_heal, LocalSkillStore, RecordedToolCall,
+    SelectorRepair, StepExecutor, TrajectoryTrace,
 };
 use lyon_contracts::memory_dag::{MemoryEntry, MemoryTier, MergeBranchRequest, RewindRequest};
 use lyon_contracts::msghub_reme::{CompiledSkill, SkillStep};
@@ -323,6 +323,15 @@ impl StepExecutor for LocalToolReplayExecutor<'_> {
                 entries.sort();
                 Ok(json!({ "entries": entries }))
             }
+            other if crate::ui_skill::is_ui_tool(other) => {
+                if !self.allow_write && !crate::ui_skill::is_read_only_ui_tool(other) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read-only mode: deterministic skill replay refuses UI actions",
+                    ));
+                }
+                crate::ui_skill::execute_ui_tool(self.cwd, other, input)
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("no deterministic local executor for tool `{other}`"),
@@ -409,9 +418,21 @@ fn run_local_skill(cwd: &Path, skill_id: &str, allow_write: bool) -> crate::Resu
     }
     let store = LocalSkillStore::open(&skills_dir)?;
     let mut exec = LocalToolReplayExecutor { cwd, allow_write };
-    let mut heal = local_selector_repair(cwd);
-    let repair: &mut SelectorRepair<'_> = &mut heal;
-    let report = run_skill_with_heal(skill_id, &store, &mut exec, repair)?;
+    // UI skills repair drifted selectors by anchor scoring on the UPDATED UI snapshot; file
+    // skills keep the workspace path re-resolution repair.
+    let has_ui_steps = store
+        .load(skill_id)?
+        .steps
+        .iter()
+        .any(|s| crate::ui_skill::is_ui_tool(&s.tool));
+    let report = if has_ui_steps {
+        let mut snapshot = |step: &SkillStep| crate::ui_skill::load_ui_snapshot(cwd, &step.input);
+        run_skill_with_ui_heal(skill_id, &store, &mut exec, &mut snapshot)?
+    } else {
+        let mut heal = local_selector_repair(cwd);
+        let repair: &mut SelectorRepair<'_> = &mut heal;
+        run_skill_with_heal(skill_id, &store, &mut exec, repair)?
+    };
     Ok(format!(
         "0-Token 本地技能回放完成：skill={} steps={} self_healed={} hot_updated={} elapsed_us={}",
         skill_id,

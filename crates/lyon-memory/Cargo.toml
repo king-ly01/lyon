@@ -6,7 +6,8 @@ publish = false
 
 [dependencies]
 lyon-ai = { path = "../lyon-ai" }
-lyon-codeintel = { path = "../lyon-codeintel" }
+# URI/confined-path helpers only: no grammar tables, so the root binary stays below 12 MiB.
+lyon-codeintel = { path = "../lyon-codeintel", default-features = false }
 lyon-contracts = { path = "../../apex-shared/lyon-contracts/rust" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

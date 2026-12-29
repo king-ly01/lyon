@@ -26,6 +26,8 @@ mod p4_runtime;
 #[cfg(not(all(feature = "compiler", feature = "memory")))]
 #[path = "p4_runtime_off.rs"]
 mod p4_runtime;
+#[cfg(all(feature = "compiler", feature = "memory"))]
+mod ui_skill;
 #[cfg(all(feature = "p5", feature = "memory"))]
 mod p5_runtime;
 #[cfg(not(all(feature = "p5", feature = "memory")))]

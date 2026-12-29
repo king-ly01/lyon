@@ -6,6 +6,7 @@
 pub mod ast_edit;
 pub mod lsp;
 pub mod repomap;
+pub mod ts_ast;
 pub mod uri;
 
 pub use ast_edit::{apply_ast_edit, lsp_position_to_byte_offset, lsp_range_to_byte_span, AstEditResult};
