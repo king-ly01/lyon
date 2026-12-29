@@ -827,7 +827,6 @@ impl Dir {
     }
 
     /// [`Self::child`], creating the directory when it is missing, private to the user.
-    #[cfg(unix)]
     pub fn create_private(&self, name: &str) -> Result<Self> {
         self.make(name, true)
     }
