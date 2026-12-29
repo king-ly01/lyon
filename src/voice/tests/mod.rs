@@ -5565,7 +5565,7 @@
         assert!(tail.contains("Save-VoiceAsset $client $tmp $voiceRuntime $voiceRuntimeDir 'runtime' $exe"));
         assert!(tail.contains("if ($LASTEXITCODE -ne 0"), "extraction exit status is checked");
         assert!(tail.contains("Test-VoicePayload $kind $staged"), "payload checked before publication");
-        let main = include_str!("../../main.rs");
+        let main = concat!(include_str!("../../main.rs"), "\n", include_str!("../../main/run.rs"));
         assert!(main.contains("voice::unpack_voice_archive(&archive, &into)"));
         assert!(main.contains("extract_voice_archive: Option<PathBuf>")
             && main.contains("#[arg(long, hide = true"));

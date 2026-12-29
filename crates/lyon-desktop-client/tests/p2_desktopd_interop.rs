@@ -428,11 +428,16 @@ async fn p2_live_e2e_desktopd_uds_rtt_probes_safety_and_zero_residue_shutdown() 
     let _ = client.overlay_set(&ov).await; // native overlay may fail closed; wire must be valid
     println!("P2 LIVE UDS RTT: min={}us median={}us p95={}us max={}us", rtt.min_us, rtt.median_us, rtt.p95_us, rtt.max_us);
 
-    // 8. Live 12-probe verification against the compiled `lyon-desktopd --probe-all --json`.
-    let out = Command::new(&desktopd_bin)
+    // 8. Live 12-probe verification against the split `lyon-desktopd-probe` (or legacy single binary).
+    let probe_bin = desktopd_bin
+        .parent()
+        .map(|d| d.join(if cfg!(windows) { "lyon-desktopd-probe.exe" } else { "lyon-desktopd-probe" }))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| desktopd_bin.clone());
+    let out = Command::new(&probe_bin)
         .args(["--probe-all", "--json"])
         .output()
-        .expect("run lyon-desktopd --probe-all --json");
+        .expect("run lyon-desktopd-probe --probe-all --json");
     assert!(out.status.success(), "--probe-all failed: {}", String::from_utf8_lossy(&out.stderr));
     let report: Value = serde_json::from_slice(&out.stdout).expect("parse --probe-all JSON");
     assert_eq!(report["pass"], true, "12 probes did not all pass: {report}");
