@@ -289,6 +289,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
         cmd_tx,
         snapshot: Mutex::new(HostSnapshot::default()),
         bridge: Mutex::new(None),
+        window_restorer: Mutex::new(Arc::new(restore_host_window)),
     });
     let dead_req = Request::builder()
         .method("POST")
@@ -432,6 +433,7 @@ fn steer_handler_timeout_prevents_post_timeout_late_enqueue() {
         cmd_tx,
         snapshot: Mutex::new(HostSnapshot::default()),
         bridge: Mutex::new(None),
+        window_restorer: Mutex::new(Arc::new(restore_host_window)),
     });
     let req = Request::builder()
         .method("POST")
@@ -535,6 +537,7 @@ fn steer_gate_blocks_expired_deadline_and_dropped_http_handler() {
             cmd_tx,
             snapshot: Mutex::new(HostSnapshot::default()),
             bridge: Mutex::new(None),
+            window_restorer: Mutex::new(Arc::new(restore_host_window)),
         });
         let req = Request::builder()
             .method("POST")
@@ -858,5 +861,208 @@ fn session_bridge_v1_handshake_gates_and_serves_all_eight_routes() {
     assert!(logged.iter().any(|c| c.contains("Submit { prompt: \"hello bridge\"")), "{logged:?}");
     assert!(logged.iter().any(|c| c.contains("Submit { prompt: \"legacy\"")), "{logged:?}");
     assert!(logged.iter().any(|c| c.contains("Cancel")), "{logged:?}");
+    let _ = std::fs::remove_file(&desc_path);
+}
+
+/// Reads one SSE frame (up to the blank line) from a byte stream.
+#[cfg(test)]
+async fn read_sse_frame<S, T>(stream: &mut S, buf: &mut Vec<u8>) -> Option<String>
+where
+    S: futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin,
+    T: AsRef<[u8]>,
+{
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            let frame = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            buf.drain(..pos + 2);
+            return Some(frame);
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.ok()?;
+        buf.extend_from_slice(chunk?.ok()?.as_ref());
+    }
+}
+
+#[cfg(test)]
+fn v1_test_host(sid: &str) -> (tokio::runtime::Runtime, SessionHost, String, String, PathBuf) {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let host = SessionHost::start(sid, rt.handle()).unwrap();
+    let desc_path = descriptor_path(sid).unwrap();
+    let (addr, token) = read_descriptor(&desc_path, sid).unwrap();
+    (rt, host, format!("http://{addr}"), token, desc_path)
+}
+
+#[test]
+fn v1_events_streams_live_sse_frames_and_keeps_json_compat() {
+    let sid = format!("test-v1-sse-{}", std::process::id());
+    let (rt, host, base, token, desc_path) = v1_test_host(&sid);
+    host.set_active_model("sse-model");
+    let client = reqwest::Client::builder().no_proxy().timeout(CMD_TIMEOUT).build().unwrap();
+    rt.block_on(async {
+        let hs = client
+            .post(format!("{base}/v1/handshake"))
+            .bearer_auth(&token)
+            .json(&json!({"min_bridge_v": 1, "max_bridge_v": 2, "capabilities": ["observe"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hs.status().as_u16(), 200);
+    });
+    host.publish(WireEvent::Progress(Event::ToolStart {
+        call_id: Some("replay-1".into()),
+        name: "shell".into(),
+        title: "Shell".into(),
+    }));
+
+    // A caller that asks for JSON still gets the envelope ring.
+    let legacy = rt.block_on(async {
+        client
+            .get(format!("{base}/v1/events"))
+            .bearer_auth(&token)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+    assert!(legacy.contains("\"events\"") && legacy.contains("tool_start"), "{legacy}");
+
+    let stream_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    rt.block_on(async {
+        let resp = stream_client
+            .get(format!("{base}/v1/events"))
+            .bearer_auth(&token)
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let headers = resp.headers().clone();
+        assert!(headers["content-type"].to_str().unwrap().starts_with("text/event-stream"), "{headers:?}");
+        assert_eq!(headers["cache-control"], "no-cache");
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        // 1. The ring is replayed as `id:` / `event:` / `data:` frames.
+        let replay = read_sse_frame(&mut stream, &mut buf).await.expect("replay frame");
+        assert!(replay.contains("event: tool_start"), "{replay}");
+        assert!(replay.lines().any(|l| l.strip_prefix("id: ").is_some_and(|v| v.parse::<u64>().is_ok())), "{replay}");
+        assert!(replay.contains("\"call_id\":\"replay-1\""), "{replay}");
+        // 2. An event published after the connect arrives live on the same stream.
+        host.publish(WireEvent::Line { text: "live-after-connect".into() });
+        let live = read_sse_frame(&mut stream, &mut buf).await.expect("live frame");
+        assert!(live.contains("event: line"), "{live}");
+        let data = live.lines().find_map(|l| l.strip_prefix("data: ")).expect("data line");
+        let payload: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(payload["type"], "line");
+        assert_eq!(payload["text"], "live-after-connect");
+    });
+    // `?stream=1` opens the same stream without an Accept header.
+    rt.block_on(async {
+        let resp = stream_client
+            .get(format!("{base}/v1/events?stream=1"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        host.publish(WireEvent::Line { text: "stream-query".into() });
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        let mut seen = String::new();
+        while let Some(frame) = read_sse_frame(&mut stream, &mut buf).await {
+            seen.push_str(&frame);
+            if seen.contains("stream-query") {
+                break;
+            }
+        }
+        assert!(seen.contains("event: line") && seen.contains("stream-query"), "{seen}");
+    });
+    drop(host);
+    let _ = std::fs::remove_file(&desc_path);
+}
+
+#[test]
+fn v1_window_restore_runs_host_restorer_and_streams_outcome() {
+    use lyon_contracts::live_session::WindowRestoreRequest;
+    let sid = format!("test-window-restore-{}", std::process::id());
+    let (rt, host, base, token, desc_path) = v1_test_host(&sid);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    host.set_window_restorer(Arc::new(move |request: &WindowRestoreRequest| {
+        recorded.lock().unwrap().push((request.reason.clone(), request.force.unwrap_or(false)));
+        WindowRestoreOutcome::new(true, "test-restorer", "panel mapped")
+    }));
+    let client = reqwest::Client::builder().no_proxy().timeout(CMD_TIMEOUT).build().unwrap();
+    rt.block_on(async {
+        let hs = client
+            .post(format!("{base}/v1/handshake"))
+            .bearer_auth(&token)
+            .json(&json!({"min_bridge_v": 1, "max_bridge_v": 2, "capabilities": ["window_restore"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hs.status().as_u16(), 200);
+    });
+    let stream_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    rt.block_on(async {
+        let resp = stream_client
+            .get(format!("{base}/v1/events"))
+            .bearer_auth(&token)
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        // A foreign session id is refused before the host restorer runs.
+        let foreign = client
+            .post(format!("{base}/v1/window/restore"))
+            .bearer_auth(&token)
+            .json(&json!({"session_id": "other-session", "reason": "nope"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status().as_u16(), 409);
+        assert!(calls.lock().unwrap().is_empty(), "409 must not restore anything");
+
+        let resp = client
+            .post(format!("{base}/v1/window/restore"))
+            .bearer_auth(&token)
+            .json(&json!({"session_id": sid, "reason": "user returned", "force": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["accepted"], true);
+        assert_eq!(body["restored"], true, "the response reports what the restorer did: {body}");
+        assert_eq!(body["backend"], "test-restorer");
+        assert_eq!(body["detail"], "panel mapped");
+        assert_eq!(body["pending"], 1);
+        assert_eq!(calls.lock().unwrap().as_slice(), [("user returned".to_owned(), true)]);
+
+        // The real outcome is also pushed to subscribers as a live SSE frame.
+        let frame = read_sse_frame(&mut stream, &mut buf).await.expect("window_restored frame");
+        assert!(frame.contains("event: window_restored"), "{frame}");
+        let data = frame.lines().find_map(|l| l.strip_prefix("data: ")).expect("data line");
+        let payload: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(payload["type"], "window_restored");
+        assert_eq!(payload["restored"], true);
+        assert_eq!(payload["reason"], "user returned");
+        assert_eq!(payload["force"], true);
+        let parsed = WireEvent::from_json(&payload).expect("window_restored round-trips");
+        assert_eq!(parsed.to_json()["type"], "window_restored");
+    });
+
+    // The default OS restorer answers with a structured outcome instead of claiming success.
+    let outcome = restore_host_window(&WindowRestoreRequest {
+        session_id: sid.clone(),
+        reason: "smoke".into(),
+        force: None,
+    });
+    assert!(!outcome.backend.is_empty() && !outcome.detail.is_empty(), "{outcome:?}");
+    drop(host);
     let _ = std::fs::remove_file(&desc_path);
 }

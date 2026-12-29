@@ -1012,16 +1012,59 @@ async fn v1_session_context_handler(
     Ok(Json(serde_json::to_value(&response).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?))
 }
 
-/// `GET /v1/events`: the ring of live-session envelopes as contract-shaped JSON.
+/// `GET /v1/events`: the ring of live-session envelopes as contract-shaped JSON, or a
+/// real `text/event-stream` when the caller asks for SSE (`Accept: text/event-stream`
+/// or `?stream=1`). The stream replays the ring first and then forwards every live
+/// broadcast until the client disconnects; legacy JSON callers are unaffected.
 async fn v1_events_handler(
     State(state): State<Arc<BrokerState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    use lyon_contracts::live_session::LiveEventEnvelope;
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     if !authorized(&headers, &state.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return StatusCode::UNAUTHORIZED.into_response();
     }
-    bridge_gate(&state)?;
+    if let Err(status) = bridge_gate(&state) {
+        return status.into_response();
+    }
+    if !wants_event_stream(&headers, &query) {
+        return match v1_events_json(&state) {
+            Ok(body) => Json(body).into_response(),
+            Err(status) => status.into_response(),
+        };
+    }
+    // Subscribe before reading the ring so no event published in between is lost.
+    let rx = state.tx.subscribe();
+    let (replay, high_water) = match state.snapshot.lock() {
+        Ok(snap) => (snap.turn_events.iter().cloned().collect::<Vec<_>>(), snap.high_water),
+        Err(_) => (Vec::new(), 0),
+    };
+    let mut response = Sse::new(v1_sse_stream(replay, high_water, rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    response
+}
+
+fn wants_event_stream(
+    headers: &HeaderMap,
+    query: &std::collections::HashMap<String, String>,
+) -> bool {
+    if query.get("stream").is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes")) {
+        return true;
+    }
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+fn v1_events_json(state: &BrokerState) -> Result<Value, StatusCode> {
+    use lyon_contracts::live_session::LiveEventEnvelope;
     let Ok(snap) = state.snapshot.lock() else {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -1044,7 +1087,47 @@ async fn v1_events_handler(
     for event in &events {
         envelopes.push(serde_json::to_value(event).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
     }
-    Ok(Json(json!({"session_id": state.session_id, "events": envelopes})))
+    Ok(json!({"session_id": state.session_id, "events": envelopes}))
+}
+
+/// One v1 SSE frame: `id: <seq>`, `event: <type>`, `data: <wire event json>`.
+fn v1_sse_event(seq: u64, event: &WireEvent) -> SseEvent {
+    let payload = event.to_json();
+    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("event").to_owned();
+    let frame = SseEvent::default().event(kind).data(payload.to_string());
+    if seq > 0 { frame.id(seq.to_string()) } else { frame }
+}
+
+fn v1_sse_stream(
+    replay: Vec<(u64, WireEvent)>,
+    high_water: u64,
+    mut rx: broadcast::Receiver<(u64, WireEvent)>,
+) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + use<> {
+    let (tx, out_rx) = mpsc::channel::<Result<SseEvent, Infallible>>(BROADCAST_CAP);
+    tokio::spawn(async move {
+        for (seq, ev) in replay {
+            if tx.try_send(Ok(v1_sse_event(seq, &ev))).is_err() {
+                return;
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok((seq, ev)) => {
+                    if seq > 0 && seq <= high_water {
+                        continue;
+                    }
+                    let closing = matches!(ev, WireEvent::HostClosing);
+                    if tx.try_send(Ok(v1_sse_event(seq, &ev))).is_err() || closing {
+                        return;
+                    }
+                }
+                // A hole could hide a TurnDone, so the stream ends instead of skipping.
+                Err(broadcast::error::RecvError::Lagged(_))
+                | Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    futures_util::stream::unfold(out_rx, |mut r| async move { r.recv().await.map(|item| (item, r)) })
 }
 
 async fn v1_prompt_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
@@ -1118,7 +1201,8 @@ async fn v1_record_handler(
     })))
 }
 
-/// `POST /v1/window/restore`: accepts a desktop window-restore request for this session.
+/// `POST /v1/window/restore`: records the request, runs the registered host window
+/// restorer and publishes the real outcome as a `window_restored` event.
 async fn v1_window_restore_handler(
     State(state): State<Arc<BrokerState>>,
     request: Request,
@@ -1133,21 +1217,35 @@ async fn v1_window_restore_handler(
     if restore.session_id != state.session_id {
         return Err(StatusCode::CONFLICT);
     }
-    let Ok(mut guard) = state.bridge.lock() else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let Some(session) = guard.as_mut() else {
-        return Err(StatusCode::PRECONDITION_FAILED);
+    let pending = {
+        let Ok(mut guard) = state.bridge.lock() else {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let Some(session) = guard.as_mut() else {
+            return Err(StatusCode::PRECONDITION_FAILED);
+        };
+        push_bounded(&mut session.restores, restore.clone());
+        session.restores.len()
     };
     let reason = restore.reason.clone();
     let force = restore.force.unwrap_or(false);
-    push_bounded(&mut session.restores, restore);
+    let outcome = state.restore_window(&restore);
+    let seq = state.publish_event(WireEvent::WindowRestored {
+        restored: outcome.restored,
+        backend: outcome.backend.to_owned(),
+        reason: reason.clone(),
+        force,
+    });
     Ok(Json(json!({
         "accepted": true,
         "session_id": state.session_id,
         "reason": reason,
         "force": force,
-        "pending": session.restores.len(),
+        "pending": pending,
+        "restored": outcome.restored,
+        "backend": outcome.backend,
+        "detail": outcome.detail,
+        "seq": seq,
     })))
 }
 

@@ -8,9 +8,10 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use ring::signature::{ED25519, UnparsedPublicKey};
 #[cfg(test)]
@@ -193,7 +194,36 @@ pub(crate) fn check_permissions(path: &Path, euid: u32, executable: bool) -> Res
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Windows has no POSIX mode bits, so Layer 1 verifies kind, attributes and
+        // readability: a reparse point (symlink/junction), a directory or a file the
+        // panel could not be spawned from is refused exactly like its Unix counterpart.
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        const SPAWNABLE: [&str; 4] = ["exe", "com", "bat", "cmd"];
+        let _ = euid;
+        let md = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let attrs = md.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || md.file_type().is_symlink() {
+            return Err(format!("{}: 拒绝符号链接/重解析点（reparse point）", path.display()));
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 || !md.is_file() {
+            return Err(format!("{}: 不是普通文件", path.display()));
+        }
+        if executable
+            && !path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| SPAWNABLE.iter().any(|ok| ext.eq_ignore_ascii_case(ok)))
+        {
+            return Err(format!("{}: 不是可执行镜像（需 .exe/.com/.bat/.cmd）", path.display()));
+        }
+        let _ = fs::File::open(path).map_err(|e| format!("{}: 无法读取（{e}）", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, euid, executable);
         Err("此平台不支持 sidecar 校验（fail-closed）".into())
@@ -350,19 +380,7 @@ pub(crate) fn launch(opts: &LiveOptions, exec: impl FnOnce(&mut Command) -> io::
 /// `/live` entry point: verifies, then starts the panel detached so the TUI keeps running.
 pub(crate) fn run(arg: &str) -> Result<String, String> {
     let opts = parse_options(arg)?;
-    let verified = launch(&opts, |cmd| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        let pid = child.id();
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(pid)
-    })?;
+    let verified = launch(&opts, spawn_panel)?;
     Ok(format!(
         "lyon-live-panel {} 已启动（{} · mode={} · hide-mode={}）",
         verified.version,
@@ -370,6 +388,72 @@ pub(crate) fn run(arg: &str) -> Result<String, String> {
         opts.mode.as_arg(),
         opts.hide.as_arg()
     ))
+}
+
+/// How long the launcher watches a fresh panel for an immediate, silent death.
+const STARTUP_PROBE: Duration = Duration::from_millis(150);
+
+/// Spawns the verified panel detached with a piped `stderr`, reports a panel that dies
+/// during the startup probe together with its diagnostics, and only then hands `stderr`
+/// to a background drainer so the pipe never blocks the panel.
+fn spawn_panel(cmd: &mut Command) -> io::Result<u32> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let pid = child.id();
+    let mut waited = Duration::ZERO;
+    let step = Duration::from_millis(15);
+    let exited = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if waited >= STARTUP_PROBE => break None,
+            None => {
+                std::thread::sleep(step);
+                waited += step;
+            }
+        }
+    };
+    if let Some(status) = exited {
+        let mut text = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut text);
+        }
+        let detail = match text.trim() {
+            "" => "无 stderr 输出".to_owned(),
+            trimmed => trimmed.to_owned(),
+        };
+        return Err(io::Error::other(format!("启动握手失败：lyon-live-panel 立即退出（{status}）：{detail}")));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || drain_stderr(stderr, pid));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Drains the panel's `stderr` into a capped log file so the pipe never fills and a
+/// later failure still leaves diagnostics behind.
+fn drain_stderr(mut stderr: std::process::ChildStderr, pid: u32) {
+    use std::io::Write;
+    const LOG_CAP: u64 = 256 * 1024;
+    let path = std::env::temp_dir().join(format!("lyon-live-panel-{pid}.log"));
+    let mut log = fs::File::create(&path).ok();
+    let mut written = 0u64;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stderr.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if written + n as u64 > LOG_CAP {
+            log = None;
+            continue;
+        }
+        if let Some(file) = log.as_mut() {
+            written += n as u64;
+            let _ = file.write_all(&buf[..n]);
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -388,6 +472,10 @@ mod tests {
     impl Fixture {
         /// A correctly signed sidecar (`0755` binary, `0600` manifest + detached `.sig`).
         fn new(tag: &str) -> Self {
+            Self::with_script(tag, "#!/bin/sh\necho live-panel\n")
+        }
+
+        fn with_script(tag: &str, script: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "lyon-live-{tag}-{}-{}",
                 std::process::id(),
@@ -396,7 +484,7 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("lyon-live-panel");
-            fs::write(&bin, b"#!/bin/sh\necho live-panel\n").unwrap();
+            fs::write(&bin, script).unwrap();
             set_mode(&bin, 0o755);
             let rng = SystemRandom::new();
             let pair = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
@@ -548,5 +636,35 @@ mod tests {
             assert!(parse_options(bad).unwrap_err().contains(USAGE), "{bad}");
         }
         assert_eq!(parse_options("").unwrap(), LiveOptions { trust_hook: parse_options("").unwrap().trust_hook, ..Default::default() });
+    }
+
+    #[test]
+    fn panel_that_dies_on_startup_reports_its_stderr_instead_of_succeeding() {
+        let f = Fixture::with_script("dies", "#!/bin/sh\necho 'panel: missing DISPLAY' >&2\nexit 3\n");
+        f.chmod(0o755);
+        let err = launch(&f.opts(), spawn_panel).unwrap_err();
+        assert!(err.contains("missing DISPLAY"), "stderr must reach the caller: {err}");
+        assert!(err.contains("立即退出"), "{err}");
+        // A panel that stays alive passes the probe, reports success and is left draining.
+        let alive = Fixture::with_script("alive", "#!/bin/sh\necho 'panel: warming up' >&2\nexec sleep 30\n");
+        let (_verified, mut cmd) = prepare(&alive.opts()).unwrap();
+        let pid = spawn_panel(&mut cmd).unwrap();
+        // SAFETY: `pid` is our own child.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn spawn_probe_surfaces_stderr_and_does_not_block_on_a_chatty_panel() {
+        let mut dead = Command::new("/bin/sh");
+        dead.args(["-c", "echo 'boom: refused to bind' >&2; exit 7"]);
+        let err = spawn_panel(&mut dead).unwrap_err().to_string();
+        assert!(err.contains("boom: refused to bind") && err.contains("启动握手失败"), "{err}");
+        // A panel that keeps writing to stderr must not be stalled by a full pipe.
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args(["-c", "head -c 200000 /dev/zero | tr '\\0' 'x' >&2; sleep 4"]);
+        let pid = spawn_panel(&mut chatty).unwrap();
+        assert!(pid > 0);
+        // SAFETY: `pid` is our own child.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
 }

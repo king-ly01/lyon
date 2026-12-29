@@ -88,6 +88,13 @@ pub enum WireEvent {
         snapshots: Vec<crate::engine::Snapshot>,
         queued: usize,
     },
+    /// A host window restore ran (or failed) for this session.
+    WindowRestored {
+        restored: bool,
+        backend: String,
+        reason: String,
+        force: bool,
+    },
     TurnDone,
     HostClosing,
 }
@@ -343,6 +350,18 @@ impl WireEvent {
                 "multi": multi,
             }),
             Self::QuestionResolved { id } => json!({"type": "question_resolved", "id": id}),
+            Self::WindowRestored {
+                restored,
+                backend,
+                reason,
+                force,
+            } => json!({
+                "type": "window_restored",
+                "restored": restored,
+                "backend": backend,
+                "reason": reason,
+                "force": force,
+            }),
             Self::TurnDone => json!({"type": "turn_done"}),
             Self::HostClosing => json!({"type": "host_closing"}),
         }
@@ -390,6 +409,9 @@ impl WireEvent {
             }
             Self::QuestionResolved { id } => json!({"type":"question_resolved","id":id}),
             Self::Subagents { queued, snapshots } => json!({"type":"subagents","queued":queued,"snapshots":snapshots.len()}),
+            Self::WindowRestored { restored, backend, .. } => {
+                json!({"type":"window_restored","restored":restored,"backend":backend})
+            }
             Self::TurnDone => json!({"type":"turn_done"}),
             Self::HostClosing => json!({"type":"host_closing"}),
         }
@@ -419,6 +441,7 @@ impl WireEvent {
             Self::QuestionRequested { id, question, .. } => json!({"type":"question_requested","id":id,"question":question}),
             Self::QuestionResolved { id } => json!({"type":"question_resolved","id":id}),
             Self::Subagents { queued, .. } => json!({"type":"subagents","queued":queued}),
+            Self::WindowRestored { restored, .. } => json!({"type":"window_restored","restored":restored}),
             Self::TurnDone => json!({"type":"turn_done"}),
             Self::HostClosing => json!({"type":"host_closing"}),
         }
@@ -569,6 +592,12 @@ impl WireEvent {
             }),
             "question_resolved" => Some(Self::QuestionResolved {
                 id: value.get("id")?.as_u64()?,
+            }),
+            "window_restored" => Some(Self::WindowRestored {
+                restored: value.get("restored")?.as_bool()?,
+                backend: value.get("backend").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                reason: value.get("reason").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                force: value["force"] == true,
             }),
             "turn_done" => Some(Self::TurnDone),
             "host_closing" => Some(Self::HostClosing),
@@ -738,6 +767,31 @@ struct BrokerState {
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
     snapshot: Mutex<HostSnapshot>,
     bridge: Mutex<Option<BridgeSession>>,
+    /// Host window restore callback; replaced by tests, defaults to the OS restorer.
+    window_restorer: Mutex<Arc<HostWindowRestorer>>,
+}
+
+impl BrokerState {
+    /// Runs the registered window restorer outside every lock so a slow OS call cannot
+    /// stall the broadcast path. Returns what the restorer really did.
+    fn restore_window(&self, request: &lyon_contracts::live_session::WindowRestoreRequest) -> WindowRestoreOutcome {
+        let restorer = match self.window_restorer.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Arc::new(restore_host_window),
+        };
+        restorer(request)
+    }
+
+    /// Publishes a host-level event through the same critical section as `SessionHost`
+    /// so sequence order, journal and broadcast stay consistent.
+    fn publish_event(&self, event: WireEvent) -> u64 {
+        let Ok(mut snap) = self.snapshot.lock() else {
+            return 0;
+        };
+        let seq = SessionHost::record(&mut snap, &event, None);
+        let _ = self.tx.send((seq, event));
+        seq
+    }
 }
 
 /// Lowest bridge version this host speaks (SessionBridge v1).
@@ -844,6 +898,7 @@ impl SessionHost {
             cmd_tx,
             snapshot: Mutex::new(HostSnapshot::default()),
             bridge: Mutex::new(None),
+            window_restorer: Mutex::new(Arc::new(restore_host_window)),
         });
         let router = Router::new()
             .route("/health", get(health_handler))
@@ -909,6 +964,14 @@ impl SessionHost {
 
     pub fn next_approval_id(&self) -> u64 {
         self.next_approval.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Registers the callback `POST /v1/window/restore` invokes.
+    #[allow(dead_code)]
+    pub fn set_window_restorer(&self, restorer: Arc<HostWindowRestorer>) {
+        if let Ok(mut guard) = self.state.window_restorer.lock() {
+            *guard = restorer;
+        }
     }
 
     /// Publishes the model this session runs on so `GET /v1/session/context` reports it.
@@ -991,6 +1054,7 @@ impl SessionHost {
             WireEvent::ApprovalRequested { .. } | WireEvent::ApprovalResolved { .. } => "permission",
             WireEvent::QuestionRequested { .. } | WireEvent::QuestionResolved { .. } => "question",
             WireEvent::Subagents { .. } => "subagents",
+            WireEvent::WindowRestored { .. } => "window",
             WireEvent::TurnDone => "terminal",
             WireEvent::HostClosing => "terminal",
         }
@@ -1103,7 +1167,10 @@ impl SessionHost {
                 }
                 snap.journal_current(seq, event, stamp);
             }
-            WireEvent::Progress(_) | WireEvent::Line { .. } | WireEvent::Error { .. } => {
+            WireEvent::Progress(_)
+            | WireEvent::Line { .. }
+            | WireEvent::Error { .. }
+            | WireEvent::WindowRestored { .. } => {
                 if snap.turn_events.len() >= RING_LIMIT {
                     snap.turn_events.pop_front();
                 }
@@ -1136,6 +1203,9 @@ impl Drop for SessionHost {
         }
     }
 }
+mod host_window;
+use host_window::{HostWindowRestorer, WindowRestoreOutcome, restore_host_window};
+
 include!("broker/client.rs");
 include!("broker/steer_tests.rs");
 

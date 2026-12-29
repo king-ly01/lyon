@@ -316,6 +316,8 @@ pub(crate) fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_ef
                         state.clear_approval();
                         state.clear_question();
                     }
+                    // The panel window is a sidecar; its restore outcome needs no terminal state.
+                    crate::broker::WireEvent::WindowRestored { .. } => {}
                     crate::broker::WireEvent::HostClosing => { promote_host = true; }
                 }
             }
