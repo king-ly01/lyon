@@ -168,7 +168,7 @@ impl Policy {
 /// Minimum spacing between the starts of two overlapping or queued requests against one provider in `auto` mode.
 const START_PACE: Duration = Duration::from_millis(100);
 
-struct State {
+pub(crate) struct State {
     active: usize,
     limit: usize,
     successes: usize,

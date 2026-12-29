@@ -16,7 +16,7 @@ enum Source<'a> {
 }
 
 impl Tools {
-    pub(super) async fn web_search(&self, args: &Value) -> crate::Result<String> {
+    pub(crate) async fn web_search(&self, args: &Value) -> crate::Result<String> {
         let query = args["query"].as_str().unwrap_or_default().trim();
         if query.is_empty() {
             return Err("web_search: query must not be empty".into());

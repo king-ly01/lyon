@@ -21,7 +21,7 @@ const MAX_TIMEOUT: u64 = crate::agents::MAX_TIMEOUT_SECS;
 const NOT_A_SESSION: &str = "subagent records: not a session id";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Status {
+pub(crate) enum Status {
     Running,
     Completed,
     Verified,
@@ -62,7 +62,7 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SubagentEntry {
+pub(crate) struct SubagentEntry {
     pub id: String,
     pub task_hash: String,
     pub agent: Option<String>,
@@ -77,7 +77,7 @@ pub(super) struct SubagentEntry {
     pub verify_rounds: u8,
 }
 
-pub(super) struct Run {
+pub(crate) struct Run {
     pub id: String,
     dir: PathBuf,
     session: String,
@@ -102,7 +102,7 @@ fn default_workspace() -> String {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn begin_run(
+pub(crate) fn begin_run(
     dir: &Path,
     session: &str,
     task_hash: &str,
@@ -114,7 +114,7 @@ pub(super) fn begin_run(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn begin_run_in(
+pub(crate) fn begin_run_in(
     dir: &Path,
     session: &str,
     workspace: &str,
@@ -181,7 +181,7 @@ pub(super) fn begin_run_in(
     })
 }
 
-pub(super) fn finish_run(
+pub(crate) fn finish_run(
     run: &Run,
     status: &str,
     retained: Option<(&Path, &str)>,
@@ -223,16 +223,16 @@ pub(super) fn finish_run(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn list(dir: &Path, session: &str) -> Result<Vec<SubagentEntry>> {
+pub(crate) fn list(dir: &Path, session: &str) -> Result<Vec<SubagentEntry>> {
     list_in(dir, session, &default_workspace())
 }
 
-pub(super) fn list_in(dir: &Path, session: &str, workspace: &str) -> Result<Vec<SubagentEntry>> {
+pub(crate) fn list_in(dir: &Path, session: &str, workspace: &str) -> Result<Vec<SubagentEntry>> {
     Ok(load(&path(dir, session)?, session, workspace)?.entries)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn recover(
+pub(crate) fn recover(
     dir: &Path,
     session: &str,
     on_interrupted: impl FnMut(&SubagentEntry),
@@ -240,7 +240,7 @@ pub(super) fn recover(
     recover_in(dir, session, &default_workspace(), on_interrupted)
 }
 
-pub(super) fn recover_in(
+pub(crate) fn recover_in(
     dir: &Path,
     session: &str,
     workspace: &str,
@@ -499,7 +499,7 @@ fn number(id: &str) -> Option<u64> {
 }
 
 impl SubagentEntry {
-    pub(super) fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({
             "id": self.id,
             "task_hash": self.task_hash,

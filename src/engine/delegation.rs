@@ -3,7 +3,7 @@ use crate::permissions::Change;
 use crate::sandbox::SandboxPolicy;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-pub(super) fn ceiling() -> Change {
+pub(crate) fn ceiling() -> Change {
     Change {
         web: Some(Level::Deny),
         mcp: Some(Level::Deny),
@@ -11,16 +11,16 @@ pub(super) fn ceiling() -> Change {
     }
 }
 
-pub(super) const TIMED_OUT: &str = "subagent timed out; inspect existing work before retrying";
+pub(crate) const TIMED_OUT: &str = "subagent timed out; inspect existing work before retrying";
 
-pub(super) struct CallBudget {
+pub(crate) struct CallBudget {
     admitted: AtomicUsize,
     limit: usize,
     pub session_limit: usize,
 }
 
 impl CallBudget {
-    pub(super) fn new(limit: usize, session_limit: usize) -> Arc<Self> {
+    pub(crate) fn new(limit: usize, session_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             admitted: AtomicUsize::new(0),
             limit,
@@ -28,21 +28,21 @@ impl CallBudget {
         })
     }
 
-    pub(super) fn exhausted(&self, pending: usize) -> bool {
+    pub(crate) fn exhausted(&self, pending: usize) -> bool {
         self.used() + pending >= self.limit
     }
 
-    pub(super) fn admit(&self, count: usize) {
+    pub(crate) fn admit(&self, count: usize) {
         self.admitted.fetch_add(count, AtomicOrdering::Relaxed);
     }
 
-    pub(super) fn used(&self) -> usize {
+    pub(crate) fn used(&self) -> usize {
         self.admitted.load(AtomicOrdering::Relaxed)
     }
 }
 
 #[derive(Default)]
-pub(super) struct Options {
+pub(crate) struct Options {
     pub agent: Option<String>,
     pub permissions: Option<Change>,
     pub max_tool_calls: Option<usize>,
@@ -56,7 +56,7 @@ pub(super) struct Options {
 }
 
 impl Options {
-    pub(super) fn parse(args: &mut Value) -> Result<Self> {
+    pub(crate) fn parse(args: &mut Value) -> Result<Self> {
         let Some(object) = args.as_object_mut() else {
             return Err("invalid delegation arguments".into());
         };
@@ -122,7 +122,7 @@ impl Options {
         Ok(options)
     }
 
-    pub(super) fn is_custom(&self) -> bool {
+    pub(crate) fn is_custom(&self) -> bool {
         self.agent.is_some()
             || self.permissions.is_some()
             || self.max_tool_calls.is_some()
@@ -131,11 +131,11 @@ impl Options {
             || self.workspace.is_some()
     }
 
-    pub(super) fn has_checks(&self) -> bool {
+    pub(crate) fn has_checks(&self) -> bool {
         !self.checks.is_empty()
     }
 
-    pub(super) fn tool_budget(&self, session: usize, agent: Option<usize>) -> usize {
+    pub(crate) fn tool_budget(&self, session: usize, agent: Option<usize>) -> usize {
         [
             session,
             agent.unwrap_or(usize::MAX),
@@ -168,7 +168,7 @@ fn strict_change(value: &Value) -> Result<Change> {
     Change::parse(value.clone())
 }
 
-pub(super) fn cap(
+pub(crate) fn cap(
     base: Permissions,
     agent: Option<&Change>,
     call: Option<&Change>,
@@ -212,28 +212,28 @@ pub(super) fn cap(
 }
 
 /// Whether the call or the chosen agent asked for a shell in so many words.
-pub(super) fn shell_requested(agent: Option<&Change>, call: Option<&Change>) -> bool {
+pub(crate) fn shell_requested(agent: Option<&Change>, call: Option<&Change>) -> bool {
     let requested = |change: Option<&Change>| change.is_some_and(|c| c.shell == Some(Level::Allow));
     requested(call) || requested(agent)
 }
 
-pub(super) const SHELL_IN_PLAN: &str =
+pub(crate) const SHELL_IN_PLAN: &str =
     "shell delegation requires shell permission: plan mode forbids a shell for a child";
-pub(super) const SHELL_DENIED: &str =
+pub(crate) const SHELL_DENIED: &str =
     "shell delegation requires shell permission: the parent or the agent denies shell";
-pub(super) const DETACHED_WRITE: &str =
+pub(crate) const DETACHED_WRITE: &str =
     "writable delegation requires explicit write permission; a detached child cannot prompt";
-pub(super) const DETACHED_SHELL: &str =
+pub(crate) const DETACHED_SHELL: &str =
     "shell delegation requires explicit shell permission; a detached child cannot prompt";
-pub(super) const SESSION_SHELL: &str =
+pub(crate) const SESSION_SHELL: &str =
     "shell delegation requires shell permission: the session was started without --allow-shell";
-pub(super) const SANDBOX_UNAVAILABLE: &str =
+pub(crate) const SANDBOX_UNAVAILABLE: &str =
     "shell delegation requires a read-only sandbox for the child's shell; none is available on this host";
 
 /// A refusal of the call itself (policy, plan, missing session capability), as opposed to a
 /// child that ran and failed. Every task of an orchestration hits it identically, so the
 /// whole call is refused rather than reported as a batch of failed rows.
-pub(super) fn policy_error(error: &str) -> bool {
+pub(crate) fn policy_error(error: &str) -> bool {
     [
         SHELL_IN_PLAN,
         SHELL_DENIED,
@@ -250,7 +250,7 @@ pub(super) fn policy_error(error: &str) -> bool {
 /// One child's terminal outcome, keyed by what the child was asked to do rather than by
 /// the whole batch, so a later retry of only that task can resolve it.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct TaskOutcome {
+pub(crate) struct TaskOutcome {
     pub key: String,
     pub ok: bool,
 }
@@ -258,7 +258,7 @@ pub(super) struct TaskOutcome {
 /// What `delegate`/`orchestrate` hand back: the model-facing text plus the structural
 /// per-task outcomes for the parent's failure tracking.
 #[derive(Clone, Debug)]
-pub(super) struct Batch {
+pub(crate) struct Batch {
     pub text: String,
     pub tasks: Vec<TaskOutcome>,
 }
@@ -272,7 +272,7 @@ impl Batch {
 /// The call fields that make a task what it is: its prompt (added by `task_key`), the
 /// capability it runs with, what it is verified against and where. Timing, batch layout,
 /// the tool that launched it and the other tasks in the batch do not.
-pub(super) const IDENTITY_FIELDS: [&str; 7] = [
+pub(crate) const IDENTITY_FIELDS: [&str; 7] = [
     "writable",
     "agent",
     "role",
@@ -286,14 +286,14 @@ pub(super) const IDENTITY_FIELDS: [&str; 7] = [
 /// tasks are left out on purpose so a focused retry resolves the original failure. The
 /// same task delegated through `delegate` or `orchestrate`, in the original call or in a
 /// retry, gets the same key, so a later success clears the earlier failure.
-pub(super) fn task_key(call: &Value, task: &Value) -> String {
+pub(crate) fn task_key(call: &Value, task: &Value) -> String {
     let options = identity_options(call, None);
     canonicalize_value(json!({"options": options, "task": task})).to_string()
 }
 
 /// Restricts `call` to the identity fields, filling in the one orchestrate adds outside the
 /// call (the child's workspace) so both tools agree on the same shape.
-pub(super) fn identity_options(call: &Value, workspace: Option<&str>) -> Value {
+pub(crate) fn identity_options(call: &Value, workspace: Option<&str>) -> Value {
     let mut options = serde_json::Map::new();
     for field in IDENTITY_FIELDS {
         options.insert(field.to_owned(), call.get(field).cloned().unwrap_or(Value::Null));
@@ -309,7 +309,7 @@ pub(super) fn identity_options(call: &Value, workspace: Option<&str>) -> Value {
 /// share a key, and only non-default capabilities count (`writable: false`, the parent
 /// workspace and the model do not). `orchestrate` launches through it and a refused call
 /// records through it, so a failure and its retry always agree.
-pub(super) fn orchestrate_task_call(task: &Value, write: bool) -> Result<Value> {
+pub(crate) fn orchestrate_task_call(task: &Value, write: bool) -> Result<Value> {
     let mut call = json!({ "tasks": [task["prompt"]] });
     if let Some(role) = task["role"].as_str() {
         if !crate::agents::valid_name(role) {
@@ -337,7 +337,7 @@ pub(super) fn orchestrate_task_call(task: &Value, write: bool) -> Result<Value> 
 
 /// Per-task identities for a call refused before any child could report: the parent's
 /// unresolved set then holds exactly the tasks a focused retry has to resolve.
-pub(super) fn refused_tasks(name: &str, args: &str) -> Vec<TaskOutcome> {
+pub(crate) fn refused_tasks(name: &str, args: &str) -> Vec<TaskOutcome> {
     let Ok(mut call) = serde_json::from_str::<Value>(args) else {
         return vec![];
     };
@@ -368,7 +368,7 @@ pub(super) fn refused_tasks(name: &str, args: &str) -> Vec<TaskOutcome> {
         .collect()
 }
 
-pub(super) fn built_in_role(role: &str) -> bool {
+pub(crate) fn built_in_role(role: &str) -> bool {
     matches!(
         role,
         "core" | "explore" | "audit" | "reviewer" | "researcher" | "planner" | "tester" | "writer" | "coder"
@@ -377,25 +377,25 @@ pub(super) fn built_in_role(role: &str) -> bool {
 
 /// A `delegate`/`orchestrate` call that hands write to a child; the dispatcher approves
 /// it as the write class, and that single approval covers the children it launches.
-pub(super) fn requests_write(args: &str) -> bool {
+pub(crate) fn requests_write(args: &str) -> bool {
     let call = Call::parse(args);
     call.args["writable"] == true
         || call.args["tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|t| t["writable"] == true))
 }
 
 #[derive(Clone)]
-pub(super) struct Verified {
+pub(crate) struct Verified {
     pub passed: bool,
     pub report: Value,
 }
 
-pub(super) enum Verdict {
+pub(crate) enum Verdict {
     Report(Value),
     Unverified(String),
 }
 
 impl Verdict {
-    pub(super) fn verified(self, options: &Options) -> Verified {
+    pub(crate) fn verified(self, options: &Options) -> Verified {
         match self {
             Self::Report(report) => Verified {
                 passed: report["passed"] == true,
@@ -433,7 +433,7 @@ fn unverified_report(options: &Options, reason: &str) -> Value {
 }
 
 #[derive(Default)]
-pub(super) struct Outcome {
+pub(crate) struct Outcome {
     pub error: Option<String>,
     pub verified: Option<Verified>,
     pub rounds: u8,
@@ -444,13 +444,13 @@ pub(super) struct Outcome {
 }
 
 impl Outcome {
-    pub(super) fn mark_unevaluated(&mut self, options: &Options) {
+    pub(crate) fn mark_unevaluated(&mut self, options: &Options) {
         if options.has_checks() && self.verified.is_none() {
             self.verified = Some(Verdict::Unverified("not evaluated".into()).verified(options));
         }
     }
 
-    pub(super) fn status(&self) -> &'static str {
+    pub(crate) fn status(&self) -> &'static str {
         if self.cancelled {
             "cancelled"
         } else if self.timed_out {
@@ -470,13 +470,13 @@ impl Outcome {
         }
     }
 
-    pub(super) fn passed(&self) -> Option<bool> {
+    pub(crate) fn passed(&self) -> Option<bool> {
         self.verified
             .as_ref()
             .map(|verified| verified.passed && self.error.is_none() && !self.timed_out && !self.cancelled)
     }
 
-    pub(super) fn entry(&self, result: Option<String>) -> Value {
+    pub(crate) fn entry(&self, result: Option<String>) -> Value {
         let verified = self.verified.as_ref();
         let passed = self.passed().unwrap_or(false);
         let mut entry = json!({
@@ -496,7 +496,7 @@ impl Outcome {
     }
 }
 
-pub(super) fn repair_prompt(report: &Value, key: Option<&str>) -> String {
+pub(crate) fn repair_prompt(report: &Value, key: Option<&str>) -> String {
     let mut text = String::from(
         "[lyon verification] The acceptance checks on your task did not pass. Fix the work in your own workspace, then report again. The same time limit and tool budget apply; you cannot delegate.\nFailed checks:\n",
     );
@@ -517,7 +517,7 @@ pub(super) fn repair_prompt(report: &Value, key: Option<&str>) -> String {
     crate::progress::redact(&clip(&text, 4096), key)
 }
 
-pub(super) fn verify_paths(call: &Call) -> Vec<String> {
+pub(crate) fn verify_paths(call: &Call) -> Vec<String> {
     let mut paths = BTreeSet::new();
     if let Some(path) = call.text("path") {
         paths.insert(path.to_owned());
@@ -530,11 +530,11 @@ pub(super) fn verify_paths(call: &Call) -> Vec<String> {
     paths.into_iter().collect()
 }
 
-pub(super) fn has_checks(call: &Call) -> bool {
+pub(crate) fn has_checks(call: &Call) -> bool {
     call.args.get("checks").is_some()
 }
 
-pub(super) async fn authorize_paths(
+pub(crate) async fn authorize_paths(
     engine: &Engine,
     session: &str,
     paths: &[String],
@@ -551,14 +551,14 @@ pub(super) async fn authorize_paths(
     Ok(())
 }
 
-pub(super) fn refusal_reason(path: &str, permit: &Result<Permit>) -> String {
+pub(crate) fn refusal_reason(path: &str, permit: &Result<Permit>) -> String {
     match permit {
         Ok(_) => format!("read permission denied for {path}"),
         Err(_) => format!("read permission for {path} could not be verified"),
     }
 }
 
-pub(super) fn kind_counts(checks: &Value) -> Value {
+pub(crate) fn kind_counts(checks: &Value) -> Value {
     let mut counts = BTreeMap::<String, usize>::new();
     for check in checks.as_array().into_iter().flatten() {
         *counts
@@ -568,7 +568,7 @@ pub(super) fn kind_counts(checks: &Value) -> Value {
     json!(counts)
 }
 
-pub(super) fn verify_audit(
+pub(crate) fn verify_audit(
     session: Option<&str>,
     task: &str,
     checks: &Value,
@@ -587,7 +587,7 @@ pub(super) fn verify_audit(
     })
 }
 
-pub(super) async fn round(
+pub(crate) async fn round(
     engine: &Engine,
     messages: &mut Vec<Value>,
     tx: &Events,
@@ -638,7 +638,7 @@ fn forward(engine: &Engine, tx: &Events, event: Event) {
     }
 }
 
-pub(super) async fn evaluate(
+pub(crate) async fn evaluate(
     engine: &Engine,
     options: &Options,
     deadline: tokio::time::Instant,
@@ -707,12 +707,12 @@ fn with_mailbox(mut properties: Value) -> Value {
     properties
 }
 
-pub(super) fn mailbox_definition() -> Value {
+pub(crate) fn mailbox_definition() -> Value {
     let action = action_alternatives(&[]);
     json!({"type":"function","function":{"name":"manage_task","description":"This session's peer mailbox (AGY-GAP-07): you are one peer of the session that delegated to you, and `parent` is the delegating agent. Leave a message for a peer with send_message, take what was addressed to you with read_messages (which also returns your due wakeups and the peers you may address), and schedule or cancel your own wakeups. Messages and wakeups survive a restart.","parameters":{"type":"object","properties":with_mailbox(json!({"action": action})),"required":["action"],"additionalProperties":false}}})
 }
 
-pub(super) fn manage_task_definition(full: bool) -> Value {
+pub(crate) fn manage_task_definition(full: bool) -> Value {
     let mailbox_text = " The session's peer mailbox (AGY-GAP-07): send_message (to, body, optional message_id) leaves a message for a peer; read_messages takes what was addressed to you and fires your own due wakeups; schedule_wakeup (at_ms or delay_ms, optional every_ms, reason) and cancel_wakeup (wakeup_id, or all of yours) manage your wakeups. Each subagent is a peer named by its run id (sub-N); messages and wakeups survive a restart.";
     if !full {
         let action = action_alternatives(&["subagents"]);
@@ -735,7 +735,7 @@ pub(super) fn manage_task_definition(full: bool) -> Value {
     json!({"type":"function","function":{"name":"manage_task","description":format!("List, inspect, wait or kill this session's tasks; list its subagents. Prefer wait over repeated status polling: wait blocks until the task settles (30s default, up to 600s); omit task_id to wait for whichever running task finishes first, or set task_id=all to wait for all currently running tasks. Zero seconds checks immediately. Timeout does not cancel. Waiting, list and status do not consume the tool budget. For a stopped task, verify either compares path (up to 64 MiB) against an independently expected sha256, or evaluates checks on the artifacts. A match or an exit code does not prove provenance or business completion.{mailbox_text}"),"parameters":{"type":"object","properties":properties,"required":["action"],"additionalProperties":false}}})
 }
 
-pub(super) fn delegate_properties() -> Value {
+pub(crate) fn delegate_properties() -> Value {
     let mut verify = assertions::schema();
     verify["description"] = json!(
         "Acceptance checks evaluated on each child's workspace after it reports. exit_code checks need a real process and fail here; use manage_task verify for those. A failed evaluation goes back to the same child while max_verify_rounds allows."

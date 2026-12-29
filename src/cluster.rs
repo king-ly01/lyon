@@ -146,7 +146,7 @@ struct Queue {
     jobs: BTreeMap<u64, Job>,
 }
 
-struct Job {
+pub(crate) struct Job {
     owner: String,
     prompt: String,
     created: Instant,

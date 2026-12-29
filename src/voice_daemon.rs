@@ -320,7 +320,7 @@ fn normalized_server_lang(cfg: &voice::VoiceConfig) -> String {
 #[cfg(target_os = "linux")]
 fn spawn_daemon_child(mut cmd: Command) -> std::io::Result<Child> {
     use std::sync::mpsc;
-    type Job = Box<dyn FnOnce() + Send + 'static>;
+    pub(crate) type Job = Box<dyn FnOnce() + Send + 'static>;
 
     fn owner() -> &'static Mutex<mpsc::Sender<Job>> {
         static OWNER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();

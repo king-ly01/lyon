@@ -980,9 +980,9 @@ fn apply_patch_paths_come_from_headers() {
 }
 
 use super::*;
-include!("round39_tests.rs");
-include!("round43_tests.rs");
-include!("round64_tests.rs");
+include!("round39.rs");
+include!("round43.rs");
+include!("round64.rs");
 
 #[tokio::test]
 async fn r39b_finish_failure_still_ends_and_audits_the_child() -> Result<()> {

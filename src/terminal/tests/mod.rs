@@ -3283,7 +3283,7 @@ fn mcp_panel_rows_use_the_shared_menu_renderer() {
 
 /// A scratch workspace below the temp dir, resolved: the configuration reader
 /// refuses a path that passes through a link.
-pub(super) fn permissions_root(tag: &str) -> std::path::PathBuf {
+pub(crate) fn permissions_root(tag: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!(
         "lyon-terminal-permissions-{tag}-{}",
         std::process::id()

@@ -2,7 +2,7 @@ use std::{io, os::fd::AsRawFd};
 use tokio::process::Command;
 
 // Only the host owns the writer. Kill, clear, drop and host death all produce EOF.
-pub(super) struct Tree {
+pub(crate) struct Tree {
     _lease: io::PipeWriter,
 }
 
@@ -12,7 +12,7 @@ impl Tree {
     /// here would forbid `setsid` to the user's command although no sandbox was asked
     /// for (HM-SBX-P0-1). Under a backend the filter stays, so a task can never escape
     /// the sandbox by starting a new session.
-    pub(super) fn prepare(shell: &mut Command, sandbox: crate::sandbox::SandboxPolicy) -> crate::Result<Self> {
+    pub(crate) fn prepare(shell: &mut Command, sandbox: crate::sandbox::SandboxPolicy) -> crate::Result<Self> {
         let (reader, writer) = io::pipe()?;
         // SAFETY: all pre-exec paths use only raw syscalls and stack storage.
         unsafe {

@@ -484,7 +484,7 @@ fn normal_ascii(byte: u8, extra: KeyModifiers) -> Option<Event> {
 }
 
 #[derive(Default)]
-pub(super) struct Input {
+pub(crate) struct Input {
     decoder: Decoder,
     size: Option<(u16, u16)>,
     last_input: Option<Instant>,
@@ -492,7 +492,7 @@ pub(super) struct Input {
 
 
 impl Input {
-    pub(super) fn guard(&mut self, _guarded: bool) {}
+    pub(crate) fn guard(&mut self, _guarded: bool) {}
 
     fn resize(&mut self) -> Option<Event> {
         let Ok((cols, rows)) = terminal::size() else { return None };
@@ -518,7 +518,7 @@ impl Input {
         None
     }
 
-    pub(super) fn next(&mut self, wait_ms: u64) -> io::Result<Option<Event>> {
+    pub(crate) fn next(&mut self, wait_ms: u64) -> io::Result<Option<Event>> {
         let start = Instant::now();
         let wait = Duration::from_millis(wait_ms);
         let mut stdin = io::stdin();

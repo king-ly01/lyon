@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn measure(text: &str, width: usize, mut col: usize, mut wrap: impl FnMut(usize)) -> (usize, usize) {
+pub(crate) fn measure(text: &str, width: usize, mut col: usize, mut wrap: impl FnMut(usize)) -> (usize, usize) {
     let mut height = 0;
     let mut offset = 0;
     let width = width.max(1);
@@ -38,7 +38,7 @@ fn plain_with_offsets(text: &str) -> (String, Vec<usize>) {
 
 /// Width and byte length of the next display cell at `col`, using the same
 /// tab stops and grapheme clustering as [`measure_cells`].
-pub(super) fn cell_at(rest: &str, col: usize, width: usize) -> (usize, usize) {
+pub(crate) fn cell_at(rest: &str, col: usize, width: usize) -> (usize, usize) {
     match rest.as_bytes()[0] {
         b'\t' => (1, (8 - col % 8).min(width.saturating_sub(col))),
         b' '..=b'~' if rest.as_bytes().get(1).is_none_or(u8::is_ascii) => (1, 1),
@@ -79,13 +79,13 @@ fn measure_cells(text: &str, width: usize, mut col: usize, mut wrap: impl FnMut(
     }
     (height, col)
 }
-pub(super) fn line_row_count(line: &str, width: usize) -> usize {
+pub(crate) fn line_row_count(line: &str, width: usize) -> usize {
     let (height, column) = measure(line, width, 0, |_| {});
     height + usize::from(column != 0)
 }
 
 #[cfg(test)]
-pub(super) fn line_rows(line: &str, width: usize) -> (usize, Vec<usize>) {
+pub(crate) fn line_rows(line: &str, width: usize) -> (usize, Vec<usize>) {
     let mut starts = vec![0];
     let (height, column) = measure(line, width, 0, |offset| starts.push(offset));
     let count = if line.ends_with('\n') {
@@ -96,7 +96,7 @@ pub(super) fn line_rows(line: &str, width: usize) -> (usize, Vec<usize>) {
     (count, starts)
 }
 
-pub(super) fn escape_len(s: &str) -> Option<usize> {
+pub(crate) fn escape_len(s: &str) -> Option<usize> {
     let rest = s.as_bytes().strip_prefix(b"\x1b")?;
     if let Some(csi) = rest.strip_prefix(b"[") {
         return csi.iter().position(|b| (0x40..=0x7e).contains(b)).map(|i| i + 3);
@@ -111,7 +111,7 @@ pub(super) fn escape_len(s: &str) -> Option<usize> {
     None
 }
 
-pub(super) fn style_at(line: &str, offset: usize) -> String {
+pub(crate) fn style_at(line: &str, offset: usize) -> String {
     let mut style = String::new();
     let mut link = "";
     let mut s = &line[..offset];
@@ -137,7 +137,7 @@ pub(super) fn style_at(line: &str, offset: usize) -> String {
     style
 }
 
-pub(super) fn plain_line(s: &str) -> Cow<'_, str> {
+pub(crate) fn plain_line(s: &str) -> Cow<'_, str> {
     let mut rest = s.strip_suffix('\n').unwrap_or(s);
     if !rest.contains('\x1b') {
         return Cow::Borrowed(rest);
@@ -151,7 +151,7 @@ pub(super) fn plain_line(s: &str) -> Cow<'_, str> {
     Cow::Owned(out + rest)
 }
 
-pub(super) fn strip_ansi_line(s: &str) -> String {
+pub(crate) fn strip_ansi_line(s: &str) -> String {
     plain_line(s).into_owned()
 }
 

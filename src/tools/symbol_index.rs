@@ -17,14 +17,14 @@ mod imp {
     use std::os::unix::fs::MetadataExt;
 
     const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
-    pub(super) const MAX_INDEX_FILES: usize = 20_000;
+    pub(crate) const MAX_INDEX_FILES: usize = 20_000;
     const MAX_INDEX_ROOTS: usize = 16;
     #[cfg(test)]
-    pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[cfg(test)]
-    pub(super) static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub(crate) static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     #[cfg(test)]
-    pub(super) static FILE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_INDEX_FILES);
+    pub(crate) static FILE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_INDEX_FILES);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Fingerprint {
@@ -206,7 +206,7 @@ mod imp {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, u64), RootIndex>>> =
         std::sync::OnceLock::new();
 
-    pub(super) fn search(
+    pub(crate) fn search(
         tools: &Tools,
         query: &str,
         case_insensitive: bool,
@@ -312,7 +312,7 @@ mod imp {
 }
 
 #[cfg(not(unix))]
-pub(super) fn search(
+pub(crate) fn search(
     _tools: &Tools,
     _query: &str,
     _case_insensitive: bool,
@@ -321,7 +321,7 @@ pub(super) fn search(
 }
 
 #[cfg(unix)]
-pub(super) fn search(
+pub(crate) fn search(
     tools: &Tools,
     query: &str,
     case_insensitive: bool,

@@ -1,6 +1,6 @@
 use super::*;
 #[derive(Default)]
-pub(super) struct Board {
+pub(crate) struct Board {
     pub rows: Vec<crate::engine::Snapshot>,
     pub open: bool,
     selected: usize,
@@ -20,7 +20,7 @@ impl Board {
         self.rows = rows;
         true
     }
-    pub(super) fn set_queued(&mut self, queued: usize) -> bool {
+    pub(crate) fn set_queued(&mut self, queued: usize) -> bool {
         std::mem::replace(&mut self.queued, queued) != queued
     }
     pub fn key(&mut self, k: KeyEvent) -> bool {

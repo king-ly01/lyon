@@ -29,7 +29,7 @@ impl fmt::Display for Operation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     Unverified,
     Verified,
     PendingApproval,

@@ -2,7 +2,7 @@ use super::*;
 
 /// How a child run through `foreground` ended.
 #[derive(Debug, PartialEq)]
-pub(super) enum Exited {
+pub(crate) enum Exited {
     /// The exit code: the child's own, or 128 plus the number of the signal that
     /// killed it, as a shell reports.
     Code(i32),
@@ -15,14 +15,14 @@ pub(super) enum Exited {
 /// child's group and back while this process is in the background, and a background
 /// process asking for the terminal is stopped unless both are ignored.
 #[cfg(unix)]
-pub(super) struct Ignored {
-    pub(super) ttou: libc::sighandler_t,
-    pub(super) ttin: libc::sighandler_t,
+pub(crate) struct Ignored {
+    pub(crate) ttou: libc::sighandler_t,
+    pub(crate) ttin: libc::sighandler_t,
 }
 
 #[cfg(unix)]
 impl Ignored {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // SAFETY: `signal` changes one disposition and returns the previous one; both
         // calls are plain syscalls.
         unsafe {
@@ -53,9 +53,9 @@ impl Drop for Ignored {
 /// Hands the foreground of the terminal back to `pgrp` when dropped, if this process
 /// group held it before the child took it.
 #[cfg(unix)]
-pub(super) struct Foreground {
-    pub(super) restore: bool,
-    pub(super) pgrp: rustix::process::Pid,
+pub(crate) struct Foreground {
+    pub(crate) restore: bool,
+    pub(crate) pgrp: rustix::process::Pid,
 }
 
 #[cfg(unix)]
@@ -80,7 +80,7 @@ impl Drop for Foreground {
 /// failed exec would leave this process in the background with SIGTTOU no longer
 /// ignored, and the first `tcsetattr` on the way back would stop it.
 #[cfg(unix)]
-pub(super) fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
+pub(crate) fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
     use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, setpgid, waitpid};
     use std::os::unix::process::CommandExt;
 
@@ -147,7 +147,7 @@ pub(super) fn foreground(command: &mut std::process::Command) -> io::Result<Exit
 /// Windows has no process groups and no foreground to hand over: the child shares the
 /// console, which `suspend` already gave back, and is simply waited for.
 #[cfg(windows)]
-pub(super) fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
+pub(crate) fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
     let status = command.spawn()?.wait()?;
     Ok(Exited::Code(status.code().unwrap_or(1)))
 }
@@ -156,17 +156,17 @@ pub(super) fn foreground(command: &mut std::process::Command) -> io::Result<Exit
 /// when dropped, whatever the editor did. It is reached through the temp directory's
 /// handle, never through a link, and read again by name once the editor has returned:
 /// an editor may replace the file instead of rewriting it.
-pub(super) struct EditorFile {
-    pub(super) dir: crate::platform::Dir,
+pub(crate) struct EditorFile {
+    pub(crate) dir: crate::platform::Dir,
     /// The temp directory as an absolute path. The editor runs from the project, so a
     /// relative `TMPDIR` would name a directory there, not the one `dir` is a handle of.
-    pub(super) dir_path: std::path::PathBuf,
-    pub(super) name: std::ffi::OsString,
+    pub(crate) dir_path: std::path::PathBuf,
+    pub(crate) name: std::ffi::OsString,
 }
 
 /// What the editor left under the name.
 #[derive(Debug, PartialEq)]
-pub(super) enum Left {
+pub(crate) enum Left {
     /// No file, or anything but a regular file: the editor left nothing to load.
     Nothing,
     /// The file's text, and whether more than the limit was cut off. An empty file is
@@ -179,11 +179,11 @@ impl EditorFile {
     const LIMIT: usize = 65536;
 
     /// The path handed to the editor: absolute, wherever the editor is run from.
-    pub(super) fn path(&self) -> std::path::PathBuf {
+    pub(crate) fn path(&self) -> std::path::PathBuf {
         self.dir_path.join(&self.name)
     }
 
-    pub(super) fn create(draft: &str) -> io::Result<Self> {
+    pub(crate) fn create(draft: &str) -> io::Result<Self> {
         use std::io::Write;
         let dir_path = std::path::absolute(std::env::temp_dir())?;
         let dir = crate::platform::Dir::open_absolute(&dir_path).map_err(io::Error::other)?;
@@ -214,7 +214,7 @@ impl EditorFile {
     /// and a lone `\r` end as `\n`, escapes and control characters are dropped, blanks
     /// and tabs stay; then one trailing newline is dropped, and only one. No file, or
     /// anything but a regular file under the name, is `Nothing`; an empty file is text.
-    pub(super) fn read(&self) -> io::Result<Left> {
+    pub(crate) fn read(&self) -> io::Result<Left> {
         use std::io::Read;
         let file = match self.dir.open_file(&self.name) {
             Ok(Some((file, _))) => file,
@@ -262,7 +262,7 @@ impl Drop for EditorFile {
 /// the file the draft, minus one trailing newline, and an emptied file an empty draft;
 /// a file that is gone leaves the draft as it was, since nothing was edited, as does
 /// anything but a clean exit, which says why.
-pub(super) fn edited(
+pub(crate) fn edited(
     out: &mut Screen<impl Write>,
     state: &mut State,
     file: EditorFile,
