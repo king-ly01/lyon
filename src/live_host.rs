@@ -19,7 +19,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub(crate) const USAGE: &str = "用法：/live [--mode auto_act|copilot_guide] [--hide-mode minimize|withdraw|none] \
+pub(crate) const USAGE: &str = "用法：/live [--mode auto_act|copilot_guide] [--hide-mode auto|minimize|withdraw|none] \
 [--sidecar 路径] [--manifest 路径] [--pubkey HEX] [-- 面板参数…]";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,8 +46,11 @@ impl LiveMode {
     }
 }
 
+/// `--hide-mode`: the four canonical `lyon-live-panel` values; the three legacy aliases the
+/// Go host still accepts (`hotkey`/`tray`/`never`) are canonicalised into these on parse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HideMode {
+    Auto,
     Minimize,
     Withdraw,
     #[default]
@@ -55,17 +58,22 @@ pub(crate) enum HideMode {
 }
 
 impl HideMode {
+    /// Seven accepted spellings, canonicalised exactly like the Go host (`hotkey` → `auto`,
+    /// `tray` → `minimize`, `never` → `none`); anything else, including other casing, fails closed.
     fn parse(text: &str) -> Result<Self, String> {
         match text {
-            "minimize" => Ok(Self::Minimize),
+            "auto" | "hotkey" => Ok(Self::Auto),
+            "minimize" | "tray" => Ok(Self::Minimize),
             "withdraw" => Ok(Self::Withdraw),
-            "none" => Ok(Self::None),
-            other => Err(format!("--hide-mode {other:?} 未知（minimize | withdraw | none）")),
+            "none" | "never" => Ok(Self::None),
+            other => Err(format!("--hide-mode {other:?} 未知（auto | minimize | withdraw | none）")),
         }
     }
 
+    /// Always the canonical spelling — a legacy alias never reaches `lyon-live-panel` verbatim.
     fn as_arg(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Minimize => "minimize",
             Self::Withdraw => "withdraw",
             Self::None => "none",
@@ -547,6 +555,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!((execs, verified.version.as_str(), verified.binary.as_path()), (1, "0.1.0", f.bin.as_path()));
+        // A legacy alias reaches the panel canonicalised (`hotkey` → `auto`), never verbatim.
+        let opts = LiveOptions { hide: HideMode::parse("hotkey").unwrap(), ..f.opts() };
+        launch(&opts, |cmd| {
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(args, ["--mode", "auto_act", "--hide-mode", "auto"]);
+            Ok(0)
+        })
+        .unwrap();
         f.chmod(0o700);
         assert!(launch(&f.opts(), |_| Ok(0)).is_ok(), "0700 is allowed");
         // Environment overrides feed the same four layers.
@@ -632,10 +648,49 @@ mod tests {
         assert_eq!(opts.sidecar.as_deref(), Some(Path::new("/x/panel")));
         assert_eq!(opts.pubkey.as_deref(), Some("ab"));
         assert_eq!(opts.args, ["--token", "t"]);
-        for bad in ["--mode", "--mode bogus", "--hide-mode", "--hide-mode hide", "--bogus", "--pubkey"] {
+        for bad in [
+            "--mode",
+            "--mode bogus",
+            "--hide-mode",
+            "--hide-mode hide",
+            "--hide-mode always",
+            "--hide-mode HOTKEY",
+            "--hide-mode=",
+            "--bogus",
+            "--pubkey",
+        ] {
             assert!(parse_options(bad).unwrap_err().contains(USAGE), "{bad}");
         }
         assert_eq!(parse_options("").unwrap(), LiveOptions { trust_hook: parse_options("").unwrap().trust_hook, ..Default::default() });
+    }
+
+    #[test]
+    fn hide_mode_matches_go_host_seven_value_contract() {
+        // The four canonical values plus the three legacy aliases, canonicalised like the Go host.
+        let cases = [
+            ("auto", HideMode::Auto, "auto"),
+            ("minimize", HideMode::Minimize, "minimize"),
+            ("withdraw", HideMode::Withdraw, "withdraw"),
+            ("none", HideMode::None, "none"),
+            ("hotkey", HideMode::Auto, "auto"),
+            ("tray", HideMode::Minimize, "minimize"),
+            ("never", HideMode::None, "none"),
+        ];
+        for (input, mode, arg) in cases {
+            assert_eq!(HideMode::parse(input), Ok(mode), "{input}");
+            assert_eq!(mode.as_arg(), arg, "{input}");
+            for spelling in [format!("--hide-mode={input}"), format!("--hide-mode {input}")] {
+                let opts = parse_options(&spelling).unwrap();
+                assert_eq!((opts.hide, opts.hide.as_arg()), (mode, arg), "{spelling}");
+            }
+        }
+        assert_eq!((HideMode::default(), parse_options("").unwrap().hide), (HideMode::None, HideMode::None));
+        // Fail closed: unknown, empty and re-cased spellings (the Go host rejects `HOTKEY` too).
+        for bad in ["", "always", "minimise", "HOTKEY", "Tray", "Auto", "NONE"] {
+            let err = HideMode::parse(bad).unwrap_err();
+            assert!(err.contains("--hide-mode") && err.contains("auto | minimize | withdraw | none"), "{bad:?}: {err}");
+            assert!(parse_options(&format!("--hide-mode={bad}")).unwrap_err().contains(USAGE), "{bad:?}");
+        }
     }
 
     #[test]
