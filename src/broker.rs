@@ -737,6 +737,35 @@ struct BrokerState {
     tx: broadcast::Sender<(u64, WireEvent)>,
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
     snapshot: Mutex<HostSnapshot>,
+    bridge: Mutex<Option<BridgeSession>>,
+}
+
+/// Lowest bridge version this host speaks (SessionBridge v1).
+const BRIDGE_VERSION_MIN: u32 = 1;
+/// Highest bridge version this host speaks; a newer client negotiates down to it.
+const BRIDGE_VERSION_MAX: u32 = 2;
+/// Capabilities the host bridge can honour; negotiation intersects this with the client's.
+const BRIDGE_CAPABILITIES: [&str; 7] = [
+    "observe",
+    "prompt",
+    "steer",
+    "approve",
+    "cancel",
+    "record",
+    "window_restore",
+];
+/// Bounded ring of accepted live-session records and window-restore requests.
+const BRIDGE_RING_LIMIT: usize = 256;
+
+/// Negotiated SessionBridge state: the handshake result plus what the live UI recorded.
+#[derive(Default)]
+struct BridgeSession {
+    negotiated_v: u32,
+    capabilities: Vec<String>,
+    workspace: String,
+    model: String,
+    records: std::collections::VecDeque<lyon_contracts::live_session::LiveRecordRequest>,
+    restores: std::collections::VecDeque<lyon_contracts::live_session::WindowRestoreRequest>,
 }
 
 impl BrokerState {
@@ -814,6 +843,7 @@ impl SessionHost {
             tx,
             cmd_tx,
             snapshot: Mutex::new(HostSnapshot::default()),
+            bridge: Mutex::new(None),
         });
         let router = Router::new()
             .route("/health", get(health_handler))
@@ -826,6 +856,15 @@ impl SessionHost {
             .route("/v1/question", post(question_handler))
             .route("/effort", post(effort_handler))
             .route("/cancel", post(cancel_handler))
+            .route("/v1/handshake", post(v1_handshake_handler))
+            .route("/v1/session/context", get(v1_session_context_handler))
+            .route("/v1/events", get(v1_events_handler))
+            .route("/v1/prompt", post(v1_prompt_handler))
+            .route("/v1/steer", post(v1_steer_handler))
+            .route("/v1/approve", post(v1_approve_handler))
+            .route("/v1/cancel", post(v1_cancel_handler))
+            .route("/v1/session/record", post(v1_record_handler))
+            .route("/v1/window/restore", post(v1_window_restore_handler))
             .layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| async move {
                 use axum::response::IntoResponse;
                 if req.headers().get("host").and_then(|v| v.to_str().ok()) != Some(addr.to_string().as_str()) {
@@ -870,6 +909,17 @@ impl SessionHost {
 
     pub fn next_approval_id(&self) -> u64 {
         self.next_approval.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Publishes the model this session runs on so `GET /v1/session/context` reports it.
+    #[allow(dead_code)]
+    pub fn set_active_model(&self, model: &str) {
+        if model.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.state.bridge.lock() {
+            guard.get_or_insert_with(BridgeSession::default).model = model.to_owned();
+        }
     }
 
     /// Publishes the subagent roster only when it meaningfully changed (status, tools,
@@ -1974,6 +2024,267 @@ fn fill_os_random(buf: &mut [u8]) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn fill_os_random(_buf: &mut [u8]) -> bool {
     false
+}
+
+fn bridge_workspace() -> String {
+    std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .unwrap_or_else(|| ".".to_owned())
+}
+
+fn bridge_model_from_env() -> String {
+    std::env::var("LYON_RUST_MODEL")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// `true` once a v1 handshake was accepted; every other `/v1/*` route requires it.
+fn bridge_ready(state: &BrokerState) -> bool {
+    state
+        .bridge
+        .lock()
+        .is_ok_and(|session| session.as_ref().is_some_and(|s| s.negotiated_v >= BRIDGE_VERSION_MIN))
+}
+
+fn bridge_gate(state: &BrokerState) -> Result<(), StatusCode> {
+    if bridge_ready(state) {
+        Ok(())
+    } else {
+        Err(StatusCode::PRECONDITION_FAILED)
+    }
+}
+
+/// `POST /v1/handshake`: negotiates the bridge version and the capability set.
+///
+/// Invalid shapes are rejected with 400; a well-formed window that shares no version
+/// or no capability with this host answers 200 with `accepted: false` so the client
+/// can report the mismatch instead of guessing.
+async fn v1_handshake_handler(
+    State(state): State<Arc<BrokerState>>,
+    request: Request,
+) -> Result<Json<Value>, StatusCode> {
+    use lyon_contracts::live_session::BridgeHandshakeResponse;
+    let body = json_body(&state, request).await?;
+    let window = |key: &str| body.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    let (Some(min_v), Some(max_v)) = (window("min_bridge_v"), window("max_bridge_v")) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if min_v < BRIDGE_VERSION_MIN || max_v < min_v {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(Value::Array(items)) = body.get("capabilities") else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if items.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut requested = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.as_str().filter(|name| !name.trim().is_empty()).ok_or(StatusCode::BAD_REQUEST)?;
+        requested.push(name.to_owned());
+    }
+    let overlaps = max_v.min(BRIDGE_VERSION_MAX) >= min_v.max(BRIDGE_VERSION_MIN);
+    let capabilities: Vec<String> = BRIDGE_CAPABILITIES
+        .iter()
+        .filter(|cap| requested.iter().any(|name| name == **cap))
+        .map(|cap| (*cap).to_owned())
+        .collect();
+    let accepted = overlaps && !capabilities.is_empty();
+    let negotiated_v = if accepted { max_v.min(BRIDGE_VERSION_MAX) } else { BRIDGE_VERSION_MAX };
+    let response = BridgeHandshakeResponse {
+        negotiated_v,
+        host_version: env!("CARGO_PKG_VERSION").to_owned(),
+        capabilities,
+        accepted,
+    };
+    let json = serde_json::to_value(&response).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if accepted {
+        let Ok(mut guard) = state.bridge.lock() else {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let session = guard.get_or_insert_with(BridgeSession::default);
+        session.negotiated_v = response.negotiated_v;
+        session.capabilities = response.capabilities.clone();
+        if session.workspace.is_empty() {
+            session.workspace = bridge_workspace();
+        }
+        if session.model.is_empty() {
+            session.model = bridge_model_from_env();
+        }
+        drop(guard);
+    }
+    Ok(Json(json))
+}
+
+/// `GET /v1/session/context`: what the desktop shell needs to mirror the live session.
+async fn v1_session_context_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    use lyon_contracts::desktop::ExecutionMode;
+    use lyon_contracts::live_session::SessionContextResponse;
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Ok(guard) = state.bridge.lock() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let Some(session) = guard.as_ref().filter(|s| s.negotiated_v >= BRIDGE_VERSION_MIN) else {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    };
+    let (workspace, active_model) = (session.workspace.clone(), session.model.clone());
+    drop(guard);
+    let turn_active = state.snapshot.lock().map(|snap| snap.busy).unwrap_or(false);
+    let response = SessionContextResponse {
+        session_id: state.session_id.clone(),
+        workspace,
+        active_model,
+        execution_mode: ExecutionMode::AutoAct,
+        turn_active,
+    };
+    Ok(Json(serde_json::to_value(&response).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?))
+}
+
+/// `GET /v1/events`: the ring of live-session envelopes as contract-shaped JSON.
+async fn v1_events_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    use lyon_contracts::live_session::LiveEventEnvelope;
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    bridge_gate(&state)?;
+    let Ok(snap) = state.snapshot.lock() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let events: Vec<LiveEventEnvelope> = snap
+        .turn_events
+        .iter()
+        .filter_map(|(seq, event)| {
+            let payload = event.to_json();
+            let event_type = payload.get("type").and_then(Value::as_str)?;
+            (*seq > 0 && !event_type.is_empty()).then(|| LiveEventEnvelope {
+                seq: *seq,
+                session_id: state.session_id.clone(),
+                event_type: event_type.to_owned(),
+                payload_json: payload.to_string(),
+            })
+        })
+        .collect();
+    drop(snap);
+    let mut envelopes = Vec::with_capacity(events.len());
+    for event in &events {
+        envelopes.push(serde_json::to_value(event).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+    }
+    Ok(Json(json!({"session_id": state.session_id, "events": envelopes})))
+}
+
+async fn v1_prompt_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    if let Err(status) = bridge_gate(&state) {
+        return status;
+    }
+    prompt_handler(State(state), request).await
+}
+
+async fn v1_steer_handler(
+    State(state): State<Arc<BrokerState>>,
+    request: Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Err(status) = bridge_gate(&state) {
+        return status.into_response();
+    }
+    steer_handler(State(state), request).await
+}
+
+async fn v1_approve_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    if let Err(status) = bridge_gate(&state) {
+        return status;
+    }
+    approve_handler(State(state), request).await
+}
+
+async fn v1_cancel_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    if let Err(status) = bridge_gate(&state) {
+        return status;
+    }
+    let headers = request.into_parts().0.headers;
+    cancel_handler(State(state), headers).await
+}
+
+fn push_bounded<T>(ring: &mut std::collections::VecDeque<T>, item: T) {
+    while ring.len() >= BRIDGE_RING_LIMIT {
+        ring.pop_front();
+    }
+    ring.push_back(item);
+}
+
+/// `POST /v1/session/record`: appends one live UI action record to the bounded bridge ring.
+async fn v1_record_handler(
+    State(state): State<Arc<BrokerState>>,
+    request: Request,
+) -> Result<Json<Value>, StatusCode> {
+    use lyon_contracts::live_session::LiveRecordRequest;
+    bridge_gate(&state)?;
+    let body = json_body(&state, request).await?;
+    let record: LiveRecordRequest = serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let value = serde_json::to_value(&record).map_err(|_| StatusCode::BAD_REQUEST)?;
+    lyon_contracts::validate("live_session", "LiveRecordRequest", &value)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if record.session_id != state.session_id {
+        return Err(StatusCode::CONFLICT);
+    }
+    let Ok(mut guard) = state.bridge.lock() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let Some(session) = guard.as_mut() else {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    };
+    push_bounded(&mut session.records, record.clone());
+    Ok(Json(json!({
+        "accepted": true,
+        "session_id": record.session_id,
+        "action_id": record.action_id,
+        "status": record.status,
+        "recorded": session.records.len(),
+    })))
+}
+
+/// `POST /v1/window/restore`: accepts a desktop window-restore request for this session.
+async fn v1_window_restore_handler(
+    State(state): State<Arc<BrokerState>>,
+    request: Request,
+) -> Result<Json<Value>, StatusCode> {
+    use lyon_contracts::live_session::WindowRestoreRequest;
+    bridge_gate(&state)?;
+    let body = json_body(&state, request).await?;
+    let restore: WindowRestoreRequest = serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let value = serde_json::to_value(&restore).map_err(|_| StatusCode::BAD_REQUEST)?;
+    lyon_contracts::validate("live_session", "WindowRestoreRequest", &value)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if restore.session_id != state.session_id {
+        return Err(StatusCode::CONFLICT);
+    }
+    let Ok(mut guard) = state.bridge.lock() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let Some(session) = guard.as_mut() else {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    };
+    let reason = restore.reason.clone();
+    let force = restore.force.unwrap_or(false);
+    push_bounded(&mut session.restores, restore);
+    Ok(Json(json!({
+        "accepted": true,
+        "session_id": state.session_id,
+        "reason": reason,
+        "force": force,
+        "pending": session.restores.len(),
+    })))
 }
 
 #[cfg(test)]
@@ -3285,7 +3596,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
                     match ch_srv.push_with_priority(prompt, prio, src) {
                         Ok(item) => {
                             let depth = ch_srv.counts().0 as u32;
-                            reply.respond(cs::SteerHttpResponse {
+                            reply.respond(lyon_contracts::steering::SteerHttpResponse {
                                 status: 200,
                                 accepted: true,
                                 item_id: Some(item.id),
@@ -3295,7 +3606,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
                             });
                         }
                         Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
-                            reply.respond(cs::SteerHttpResponse {
+                            reply.respond(lyon_contracts::steering::SteerHttpResponse {
                                 status: 410,
                                 accepted: false,
                                 item_id: None,
@@ -3305,7 +3616,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
                             });
                         }
                         Err(err) => {
-                            reply.respond(cs::SteerHttpResponse {
+                            reply.respond(lyon_contracts::steering::SteerHttpResponse {
                                 status: 409,
                                 accepted: false,
                                 item_id: None,
@@ -3490,6 +3801,7 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
         tx: tx_ev,
         cmd_tx,
         snapshot: Mutex::new(HostSnapshot::default()),
+        bridge: Mutex::new(None),
     });
     let dead_req = Request::builder()
         .method("POST")
@@ -3632,6 +3944,7 @@ fn steer_handler_timeout_prevents_post_timeout_late_enqueue() {
         tx: tx_ev,
         cmd_tx,
         snapshot: Mutex::new(HostSnapshot::default()),
+        bridge: Mutex::new(None),
     });
     let req = Request::builder()
         .method("POST")
@@ -3734,6 +4047,7 @@ fn steer_gate_blocks_expired_deadline_and_dropped_http_handler() {
             tx: tx_ev,
             cmd_tx,
             snapshot: Mutex::new(HostSnapshot::default()),
+            bridge: Mutex::new(None),
         });
         let req = Request::builder()
             .method("POST")
@@ -3880,4 +4194,182 @@ fn approval_duplicate_stale_rejected_and_replay_hides_resolved_request() {
     assert!(!c_events.iter().any(|ev| matches!(ev, WireEvent::ApprovalRequested { .. })), "{c_events:?}");
     drop(host);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_bridge_v1_handshake_gates_and_serves_all_eight_routes() {
+    use lyon_contracts::live_session::{
+        BridgeHandshakeResponse, LiveDescriptor, LiveEventEnvelope, SessionContextResponse,
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sid = format!("test-bridge-v1-{}", std::process::id());
+    let mut host = SessionHost::start(&sid, rt.handle()).unwrap();
+    host.set_active_model("bridge-test-model");
+    host.publish(WireEvent::Progress(Event::ToolStart {
+        call_id: Some("call-1".into()),
+        name: "shell".into(),
+        title: "Shell".into(),
+    }));
+    let desc_path = descriptor_path(&sid).unwrap();
+    let (addr, token) = read_descriptor(&desc_path, &sid).unwrap();
+    let client = reqwest::Client::builder().no_proxy().timeout(CMD_TIMEOUT).build().unwrap();
+    let base = format!("http://{addr}");
+    let send = |method: reqwest::Method, path: &'static str, body: Option<Value>, auth: bool| {
+        rt.block_on(async {
+            let mut req = client.request(method, format!("{base}{path}"));
+            if let Some(body) = body {
+                req = req.json(&body);
+            }
+            if auth {
+                req = req.bearer_auth(&token);
+            }
+            let resp = req.send().await.unwrap();
+            let status = resp.status();
+            let (code, text) = (resp.status().as_u16(), resp.text().await.unwrap());
+            let _ = status;
+            (code, serde_json::from_str(&text).unwrap_or(Value::Null))
+        })
+    };
+    let post = |path: &'static str, body: Value, auth: bool| send(reqwest::Method::POST, path, Some(body), auth);
+    let get = |path: &'static str, auth: bool| send(reqwest::Method::GET, path, None, auth);
+    let handshake = |min_v: u32, max_v: u32, caps: Vec<&str>| {
+        let caps = Value::Array(caps.into_iter().map(|c| Value::String(c.into())).collect());
+        post("/v1/handshake", json!({"min_bridge_v": min_v, "max_bridge_v": max_v, "capabilities": caps}), true)
+    };
+
+    // Every v1 route except the handshake is gated on a negotiated session.
+    assert_eq!(get("/v1/session/context", true).0, 412);
+    assert_eq!(get("/v1/events", true).0, 412);
+    assert_eq!(post("/v1/prompt", json!({"text": "hi"}), false).0, 412);
+    assert_eq!(post("/v1/cancel", json!({}), true).0, 412);
+
+    // Malformed handshakes are rejected outright.
+    assert_eq!(handshake(0, 2, vec!["observe"]).0, 400);
+    assert_eq!(handshake(3, 2, vec!["observe"]).0, 400);
+    assert_eq!(handshake(1, 2, vec![]).0, 400);
+    assert_eq!(handshake(1, 2, vec![""]).0, 400);
+    assert_eq!(post("/v1/handshake", json!({"min_bridge_v": 1}), true).0, 400);
+    assert_eq!(post("/v1/handshake", json!({"min_bridge_v": 1, "max_bridge_v": 2, "capabilities": ["observe"]}), false).0, 401);
+
+    // A window with no overlap negotiates nothing but still answers contract-valid JSON.
+    let (code, rejected) = handshake(9, 9, vec!["observe"]);
+    assert_eq!(code, 200);
+    assert_eq!(rejected["accepted"], false);
+    assert_eq!(rejected["negotiated_v"], 2);
+    assert_eq!(get("/v1/session/context", true).0, 412, "rejected handshake must not open the gate");
+
+    let (code, body) = handshake(1, 3, vec!["observe", "prompt", "steer", "approve", "cancel", "record", "window_restore", "quantum"]);
+    assert_eq!(code, 200);
+    lyon_contracts::validate("live_session", "BridgeHandshakeResponse", &body).unwrap();
+    let hs: BridgeHandshakeResponse = serde_json::from_value(body.clone()).unwrap();
+    assert!(hs.accepted);
+    assert_eq!(hs.negotiated_v, 2, "client max 3 negotiates down to host max 2");
+    assert_eq!(hs.capabilities.len(), 7, "unknown capability is dropped: {:?}", hs.capabilities);
+    assert!(!hs.host_version.is_empty());
+    let desc = LiveDescriptor {
+        session_id: sid.clone(),
+        min_bridge_v: 1,
+        max_bridge_v: 2,
+        capabilities: hs.capabilities.clone(),
+        execution_mode: lyon_contracts::desktop::ExecutionMode::AutoAct,
+        hide_mode: "auto".into(),
+        remote_relay_url: None,
+    };
+    lyon_contracts::validate::validate_live_handshake(&desc, &hs).expect("negotiated handshake satisfies the contract");
+
+    // GET /v1/session/context mirrors the live session and still requires the bearer token.
+    assert_eq!(get("/v1/session/context", false).0, 401);
+    let (code, ctx) = get("/v1/session/context", true);
+    assert_eq!(code, 200);
+    lyon_contracts::validate("live_session", "SessionContextResponse", &ctx).unwrap();
+    let ctx: SessionContextResponse = serde_json::from_value(ctx).unwrap();
+    assert_eq!(ctx.session_id, sid);
+    assert_eq!(ctx.active_model, "bridge-test-model");
+    assert!(!ctx.workspace.is_empty());
+    assert!(!ctx.turn_active);
+
+    // GET /v1/events serves the live-session envelope ring.
+    assert_eq!(get("/v1/events", false).0, 401);
+    let (code, events) = get("/v1/events", true);
+    assert_eq!(code, 200);
+    let envelopes: Vec<LiveEventEnvelope> =
+        events["events"].as_array().unwrap().iter().map(|v| serde_json::from_value(v.clone()).unwrap()).collect();
+    assert!(!envelopes.is_empty(), "published progress must surface as a live event");
+    for envelope in &envelopes {
+        assert_eq!(envelope.session_id, sid);
+        assert!(!envelope.event_type.is_empty());
+        assert!(serde_json::from_str::<Value>(&envelope.payload_json).is_ok());
+    }
+    lyon_contracts::validate::validate_live_event_sequence(&envelopes).expect("event envelopes are contract-valid");
+
+    // Live-session record + window-restore validate against contracts and bound their rings.
+    let record = json!({"session_id": sid, "action_id": "act-1", "status": "verified", "summary": "opened panel", "timestamp_ms": 1_700_000_000_000u64});
+    let (code, recorded) = post("/v1/session/record", record.clone(), true);
+    assert_eq!(code, 200);
+    assert_eq!(recorded["accepted"], true);
+    assert_eq!(recorded["recorded"], 1);
+    let mut bad_record = record.clone();
+    bad_record["status"] = json!("");
+    assert_eq!(post("/v1/session/record", bad_record, true).0, 422);
+    let mut foreign = record;
+    foreign["session_id"] = json!("other-session");
+    assert_eq!(post("/v1/session/record", foreign, true).0, 409);
+
+    let (code, restored) = post("/v1/window/restore", json!({"session_id": sid, "reason": "user returned", "force": true}), true);
+    assert_eq!(code, 200);
+    assert_eq!(restored["accepted"], true);
+    assert_eq!(restored["force"], true);
+    assert_eq!(restored["pending"], 1);
+    assert_eq!(post("/v1/window/restore", json!({"session_id": sid, "reason": ""}), true).0, 422);
+
+    // Prompt / steer / approve / cancel drive the same host command channel as the legacy routes.
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_pump = seen.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_pump = stop.clone();
+    let pump = std::thread::spawn(move || {
+        loop {
+            let stopping = stop_pump.load(Ordering::Acquire);
+            match host.try_recv() {
+                Some(RemoteCommand::Steer { reply, .. }) => reply.respond(
+                    lyon_contracts::steering::SteerHttpResponse {
+                        status: 200,
+                        accepted: true,
+                        item_id: Some(1),
+                        queue_depth: Some(1),
+                        fallback: None,
+                        error: None,
+                    },
+                ),
+                Some(other) => seen_pump.lock().unwrap().push(format!("{other:?}")),
+                None if stopping => break,
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        drop(host);
+    });
+
+    assert_eq!(post("/v1/prompt", json!({"text": "hello bridge"}), true).0, 202);
+    let (code, steered) = post("/v1/steer", json!({"turn_id": "active", "text": "focus on tests"}), true);
+    assert_eq!(code, 200);
+    assert_eq!(steered["accepted"], true);
+    assert_eq!(post("/v1/approve", json!({"id": 999, "decision": "once"}), true).0, 409);
+    assert_eq!(post("/v1/cancel", json!({}), false).0, 401, "cancel still demands the bearer token");
+    assert_eq!(post("/v1/cancel", json!({}), true).0, 202);
+
+    // Legacy broker routes are untouched by the v1 additions.
+    assert_eq!(get("/health", true).0, 200);
+    assert_eq!(post("/prompt", json!({"text": "legacy"}), true).0, 202);
+    stop.store(true, Ordering::Release);
+    pump.join().unwrap();
+
+    let logged = seen.lock().unwrap().clone();
+    assert!(logged.iter().any(|c| c.contains("Submit { prompt: \"hello bridge\"")), "{logged:?}");
+    assert!(logged.iter().any(|c| c.contains("Submit { prompt: \"legacy\"")), "{logged:?}");
+    assert!(logged.iter().any(|c| c.contains("Cancel")), "{logged:?}");
+    let _ = std::fs::remove_file(&desc_path);
 }

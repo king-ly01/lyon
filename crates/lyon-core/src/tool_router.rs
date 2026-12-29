@@ -137,10 +137,12 @@ impl ToolRouter {
         let intent_lower = req.intent.to_lowercase();
 
         // Score known candidates; unknown names are kept with score 0 so the router never drops
-        // a tool merely because it is not registered locally.
+        // a tool merely because it is not registered locally. Repeated names collapse first so a
+        // duplicated candidate list can never inflate the score pool or slip below the band.
         let mut scored: Vec<(u32, String, Option<ToolCluster>)> = Vec::with_capacity(req.candidate_tools.len());
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for name in &req.candidate_tools {
-            if deny_set.contains(name.as_str()) {
+            if deny_set.contains(name.as_str()) || !seen.insert(name.as_str()) {
                 continue;
             }
             let desc = self.by_name.get(name);
@@ -159,6 +161,16 @@ impl ToolRouter {
         let mut active_sorted = active;
         active_sorted.sort();
         active_sorted.dedup();
+        // Invariant: 8 <= active <= 15 whenever at least 8 distinct eligible candidates exist.
+        if scored.len() >= ACTIVE_TOOLS_TARGET_MIN
+            && !(ACTIVE_TOOLS_TARGET_MIN..=ACTIVE_TOOLS_MAX).contains(&active_sorted.len())
+        {
+            return Err(format!(
+                "active tool band violated: {} active out of {} candidates",
+                active_sorted.len(),
+                scored.len()
+            ));
+        }
 
         let mut clusters: Vec<ToolCluster> = scored
             .iter()
@@ -540,6 +552,29 @@ mod tests {
         layered.profile_layers = Some(vec![lyon_contracts::tool_router::ProfileLayer::Enterprise]);
         assert!(r.route(&layered, &[]).unwrap_err().contains("Personal"));
         assert!(matches!(r.route(&req("x", &names(&ALL), None), &names(&ALL)), Err(e) if e.contains("no candidate")));
+    }
+
+    #[test]
+    fn active_tools_stay_in_the_8_to_15_band() {
+        let r = ToolRouter::new(catalog());
+        for intent in [
+            "summarise the repository",
+            "debug rust code symbol definition and edit files",
+            "desktop screenshot then click the window",
+            "orchestrate delegate swarm agents in parallel",
+        ] {
+            for cap in [None, Some(1), Some(7), Some(8), Some(12), Some(15)] {
+                let resp = r.route(&req(intent, &names(&ALL), cap), &[]).unwrap();
+                let n = resp.active_tools.len();
+                assert!((8..=15).contains(&n), "intent={intent} cap={cap:?} routed {n} tools");
+                validate("tool_router", "ToolRouteResponse", &serde_json::to_value(&resp).unwrap()).unwrap();
+            }
+        }
+        let resp = r.route(&req("desktop screenshot", &names(&ALL), Some(9)), &names(&["shell", "shell_exec"])).unwrap();
+        assert_eq!(resp.active_tools.len(), 9, "denied tools are not backfilled into the band");
+        let mut dup = names(&ALL);
+        dup.extend(names(&ALL));
+        assert!(r.route(&req("code symbol search", &dup, Some(15)), &[]).is_err(), "duplicate candidates fail closed per contract");
     }
 
     #[test]

@@ -213,8 +213,109 @@ pub(crate) fn classify_tool_cluster(name: &str) -> lyon_contracts::tool_router::
     }
 }
 
+/// Read-only fail-closed ladder: the fallback working set climbs this list in order, so even a
+/// routing error still leaves a usable `>= 8` tool working set whenever the toolset offers one.
+const SAFE_FALLBACK_LADDER: [&str; 15] = [
+    "read_file",
+    "list_dir",
+    "find_files",
+    "grep_search",
+    "glob",
+    "grep",
+    "view_image",
+    "load_skill",
+    "read_tool_output",
+    "read_tasks",
+    "remember",
+    "recall_memory",
+    "code_symbols",
+    "repo_map",
+    "update_tasks",
+];
+
+/// Tools that change state or inject input: the fail-closed fallback never backfills them.
+pub(crate) fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "shell"
+            | "shell_pool"
+            | "desktop_act"
+            | "desktop_reflex"
+            | "background_run"
+            | "write_file"
+            | "edit_file"
+            | "apply_patch"
+            | "ast_edit"
+            | "office_create"
+            | "browser"
+    )
+}
+
+/// The Wave 1A invariant: a routed working set is always `8 <= active <= 15` whenever at least 8
+/// non-denied candidates exist. Denied tools are never backfilled; mutating tools are only
+/// backfilled when the ladder itself cannot reach the floor.
+pub(crate) fn enforce_active_band(
+    mut active: Vec<Value>,
+    by_name: &HashMap<String, Value>,
+    deny_set: &HashSet<&str>,
+    cap: usize,
+) -> Vec<Value> {
+    active.truncate(cap);
+    if active.len() >= lyon_contracts::ACTIVE_TOOLS_TARGET_MIN {
+        return active;
+    }
+    let mut present: HashSet<String> = active
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    let mut remaining: Vec<(&String, &Value)> = by_name
+        .iter()
+        .filter(|(n, _)| !deny_set.contains(n.as_str()) && !present.contains(n.as_str()))
+        .collect();
+    remaining.sort_by(|a, b| a.0.cmp(b.0));
+    // Read-only candidates first; mutating ones only when the read-only pool cannot reach the floor.
+    for tier in [false, true] {
+        for (name, def) in remaining.iter().filter(|(n, _)| is_mutating_tool(n) == tier) {
+            if active.len() >= lyon_contracts::ACTIVE_TOOLS_TARGET_MIN {
+                return active;
+            }
+            if !present.insert((*name).clone()) {
+                continue;
+            }
+            active.push((*def).clone());
+        }
+    }
+    active
+}
+
+/// Read-only fallback set: the safe ladder first, then other non-denied read-only candidates,
+/// deterministically capped at `cap`.
+pub(crate) fn fallback_definitions(by_name: &HashMap<String, Value>, deny_set: &HashSet<&str>, cap: usize) -> Vec<Value> {
+    let mut out: Vec<(&str, &Value)> = Vec::new();
+    let mut taken: HashSet<&str> = HashSet::new();
+    for name in SAFE_FALLBACK_LADDER {
+        if deny_set.contains(name) || !taken.insert(name) {
+            continue;
+        }
+        if let Some(def) = by_name.get(name) {
+            out.push((name, def));
+        }
+    }
+    if out.len() < cap {
+        let mut rest: Vec<(&String, &Value)> = by_name
+            .iter()
+            .filter(|(n, _)| !deny_set.contains(n.as_str()) && !is_mutating_tool(n) && !taken.contains(n.as_str()))
+            .collect();
+        rest.sort_by(|a, b| a.0.cmp(b.0));
+        out.extend(rest.into_iter().map(|(n, d)| (n.as_str(), d)));
+    }
+    out.truncate(cap);
+    out.into_iter().map(|(_, d)| d.clone()).collect()
+}
+
 /// Dynamically routes toolsets (>15 schemas, or when `LYON_TOOL_ROUTER=1`) through
-/// `lyon_core::tool_router::ToolRouter` down to at most 15 deterministic sorted schemas per turn.
+/// `lyon_core::tool_router::ToolRouter` down to a deterministic sorted `8..=15` schema band per
+/// turn.
 ///
 /// Fails closed: denied tools are stripped unconditionally before routing and on any fallback,
 /// and routing errors NEVER return the unfiltered tool list or exceed the 15-schema ceiling.
@@ -269,7 +370,7 @@ pub(crate) fn route_tool_definitions_for_intent(
         profile_layers: None,
         active_tools_cap: Some(effective_cap),
     };
-    match router.route(&req, deny) {
+    let routed = match router.route(&req, deny) {
         Ok(resp) => {
             let mut active_defs = Vec::with_capacity(resp.active_tools.len().min(effective_cap as usize));
             for name in &resp.active_tools {
@@ -285,23 +386,10 @@ pub(crate) fn route_tool_definitions_for_intent(
             }
             (active_defs, Some(resp))
         }
-        Err(_) => {
-            // Fail closed: keep only non-denied safe read-only core tools within the schema ceiling.
-            let mut safe_fallback: Vec<(String, Value)> = by_name
-                .into_iter()
-                .filter(|(name, _)| !deny_set.contains(name.as_str()))
-                .filter(|(name, _)| {
-                    matches!(
-                        name.as_str(),
-                        "read_file" | "list_dir" | "find_files" | "grep_search" | "glob" | "grep" | "update_tasks"
-                    )
-                })
-                .collect();
-            safe_fallback.sort_by(|a, b| a.0.cmp(&b.0));
-            safe_fallback.truncate(effective_cap as usize);
-            (safe_fallback.into_iter().map(|(_, v)| v).collect(), None)
-        }
-    }
+        Err(_) => (fallback_definitions(&by_name, &deny_set, effective_cap as usize), None),
+    };
+    let active = enforce_active_band(routed.0, &by_name, &deny_set, effective_cap as usize);
+    (active, routed.1)
 }
 
 pub(crate) fn next_attempt() -> u64 {

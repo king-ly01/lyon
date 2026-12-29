@@ -10040,3 +10040,50 @@ fn p1_r2_tool_router_fails_closed_and_kv_cache_guard_persists() {
     assert_eq!(stats.2, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tool_router_keeps_8_to_15_active_across_default_coding_desktop_and_fallback() {
+    use std::collections::{HashMap, HashSet};
+    let names = [
+        "read_file", "edit_file", "write_file", "apply_patch", "list_dir", "find_files", "grep_search", "load_skill",
+        "web_search", "web_fetch", "browser", "office_create", "shell", "desktop_windows", "desktop_observe",
+        "desktop_act", "update_tasks", "delegate", "read_tool_output", "mcp_github_issues", "recall_memory",
+        "code_symbols", "repo_map",
+    ];
+    let defs: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"type": "function", "function": {"name": n, "description": format!("{n} tool"), "parameters": {"type": "object"}}}))
+        .collect();
+    // default / coding / desktop intents, plus an explicit deny list, always land in the band.
+    for (intent, deny) in [
+        ("summarise the repository", vec![]),
+        ("debug rust code symbol and edit source files", vec![]),
+        ("desktop screenshot window restore and click", vec![]),
+        ("general task", vec!["desktop_act".to_string(), "shell".to_string()]),
+    ] {
+        let (routed, resp) = route_tool_definitions_for_intent(&defs, "t_band", intent, &deny, Some(15));
+        assert!(resp.is_some(), "intent={intent} must route through the router");
+        assert!((8..=15).contains(&routed.len()), "intent={intent} routed {} tools", routed.len());
+        for name in &deny {
+            assert!(!routed.iter().any(|d| d["function"]["name"] == name.as_str()), "{name} leaked past deny");
+        }
+    }
+    // fallback mode: the read-only ladder alone must reach the 8-tool floor and never add mutators.
+    let by_name: HashMap<String, Value> = defs
+        .iter()
+        .map(|d| (d["function"]["name"].as_str().unwrap().to_owned(), d.clone()))
+        .collect();
+    let deny_set: HashSet<&str> = HashSet::new();
+    let fallback = fallback_definitions(&by_name, &deny_set, 15);
+    assert!((8..=15).contains(&fallback.len()), "fallback gave {} tools", fallback.len());
+    for def in &fallback {
+        let name = def["function"]["name"].as_str().unwrap();
+        assert!(!is_mutating_tool(name), "fallback leaked mutating tool {name}");
+    }
+    // the band guard tops a short routed set back up to 8 without ever adding a denied tool.
+    let short = fallback[..3].to_vec();
+    let denied: HashSet<&str> = ["view_image"].into_iter().collect();
+    let banded = enforce_active_band(short, &by_name, &denied, 15);
+    assert!((8..=15).contains(&banded.len()), "band guard gave {} tools", banded.len());
+    assert!(!banded.iter().any(|d| d["function"]["name"] == "view_image"));
+}
