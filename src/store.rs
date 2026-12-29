@@ -694,6 +694,21 @@ impl Store {
         }).await
     }
 
+    /// Makes sure a session row exists for a caller-chosen id (Routines, Hidden Bots,
+    /// resumed TUI sessions). Every per-session ledger is foreign-keyed to
+    /// `sessions(id)`, so the row must exist before the first budget write.
+    pub async fn ensure_session(&self, id: &str, title: &str) -> Result<()> {
+        let id = id.to_owned();
+        let title = title.to_owned();
+        self.blocking(move |db, cwd| {
+            db.execute(
+                "INSERT OR IGNORE INTO sessions VALUES (?1, ?2, ?3, (SELECT coalesce(max(updated), 0) + 1 FROM sessions))",
+                params![id, cwd, title],
+            )?;
+            Ok(())
+        }).await
+    }
+
     /// The sessions of the working directory, the pinned ones first; within each group
     /// the most recently updated comes first. A `pinned.json` that cannot be read
     /// changes no order.

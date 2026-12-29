@@ -36,6 +36,9 @@ mod tool_state;
 pub(crate) use tool_state::*;
 mod engine_loop;
 mod engine_turn;
+#[allow(unused_imports)]
+pub(crate) use engine_turn::TurnSummary;
+mod provider_failover;
 mod engine_tools;
 mod engine_flow;
 mod context_window;

@@ -926,8 +926,35 @@ fn report_reads_this_process_privileges() {
 
 #[test]
 fn sources_name_the_layer_that_set_each_default() -> Result<()> {
+    // `sources` reads the global layer from the configuration root, so a developer machine
+    // with `~/.config/lyon-rust/permissions.json` would name `global` where nothing is set.
+    // Rerun the assertions in a child whose configuration root is an empty temporary dir.
+    let root = std::env::temp_dir().join(format!("lyon-sources-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let config = root.join("config");
+    std::fs::create_dir_all(&config)?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "tests::sources_name_the_layer_that_set_each_default_child"])
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("APPDATA", &config)
+        .env("LYON_SOURCES_ISOLATED", &root)
+        .output()?;
+    std::fs::remove_dir_all(&root)?;
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn sources_name_the_layer_that_set_each_default_child() -> Result<()> {
+    let Some(isolated) = std::env::var_os("LYON_SOURCES_ISOLATED") else { return Ok(()) };
+    let root = std::path::PathBuf::from(isolated).join("workspace");
     use permissions::{Change, Level, Permissions};
-    let root = std::env::temp_dir().join(format!("lyon-sources-{}", std::process::id()));
     std::fs::create_dir_all(root.join(".lyon"))?;
     std::fs::write(
         permissions::project_path(&root),

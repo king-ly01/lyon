@@ -164,7 +164,7 @@ async fn hidden_bot(
             let store = LocalHiddenBotStore::open_for_workspace(&bots_root, cwd)?;
             let saved = store.upsert(spec)?;
             let eng = get_or_init_bot_engine(cwd, allow_write)?;
-            let cb = bot_callback(cwd, state_path)?;
+            let cb = bot_callback(cwd, state_path, allow_write)?;
             eng.schedule_bot(saved.clone(), cb).await?;
             let active = eng.active_bot_count().await;
             Ok(format!(
@@ -181,7 +181,7 @@ async fn hidden_bot(
             let updated = store.set_enabled(id, enable)?;
             let eng = get_or_init_bot_engine(cwd, allow_write)?;
             if enable {
-                let cb = bot_callback(cwd, state_path)?;
+                let cb = bot_callback(cwd, state_path, allow_write)?;
                 eng.schedule_bot(updated.clone(), cb).await?;
             } else {
                 let _ = eng.cancel_bot(&updated.id).await;
@@ -197,7 +197,7 @@ async fn hidden_bot(
                 .find(|b| b.id == id)
                 .ok_or_else(|| format!("未找到 Hidden Bot：{id}"))?;
             let eng = get_or_init_bot_engine(cwd, allow_write)?;
-            let cb = bot_callback(cwd, state_path)?;
+            let cb = bot_callback(cwd, state_path, allow_write)?;
             let receipt = eng.run_now(&spec, cb).await?;
             if !receipt.ok {
                 return Err(format!(
@@ -246,10 +246,14 @@ async fn hidden_bot(
     }
 }
 
-fn bot_callback(cwd: &Path, state_path: &Path) -> crate::Result<lyon_p5::RoutineCallback> {
+fn bot_callback(
+    cwd: &Path,
+    state_path: &Path,
+    allow_write: bool,
+) -> crate::Result<lyon_p5::RoutineCallback> {
     let routines = LocalRoutineStore::open_for_workspace(state_path.join("routines"), cwd)?;
     let assets = LocalAssetStore::open_for_workspace(state_path.join("assets"), cwd)?;
-    Ok(make_dispatch_callback("bot", routines, assets))
+    Ok(make_dispatch_callback("bot", routines, assets, cwd.to_path_buf(), allow_write))
 }
 
 fn activity(

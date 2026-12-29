@@ -1,6 +1,54 @@
 use super::*;
 
+/// Outcome of one Routine / Hidden-Bot turn: the assistant's final text plus the
+/// token usage and tool count the real agent loop consumed.
+#[derive(Debug, Clone, Default)]
+pub struct TurnSummary {
+    pub text: String,
+    pub requests: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub tool_calls: usize,
+}
+
 impl Engine {
+    /// Registers a background caller's session row so the turn budget ledger, which is
+    /// foreign-keyed to `sessions`, can be written before the first request.
+    pub async fn ensure_session(&self, id: &str, title: &str) -> Result<()> {
+        self.inner.store.ensure_session(id, title).await
+    }
+
+    /// Runs the real agent loop for a background caller (Routine / Hidden Bot) and
+    /// reports what the turn produced; model and tool errors propagate unchanged.
+    pub async fn run_turn(&self, id: &str, prompt: &str) -> Result<TurnSummary> {
+        self.ensure_session(id, "Background turn").await?;
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move {
+            let mut summary = TurnSummary::default();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    Event::Usage { usage, .. } => {
+                        summary.requests += 1;
+                        summary.prompt_tokens += usage.prompt;
+                        summary.completion_tokens += usage.completion;
+                        summary.total_tokens += usage.total;
+                    }
+                    Event::ToolEnd { .. } => summary.tool_calls += 1,
+                    _ => {}
+                }
+            }
+            summary
+        });
+        let outcome = self.answer(id, prompt, tx).await;
+        let mut summary = drain.await.unwrap_or_default();
+        summary.text = outcome?;
+        if summary.total_tokens == 0 {
+            summary.total_tokens = summary.prompt_tokens + summary.completion_tokens;
+        }
+        Ok(summary)
+    }
+
     pub(crate) async fn session(&self, id: &str) -> Arc<Mutex<()>> {
         let mut sessions = self.inner.sessions.lock().await;
         sessions.retain(|_, lock| lock.strong_count() != 0);
@@ -126,7 +174,7 @@ impl Engine {
             .map_err(|error| format!("turn budget ledger initialization failed: {error}"))?;
         let budget = crate::scheduler::Budget(policy, Arc::new(std::sync::Mutex::new(spend)), Arc::default(), deadline);
         run.budget = Some(budget.clone());
-        let mut result = run.run_turn(id, prompt, tx, Arc::clone(&session_guard)).await;
+        let mut result = run.drive_turn(id, prompt, tx, Arc::clone(&session_guard)).await;
         let (requests, tokens, ledger_error) = {
             let spend = budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (spend.requests, spend.tokens, spend.ledger_error())
@@ -141,7 +189,7 @@ impl Engine {
         result
     }
 
-    pub(crate) async fn run_turn(
+    pub(crate) async fn drive_turn(
         &self,
         id: &str,
         prompt: &str,

@@ -983,6 +983,7 @@ use super::*;
 include!("round39.rs");
 include!("round43.rs");
 include!("round64.rs");
+include!("provider_failover.rs");
 
 #[tokio::test]
 async fn r39b_finish_failure_still_ends_and_audits_the_child() -> Result<()> {
@@ -2423,7 +2424,7 @@ async fn verify_artifact_preserves_exit_and_requires_read_permission() {
 
 #[tokio::test]
 async fn execution_audit_links_review_to_denial_without_command_text() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::in_private_config_root("engine::tests::execution_audit_links_review_to_denial_without_command_text", "LYON_TEST_AUDIT_DENY_ROOT") else { return };
     let id = fixture.store.create("review").await.unwrap();
     let (tx, mut approvals) = mpsc::channel(1);
     let engine = fixture.engine(1, false)
@@ -3215,7 +3216,7 @@ async fn mid_turn_compaction_only_shortens_model_window() {
 
 #[tokio::test]
 async fn cancel_mid_batch_keeps_only_completed_pairs_and_plain_prompt() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::in_private_config_root("engine::tests::cancel_mid_batch_keeps_only_completed_pairs_and_plain_prompt", "LYON_TEST_CANCEL_BATCH_ROOT") else { return };
     let id = fixture.store.create("partial").await.unwrap();
     std::fs::write(fixture.root.join("note"), "request-only").unwrap();
     let (tx, mut approvals) = mpsc::channel(1);
@@ -6218,7 +6219,7 @@ async fn denied_classes_are_not_advertised_and_never_ask() {
 
 #[tokio::test]
 async fn read_asks_at_ask_and_runs_unasked_at_allow() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::in_private_config_root("engine::tests::read_asks_at_ask_and_runs_unasked_at_allow", "LYON_TEST_READ_ASK_ROOT") else { return };
     std::fs::write(fixture.root.join("note.txt"), "fixture text").unwrap();
     let id = fixture.store.create("read").await.unwrap();
     let local = Tools::new(&fixture.root, false, false).unwrap();

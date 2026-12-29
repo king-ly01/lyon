@@ -757,8 +757,41 @@ impl Engine {
                 }
                 let (captured_thinking, captured_thinking_ms) =
                     thinking_task.await.unwrap_or_default();
+                // A switchable fault hands the turn to `lyon_ai::ProviderChain` when fallback
+                // providers are configured; an unset chain falls through to the in-engine one.
+                let failover = match &result {
+                    Err(error)
+                        if error.to_string() != STEER_CANCEL
+                            && crate::model::switchable_error(&**error).is_some() =>
+                    {
+                        let role = self
+                            .swarm_role
+                            .as_ref()
+                            .map(|(name, _)| name.as_str())
+                            .or(self.role.as_deref());
+                        let request =
+                            super::provider_failover::chat_request(&model, &model.project, messages);
+                        super::provider_failover::failover(&model, role, request).await
+                    }
+                    _ => None,
+                };
                 let (mut assistant, used) = match result {
                     Ok(pair) => pair,
+                    Err(_) if failover.is_some() => {
+                        let outcome = failover.expect("guard checked the outcome");
+                        self.notice(&format!(
+                            "模型 {} 暂不可用，已通过 ProviderChain 切换到 {} 继续",
+                            model.name, outcome.provider_id
+                        ));
+                        crate::log::info(
+                            "provider_failover",
+                            json!({"primary": model.name, "to": outcome.provider_id, "attempts": outcome.attempts.len()}),
+                        );
+                        (
+                            json!({"role": "assistant", "content": outcome.reply.text}),
+                            super::provider_failover::usage(&outcome.reply),
+                        )
+                    }
                     Err(error) if error.to_string() == STEER_CANCEL => {
                         if let Some(saved) = saved_attachments {
                             attachments = saved;
