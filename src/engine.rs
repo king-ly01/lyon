@@ -42,6 +42,8 @@ mod context_window;
 pub(crate) use context_window::*;
 mod prune;
 pub(crate) use prune::*;
+#[cfg(feature = "codeintel")]
+mod repomap_inject;
 
 
 

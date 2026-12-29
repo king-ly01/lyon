@@ -216,6 +216,15 @@ impl Engine {
                 let (content, stored) = self.user_message(prompt, &files, Some(id));
                 // Remind the model about open tasks without storing the reminder as user wording.
                 let (content, stored) = crate::context::with_task_reminder(content, stored, &open);
+                // W2-3: the RepoMap closes the model-only tail (after the task reminder). The stored
+                // prompt and the frozen system prefix stay untouched, so the KV prefix hash holds.
+                #[cfg(feature = "codeintel")]
+                let (content, stored) = {
+                    let root = self.local.as_ref().map(|local| local.root.root_path());
+                    let limit = self.compact_limit(&model);
+                    let tail = super::repomap_inject::tail_for(root, prompt, limit).await;
+                    super::repomap_inject::attach(content, stored, tail.as_deref())
+                };
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
                 // The prompt is stored in its light form from the first checkpoint on.

@@ -19,6 +19,12 @@ fn run() -> Result<()> {
         println!("{}", update::install_with_voice(&dir, *skip_voice)?);
         return Ok(());
     }
+    if let Some(cluster::Cluster::Doctor { apex, json }) = args.cluster.as_ref() {
+        return doctor_apex::run_cli(*apex, *json);
+    }
+    if args.migrate_v038 {
+        return migrate_v038::cli(args.dry_run, args.json);
+    }
     if let Some(archive) = args.extract_voice_archive.take() {
         let Some(into) = args.extract_voice_into.take() else {
             return Err("--extract-voice-archive 需要 --extract-voice-into".into());

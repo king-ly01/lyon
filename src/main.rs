@@ -35,12 +35,15 @@ mod desktop;
 #[cfg(target_os = "linux")]
 mod detached;
 mod doctor;
+mod doctor_apex;
 mod engine;
 mod history;
 mod hooks;
 mod i18n;
+mod live_host;
 mod log;
 mod mcp;
+mod migrate_v038;
 mod model;
 mod permissions;
 mod platform;
@@ -442,7 +445,7 @@ fn connect(chat: &mut Chat, mut model: model::Model) -> Result<String> {
     group = clap::ArgGroup::new("single_prompt").args(["prompt", "prompt_stdin"]).conflicts_with_all(["mode"]),
     group = clap::ArgGroup::new("output_target").args(["prompt", "prompt_stdin", "list_models", "runtime_info", "doctor"]).multiple(true),
     group = clap::ArgGroup::new("standalone")
-        .args(["list", "import", "batch", "runtime_info", "doctor", "list_models"])
+        .args(["list", "import", "batch", "runtime_info", "doctor", "list_models", "migrate_v038"])
         .conflicts_with_all(["prompt", "prompt_stdin", "latest", "file", "mode"])
 )]
 #[cfg_attr(
@@ -630,6 +633,15 @@ struct Args {
     /// 离线检查工作区、沙箱、权限、审计存储、模型与桌面环境；有 FAIL 时在完整输出报告后以退出码 1 结束
     #[arg(long)]
     doctor: bool,
+    /// 将 v0.38.x 配置（profiles/权限/会话）先备份再无损迁移到 Apex v2 架构
+    #[arg(long, conflicts_with_all = ["list_models", "runtime_info", "doctor"])]
+    migrate_v038: bool,
+    /// 与 --migrate-v038 搭配：只打印迁移计划，不写入任何文件
+    #[arg(long, requires = "migrate_v038")]
+    dry_run: bool,
+    /// 与 --migrate-v038 搭配：以 JSON 输出迁移报告
+    #[arg(long, requires = "migrate_v038")]
+    json: bool,
     /// 非交互列出所有已配置与缓存的可用模型并退出；--output-format json 输出 JSON 数组，stream-json 每行一个对象
     #[arg(long)]
     list_models: bool,

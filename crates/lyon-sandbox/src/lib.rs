@@ -10,6 +10,18 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+pub mod capability;
+pub mod linux;
+pub mod macos;
+pub mod windows;
+pub mod wsl2;
+
+pub use capability::CapabilityReport;
+pub use linux::{BoundaryError, LandlockRuleset, WorkspaceBoundary};
+pub use macos::{SeatbeltProfile, SbplReport};
+pub use windows::AppContainerPolicy;
+pub use wsl2::{WslGeneration, WslInfo, WslPathBoundary};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskTier {

@@ -123,6 +123,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
         "/doctor" if arg == "turn" || arg == "turn --json" => doctor_turn(chat, arg.ends_with("--json"), busy),
         "/doctor" if !arg.is_empty() => Err("用法：/doctor [turn [--json]]".into()),
         "/doctor" => doctor(chat),
+        "/live" => crate::live_host::run(arg).map_err(Into::into),
         "/debug" if !arg.is_empty() => Err(crate::t!("用法：/debug").into()),
         "/debug" => Ok(crate::t!(
             "Lyon {} · {} {}\n进程 PID {}\n工作目录：{}\n会话：{}\n模式：{}\n不显示凭据、环境变量或原始配置。",

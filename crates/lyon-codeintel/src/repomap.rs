@@ -206,12 +206,16 @@ impl RepoMapEngine {
         }
 
         // Directed weighted adjacency list: src_file -> Vec<(dst_file, weight)>.
+        // Identifier iteration is sorted so floating-point summation (and therefore the
+        // final ranking) is bit-for-bit deterministic across rebuilds and processes.
         let mut outgoing: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         let mut out_weight_sum: Vec<f64> = vec![0.0; n];
         for i in 0..n {
             let mut target_weights: HashMap<usize, f64> = HashMap::new();
-            for ident in &file_refs[i] {
-                if let Some(definers) = def_map.get(ident.as_str()) {
+            let mut idents: Vec<&str> = file_refs[i].iter().map(String::as_str).collect();
+            idents.sort_unstable();
+            for ident in idents {
+                if let Some(definers) = def_map.get(ident) {
                     // Skip ubiquitous symbols defined in too many files.
                     if definers.len() > 8 {
                         continue;
@@ -224,9 +228,10 @@ impl RepoMapEngine {
                     }
                 }
             }
-            let sum: f64 = target_weights.values().sum();
-            out_weight_sum[i] = sum;
-            outgoing[i] = target_weights.into_iter().collect();
+            let mut edges: Vec<(usize, f64)> = target_weights.into_iter().collect();
+            edges.sort_unstable_by_key(|(j, _)| *j);
+            out_weight_sum[i] = edges.iter().map(|(_, w)| *w).sum();
+            outgoing[i] = edges;
         }
 
         // Personalized PageRank (d = 0.85, 20 iterations, focus boost = 5.0).
@@ -686,8 +691,16 @@ fn extract_ccpp_def(line: &str) -> Option<(&'static str, String)> {
     }
     if let Some(paren) = line.find('(') {
         let prefix = line[..paren].trim_end();
+        let head = prefix.split_whitespace().next().unwrap_or_default();
+        // Statement keywords (`if (`, `while (`, `for (` ...) are not definitions; a return
+        // type such as `int`/`std::size_t`/`auto` is part of the signature.
+        let statement = matches!(
+            head,
+            "if" | "while" | "for" | "switch" | "return" | "sizeof" | "catch" | "else" | "do"
+        );
         if !prefix.is_empty()
-            && !prefix.starts_with(['#', 'i', 'w', 'f', 's', 'r'])
+            && !statement
+            && !head.starts_with('#')
             && (line.contains('{') || line.ends_with(')'))
         {
             let last_tok = prefix

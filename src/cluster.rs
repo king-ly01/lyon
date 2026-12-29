@@ -67,6 +67,15 @@ pub enum Cluster {
         #[arg(long)]
         skip_voice: bool,
     },
+    /// Apex v2 环境检查：4-OS 沙箱、隐私门、契约、边车、迁移与特性
+    Doctor {
+        /// 只运行 Apex v2 检查项
+        #[arg(long)]
+        apex: bool,
+        /// 输出机器可解析 JSON（core 检查全部通过时退出码 0）
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub async fn run(cmd: Cluster, model: Option<Model>) -> Result<()> {
@@ -121,6 +130,7 @@ pub async fn run(cmd: Cluster, model: Option<Model>) -> Result<()> {
             }
         }
         Cluster::Install { .. } => Err("lyon install runs before the broker starts".into()),
+        Cluster::Doctor { .. } => Err("lyon doctor runs before the broker starts".into()),
     }
 }
 

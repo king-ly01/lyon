@@ -170,6 +170,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/skills"), "/skill", "列出可用技能（/skills 别名）"),
     (Command::Local("/voice"), "/voice", "语音配置与录音（Alt+V / F8 按已就绪配置录音，Alt+L 连续对话）：/voice [live|model|lang|speak|reflex|daemon|音频路径]"),
     (Command::Local("/desktop"), "/desktop", "Lyonfall 原生桌面反射与屏幕感知：/desktop [windows|observe|reflex <指令>|note <内容>]"),
+    (Command::Local("/live"), "/live", "启动 Lyon Live 面板（4 层 fail-closed 校验通过才执行）：/live [--mode auto_act|copilot_guide] [--hide-mode minimize|withdraw|none] [--sidecar 路径] [--pubkey HEX] [-- 面板参数]"),
     (Command::Local("/mcps"), "/mcps", "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除"),
     (Command::Local("/mcp"), "/mcp", "查看 MCP 服务（/mcps 别名，add/remove 同 /mcps）"),
     (Command::Local("/mcp"), "/mcp doctor", "检查连接和工具"),

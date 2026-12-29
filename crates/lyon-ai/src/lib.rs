@@ -4,6 +4,19 @@
 //!   schemas) so KV-cache prefix hashing stays stable while the dynamic tail changes.
 //! * [`WireSanitizer`] strips private `lyon_*` metadata before anything reaches a provider.
 //! * [`ModelRouteHint`] picks the lightest model tier that satisfies a request.
+//!
+//! Failover side: [`protocols`] describes the eight wire protocols, [`failover`] walks an
+//! ordered provider chain past `429`/`503`/quota exhaustion, and [`telemetry_gate`] keeps every
+//! outbound event off unless `LYON_TELEMETRY=1`.
+
+pub mod failover;
+pub mod http;
+pub mod protocols;
+pub mod telemetry_gate;
+
+pub use failover::{FailoverOutcome, FailoverPolicy, FailoverReason, Provider, ProviderChain};
+pub use protocols::{ChatRequest, Protocol, ProtocolKind};
+pub use telemetry_gate::{TELEMETRY_ENV, TelemetryGate, TelemetryEvent};
 
 use std::collections::BTreeMap;
 
