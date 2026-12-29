@@ -1,0 +1,29 @@
+{
+  "contract": "tool_router",
+  "expected_error": "toolrouter_active_tools_bounds",
+  "payload": {
+    "active_tools": [
+      "code_search",
+      "code_diagnostics",
+      "code_symbols",
+      "doc_lookup",
+      "desktop_click",
+      "desktop_snapshot",
+      "desktop_action",
+      "browser_nav",
+      "memory_recall",
+      "memory_rewind",
+      "msg_send",
+      "msg_inbox",
+      "cal_create",
+      "meeting_notes",
+      "git_status",
+      "git_diff"
+    ],
+    "clusters": [
+      "codeintel"
+    ],
+    "turn_id": "turn_6f3a"
+  },
+  "type": "ToolRouteResponse"
+}

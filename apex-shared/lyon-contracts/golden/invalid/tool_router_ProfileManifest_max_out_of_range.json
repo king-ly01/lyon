@@ -1,0 +1,13 @@
+{
+  "contract": "tool_router",
+  "expected_error": "toolrouter_profile_max",
+  "payload": {
+    "allow_tools": [
+      "code_search"
+    ],
+    "deny_tools": [],
+    "layer": "personal",
+    "max_active_tools": 0
+  },
+  "type": "ProfileManifest"
+}

@@ -890,7 +890,7 @@ mod tests {
         use std::path::Path;
 
         let golden_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../apex-shared/lyon-contracts/golden");
+            .join("apex-shared/lyon-contracts/golden");
         assert!(golden_root.is_dir(), "missing shared golden dir: {}", golden_root.display());
 
         let expected_valid: BTreeSet<&str> = [

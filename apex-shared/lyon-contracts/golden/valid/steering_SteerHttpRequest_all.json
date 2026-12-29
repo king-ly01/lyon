@@ -1,0 +1,11 @@
+{
+  "contract": "steering",
+  "payload": {
+    "mode": "all",
+    "priority": 4,
+    "source": "terminal",
+    "text": "prefer local tools",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "SteerHttpRequest"
+}

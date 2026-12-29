@@ -1,0 +1,27 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "macro_id": "macro_save_export",
+    "name": "Save then export",
+    "stealth_tier": "S1_semantic",
+    "steps": [
+      {
+        "primitive": "click",
+        "ref_id": "@s1:e11",
+        "stealth_tier": "S1_semantic"
+      },
+      {
+        "hotkey": "ctrl+shift+e",
+        "primitive": "hotkey",
+        "stealth_tier": "S1_semantic"
+      }
+    ],
+    "timeout_ms": 10000,
+    "verify": {
+      "kind": "node_exists",
+      "ref_id": "@s1:e12",
+      "timeout_ms": 1500
+    }
+  },
+  "type": "MacroSpec"
+}

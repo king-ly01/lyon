@@ -1,0 +1,11 @@
+{
+  "contract": "steering",
+  "payload": {
+    "lyon_steering": true,
+    "priority": 4,
+    "source": "terminal",
+    "stripped_before_model": true,
+    "text": "stop using the web"
+  },
+  "type": "SteeringUserMessage"
+}

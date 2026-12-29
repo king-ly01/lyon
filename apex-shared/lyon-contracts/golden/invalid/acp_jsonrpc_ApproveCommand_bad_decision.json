@@ -1,0 +1,10 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_decision",
+  "payload": {
+    "decision": "maybe",
+    "request_id": "req-9",
+    "session_id": "ses_1"
+  },
+  "type": "ApproveCommand"
+}

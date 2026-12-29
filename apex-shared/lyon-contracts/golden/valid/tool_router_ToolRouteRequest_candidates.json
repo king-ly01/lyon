@@ -1,0 +1,19 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "active_tools_cap": 12,
+    "candidate_tools": [
+      "code_search",
+      "desktop_click",
+      "doc_lookup"
+    ],
+    "intent": "find the failing test",
+    "profile_layers": [
+      "enterprise",
+      "role_rbac",
+      "personal"
+    ],
+    "turn_id": "turn_6f3a"
+  },
+  "type": "ToolRouteRequest"
+}

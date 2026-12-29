@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_rect",
+  "payload": {
+    "h": 480,
+    "scale": 1.5,
+    "w": 0,
+    "x": 0,
+    "y": 0
+  },
+  "type": "Rect"
+}

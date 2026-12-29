@@ -1,0 +1,12 @@
+{
+  "contract": "codeintel",
+  "expected_error": "codeintel_repomap_prefix",
+  "payload": {
+    "injection_position": "tail",
+    "kv_cache_prefix_preserved": false,
+    "map_text": "src/lib.rs: fn main",
+    "token_budget": 1200,
+    "token_count": 812
+  },
+  "type": "RepoMapResponse"
+}

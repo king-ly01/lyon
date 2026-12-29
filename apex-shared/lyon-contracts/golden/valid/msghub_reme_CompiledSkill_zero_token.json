@@ -1,0 +1,43 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "deterministic": true,
+    "fallback_node": "n_ab12cd",
+    "micro_verify": [
+      {
+        "after_step": "s1",
+        "budget_ms": 250,
+        "rule": {
+          "kind": "node_exists"
+        }
+      }
+    ],
+    "name": "Export invoice to PDF",
+    "skill_id": "skill_export_pdf",
+    "source_record_id": "reme_1",
+    "steps": [
+      {
+        "input": {
+          "mode": "skeleton"
+        },
+        "on_fail": "abort",
+        "step_id": "s1",
+        "tool": "desktop_snapshot"
+      },
+      {
+        "input": {
+          "primitive": "click"
+        },
+        "on_fail": "fallback",
+        "step_id": "s2",
+        "tool": "desktop_action",
+        "verify": {
+          "kind": "node_exists"
+        }
+      }
+    ],
+    "token_cost": 0,
+    "version": 2
+  },
+  "type": "CompiledSkill"
+}

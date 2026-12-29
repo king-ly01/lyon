@@ -1,0 +1,8 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "session_id": "ses_1",
+    "text": "then open a PR"
+  },
+  "type": "FollowUpCommand"
+}

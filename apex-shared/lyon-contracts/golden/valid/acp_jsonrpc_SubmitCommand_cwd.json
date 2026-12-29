@@ -1,0 +1,9 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "cwd": "/home/linyang/proj",
+    "prompt": "run tests",
+    "session_id": "ses_1"
+  },
+  "type": "SubmitCommand"
+}

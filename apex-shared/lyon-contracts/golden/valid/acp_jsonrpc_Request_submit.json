@@ -1,0 +1,13 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "id": "req-1",
+    "jsonrpc": "2.0",
+    "method": "session/submit",
+    "params": {
+      "prompt": "hi",
+      "session_id": "ses_1"
+    }
+  },
+  "type": "Request"
+}

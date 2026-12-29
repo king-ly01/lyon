@@ -1,0 +1,11 @@
+{
+  "contract": "steering",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "id": 2,
+    "priority": 2,
+    "source": "subagent",
+    "text": "tighten the retry loop"
+  },
+  "type": "SteeringItem"
+}

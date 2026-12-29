@@ -1,0 +1,16 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "actor_id": "actor_qa",
+    "department_id": "dept_qa",
+    "display_name": "QA Engineer",
+    "email": "qa@lyon.local",
+    "kind": "human",
+    "roles": [
+      "engineer",
+      "reviewer"
+    ],
+    "tenant_id": "lyon"
+  },
+  "type": "ActorIdentity"
+}

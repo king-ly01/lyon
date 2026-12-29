@@ -1,0 +1,3354 @@
+{
+  "manifest_version": 1,
+  "package": {
+    "rust_crate": "lyon-contracts",
+    "rust_module": "lyon_contracts",
+    "go_module": "lyon.local/apex-shared/lyon-contracts/go",
+    "proto_package": "lyon.contracts.v2"
+  },
+  "shared_scalars": {
+    "Sha256Hex": {
+      "kind": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "doc": "Lowercase hex SHA-256 digest (64 chars)."
+    },
+    "GitCommit": {
+      "kind": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "doc": "Full 40-hex git commit id."
+    },
+    "RefId": {
+      "kind": "string",
+      "pattern": "^@s[a-z0-9]+:e[0-9]+$",
+      "doc": "Stable UI element reference: @s<surface>:e<ordinal>."
+    },
+    "ToolName": {
+      "kind": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,47}$",
+      "doc": "Tool identifier."
+    },
+    "FileUri": {
+      "kind": "string",
+      "pattern": "^file://",
+      "doc": "file:// URI."
+    },
+    "NodeId": {
+      "kind": "string",
+      "pattern": "^n_[0-9a-z]{4,32}$",
+      "doc": "Memory DAG node id."
+    },
+    "BranchId": {
+      "kind": "string",
+      "pattern": "^b_[0-9a-z]{2,32}$",
+      "doc": "Memory DAG branch id."
+    },
+    "SurfaceId": {
+      "kind": "string",
+      "pattern": "^[a-z0-9]+$",
+      "doc": "Desktop surface id."
+    },
+    "SemVer": {
+      "kind": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "doc": "Semantic version."
+    },
+    "RequestId": {
+      "kind": "string",
+      "pattern": "^.+$",
+      "doc": "JSON-RPC 2.0 request id: non-empty string or integer; null is rejected (notifications carry no id)."
+    },
+    "PluginPermission": {
+      "kind": "string",
+      "enum": [
+        "fs_read",
+        "fs_write",
+        "net",
+        "spawn",
+        "ui",
+        "clipboard",
+        "env_read",
+        "secrets"
+      ],
+      "doc": "Plugin permission allowlist entries."
+    }
+  },
+  "domains": [
+    {
+      "name": "steering",
+      "schema": "schemas/json/steering.schema.json",
+      "proto": "schemas/proto/steering.proto",
+      "doc": "Mid-turn steering channel: delivery modes, priorities, sources, checkpoints, items, skipped tool results and HTTP steer.",
+      "enums": {
+        "DeliveryMode": {
+          "kind": "string",
+          "values": [
+            [
+              "one-at-a-time",
+              1
+            ],
+            [
+              "all",
+              2
+            ]
+          ],
+          "default": "one-at-a-time"
+        },
+        "SteeringPriority": {
+          "kind": "int",
+          "values": [
+            [
+              "follow_up",
+              1
+            ],
+            [
+              "loop_steer",
+              2
+            ],
+            [
+              "approval_or_question",
+              3
+            ],
+            [
+              "user_steer",
+              4
+            ]
+          ],
+          "default": 1
+        },
+        "SteeringSource": {
+          "kind": "string",
+          "values": [
+            [
+              "terminal",
+              1
+            ],
+            [
+              "voice",
+              2
+            ],
+            [
+              "broker",
+              3
+            ],
+            [
+              "sharing",
+              4
+            ],
+            [
+              "subagent",
+              5
+            ],
+            [
+              "system",
+              6
+            ],
+            [
+              "acp",
+              7
+            ]
+          ],
+          "default": "terminal"
+        },
+        "SteeringCheckpoint": {
+          "kind": "string",
+          "values": [
+            [
+              "cp1_thinking_soft_cancel",
+              1
+            ],
+            [
+              "cp2_tool_wave_skip",
+              2
+            ],
+            [
+              "cp3_pre_finish",
+              3
+            ]
+          ],
+          "default": "cp1_thinking_soft_cancel"
+        }
+      },
+      "types": {
+        "SteeringItem": {
+          "doc": "A single queued steering instruction; queue capacity is 16.",
+          "fields": [
+            {
+              "name": "id",
+              "type": "uint64",
+              "required": true,
+              "doc": "Monotonic item id (>=1)."
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": true,
+              "doc": "Instruction text (non-empty)."
+            },
+            {
+              "name": "priority",
+              "type": "SteeringPriority",
+              "required": true
+            },
+            {
+              "name": "source",
+              "type": "SteeringSource",
+              "required": true
+            },
+            {
+              "name": "created_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "seq",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "checkpoint",
+              "type": "SteeringCheckpoint",
+              "required": false
+            }
+          ]
+        },
+        "SteeredEvent": {
+          "doc": "Steering item(s) delivered to the model at a checkpoint.",
+          "fields": [
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "checkpoint",
+              "type": "SteeringCheckpoint",
+              "required": true
+            },
+            {
+              "name": "delivered",
+              "type": "SteeringItem",
+              "repeated": true,
+              "required": true,
+              "doc": "1..16 items."
+            },
+            {
+              "name": "mode",
+              "type": "DeliveryMode",
+              "required": false
+            },
+            {
+              "name": "queue_depth_after",
+              "type": "uint32",
+              "required": false,
+              "doc": "0..16."
+            }
+          ]
+        },
+        "SkippedToolResult": {
+          "doc": "Synthetic tool result for a tool call skipped at cp2; content carries the [skipped] marker.",
+          "fields": [
+            {
+              "name": "tool_call_id",
+              "type": "string",
+              "required": true,
+              "doc": "Must pair with the original assistant tool_call id."
+            },
+            {
+              "name": "name",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "content",
+              "type": "string",
+              "required": true,
+              "doc": "Contains '[skipped]'."
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "required": false,
+              "doc": "Why the tool wave was skipped (audit trail)."
+            }
+          ]
+        },
+        "SteeringUserMessage": {
+          "doc": "Injected user message wrapper; stripped before the model sees it.",
+          "fields": [
+            {
+              "name": "lyon_steering",
+              "type": "bool",
+              "required": true,
+              "doc": "Must be true."
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "stripped_before_model",
+              "type": "bool",
+              "required": true,
+              "doc": "Must be true."
+            },
+            {
+              "name": "priority",
+              "type": "SteeringPriority",
+              "required": false
+            },
+            {
+              "name": "source",
+              "type": "SteeringSource",
+              "required": false
+            }
+          ]
+        },
+        "SteerHttpRequest": {
+          "doc": "HTTP steer request against a live turn.",
+          "fields": [
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "priority",
+              "type": "SteeringPriority",
+              "required": false
+            },
+            {
+              "name": "source",
+              "type": "SteeringSource",
+              "required": false
+            },
+            {
+              "name": "mode",
+              "type": "DeliveryMode",
+              "required": false
+            }
+          ]
+        },
+        "SteerHttpResponse": {
+          "doc": "HTTP steer result; status 404 => legacy fallback (queue as a fresh follow-up turn).",
+          "fields": [
+            {
+              "name": "accepted",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "status",
+              "type": "int32",
+              "required": true,
+              "doc": "200 | 404 | 409 | 410 | 422."
+            },
+            {
+              "name": "queue_depth",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "item_id",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "error",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "fallback",
+              "type": "string",
+              "required": false,
+              "doc": "queue_next_turn | retry_after_backpressure | rejected_invalid."
+            }
+          ]
+        }
+      },
+      "rules": [
+        "steering.queue_capacity: delivered/queue len <= 16",
+        "steering.priority_ordering: delivered items sorted by priority desc then seq asc",
+        "steering.skipped_pairing: SkippedToolResult.tool_call_id non-empty and content has [skipped]",
+        "steering.user_message_stripped: lyon_steering==true && stripped_before_model==true",
+        "steering.http_status: accepted<=>status==200; 404 => fallback queue_next_turn"
+      ]
+    },
+    {
+      "name": "acp_jsonrpc",
+      "schema": "schemas/json/acp_jsonrpc.schema.json",
+      "proto": "schemas/proto/acp_jsonrpc.proto",
+      "doc": "JSON-RPC 2.0 framing, ACP session control commands and the monotonic StreamEvent envelope.",
+      "enums": {},
+      "types": {
+        "Request": {
+          "doc": "JSON-RPC 2.0 request (non-null id).",
+          "fields": [
+            {
+              "name": "jsonrpc",
+              "type": "string",
+              "required": true,
+              "doc": "Must be '2.0'."
+            },
+            {
+              "name": "method",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "params",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "id",
+              "type": "RequestId",
+              "required": true,
+              "doc": "string | integer | null (null means notification-like request and is rejected here)."
+            }
+          ]
+        },
+        "Response": {
+          "doc": "JSON-RPC 2.0 response: exactly one of result/error.",
+          "fields": [
+            {
+              "name": "jsonrpc",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "id",
+              "type": "RequestId",
+              "required": true
+            },
+            {
+              "name": "result",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "error",
+              "type": "Error",
+              "required": false
+            }
+          ]
+        },
+        "Notification": {
+          "doc": "JSON-RPC 2.0 notification (no id).",
+          "fields": [
+            {
+              "name": "jsonrpc",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "method",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "params",
+              "type": "object",
+              "required": false
+            }
+          ]
+        },
+        "Error": {
+          "doc": "JSON-RPC 2.0 error object.",
+          "fields": [
+            {
+              "name": "code",
+              "type": "int32",
+              "required": true
+            },
+            {
+              "name": "message",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "data",
+              "type": "object",
+              "required": false
+            }
+          ]
+        },
+        "StreamEvent": {
+          "doc": "Server->client stream envelope with strictly monotonic seq.",
+          "fields": [
+            {
+              "name": "stream_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "seq",
+              "type": "uint64",
+              "required": true,
+              "doc": ">=1, strictly increasing per stream."
+            },
+            {
+              "name": "event",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "data",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "ts_ms",
+              "type": "uint64",
+              "required": false
+            }
+          ]
+        },
+        "SubmitCommand": {
+          "doc": "Start a turn: session/prompt.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "prompt",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "cwd",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "SteerCommand": {
+          "doc": "Inject mid-turn steering.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "priority",
+              "type": "SteeringPriority",
+              "required": false
+            },
+            {
+              "name": "source",
+              "type": "SteeringSource",
+              "required": false
+            }
+          ]
+        },
+        "FollowUpCommand": {
+          "doc": "Queue a follow-up turn.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": true
+            }
+          ]
+        },
+        "ApproveCommand": {
+          "doc": "Resolve a pending permission request.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "request_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "decision",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "allow",
+                "deny",
+                "always"
+              ]
+            },
+            {
+              "name": "allow_raw",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "AnswerCommand": {
+          "doc": "Answer a pending agent question.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "request_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "answers",
+              "type": "string",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty."
+            }
+          ]
+        },
+        "CancelCommand": {
+          "doc": "Cancel the active turn.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "RewindCommand": {
+          "doc": "Rewind session to a memory DAG node.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "node_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "restore_files",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "acp.jsonrpc_version: jsonrpc == '2.0'",
+        "acp.request_id: Request.id present and not null; Notification has no id",
+        "acp.response_exclusive: exactly one of result/error",
+        "acp.stream_seq_monotonic: StreamEvent.seq >= 1 (checker verifies strict increase across a stream)",
+        "acp.answer_non_empty: AnswerCommand.answers non-empty"
+      ]
+    },
+    {
+      "name": "tool_router",
+      "schema": "schemas/json/tool_router.schema.json",
+      "proto": "schemas/proto/tool_router.proto",
+      "doc": "Tool routing, 8 orthogonal clusters, 4-level profile layers, effect registration (zero-residue teardown) and append-only event log.",
+      "enums": {
+        "ToolCluster": {
+          "kind": "string",
+          "values": [
+            [
+              "codeintel",
+              1
+            ],
+            [
+              "desktop",
+              2
+            ],
+            [
+              "browser",
+              3
+            ],
+            [
+              "system_docs",
+              4
+            ],
+            [
+              "swarm_compiler",
+              5
+            ],
+            [
+              "automation_meeting",
+              6
+            ],
+            [
+              "connectors",
+              7
+            ],
+            [
+              "memory_timetravel",
+              8
+            ]
+          ],
+          "default": "codeintel"
+        },
+        "ProfileLayer": {
+          "kind": "string",
+          "values": [
+            [
+              "personal",
+              1
+            ],
+            [
+              "role_rbac",
+              2
+            ],
+            [
+              "department",
+              3
+            ],
+            [
+              "enterprise",
+              4
+            ]
+          ],
+          "default": "personal"
+        }
+      },
+      "types": {
+        "ToolDescriptor": {
+          "doc": "Static tool metadata.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "ToolName",
+              "required": true
+            },
+            {
+              "name": "cluster",
+              "type": "ToolCluster",
+              "required": true
+            },
+            {
+              "name": "description",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "risk",
+              "type": "RiskLevel",
+              "required": true
+            },
+            {
+              "name": "cost_ms",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "input_schema",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "requires_approval",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "plugin",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "ToolRouteRequest": {
+          "doc": "Routing request for one turn.",
+          "fields": [
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "intent",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "candidate_tools",
+              "type": "ToolName",
+              "repeated": true,
+              "required": true,
+              "doc": "1..64 unique."
+            },
+            {
+              "name": "profile_layers",
+              "type": "ProfileLayer",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "active_tools_cap",
+              "type": "uint32",
+              "required": false,
+              "doc": "1..15."
+            }
+          ]
+        },
+        "ToolRouteResponse": {
+          "doc": "Active toolset for a turn (1..15 unique, target 8..15).",
+          "fields": [
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "active_tools",
+              "type": "ToolName",
+              "repeated": true,
+              "required": true,
+              "doc": "1..15 unique."
+            },
+            {
+              "name": "clusters",
+              "type": "ToolCluster",
+              "repeated": true,
+              "required": true,
+              "doc": "1..8 unique."
+            },
+            {
+              "name": "layers_applied",
+              "type": "ProfileLayer",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "denied_tools",
+              "type": "ToolName",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "route_reason",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "ProfileManifest": {
+          "doc": "Allow/deny lists per profile layer.",
+          "fields": [
+            {
+              "name": "layer",
+              "type": "ProfileLayer",
+              "required": true
+            },
+            {
+              "name": "org_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "allow_tools",
+              "type": "ToolName",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "deny_tools",
+              "type": "ToolName",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "max_active_tools",
+              "type": "uint32",
+              "required": false,
+              "doc": "1..15."
+            },
+            {
+              "name": "version",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "rbac_roles",
+              "type": "string",
+              "repeated": true,
+              "required": false
+            }
+          ]
+        },
+        "EffectRegistration": {
+          "doc": "An effect opened during a turn; must be released with zero residue.",
+          "fields": [
+            {
+              "name": "effect_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "tool_name",
+              "type": "ToolName",
+              "required": false
+            },
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "process",
+                "temp_file",
+                "browser_tab",
+                "daemon",
+                "overlay",
+                "virtual_desktop",
+                "relay_lease"
+              ]
+            },
+            {
+              "name": "release_fn",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "residue_check",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "released",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "opened_at_ms",
+              "type": "uint64",
+              "required": false
+            }
+          ]
+        },
+        "EventSourcingEnvelope": {
+          "doc": "Append-only immutable event log entry (hash chain).",
+          "fields": [
+            {
+              "name": "stream_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "seq",
+              "type": "uint64",
+              "required": true
+            },
+            {
+              "name": "prev_hash",
+              "type": "Sha256Hex",
+              "required": true
+            },
+            {
+              "name": "event_hash",
+              "type": "Sha256Hex",
+              "required": true
+            },
+            {
+              "name": "event_type",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "payload",
+              "type": "object",
+              "required": true
+            },
+            {
+              "name": "recorded_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "actor",
+              "type": "string",
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "toolrouter.active_tools_cap: 1 <= len(active_tools) <= 15, unique",
+        "toolrouter.active_subset: active_tools \u2286 candidate_tools \u222a (universe when no request)",
+        "toolrouter.clusters: 1..8 unique",
+        "toolrouter.profile_max: max_active_tools in 1..15",
+        "toolrouter.event_log: seq>=1, hashes 64-hex, event_hash != prev_hash",
+        "toolrouter.zero_residue: released effects have residue_check"
+      ]
+    },
+    {
+      "name": "plugins",
+      "schema": "schemas/json/plugins.schema.json",
+      "proto": "schemas/proto/plugins.proto",
+      "doc": "Out-of-process plugin protocol: manifests, capabilities, 6 hook types, lockfile pinning and RPC.",
+      "enums": {
+        "PluginRuntime": {
+          "kind": "string",
+          "values": [
+            [
+              "jsonrpc_stdio",
+              1
+            ],
+            [
+              "wasm",
+              2
+            ]
+          ],
+          "default": "jsonrpc_stdio"
+        }
+      },
+      "types": {
+        "PluginManifest": {
+          "doc": "Plugin declaration.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "required": true,
+              "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+            },
+            {
+              "name": "version",
+              "type": "SemVer",
+              "required": true
+            },
+            {
+              "name": "runtime",
+              "type": "PluginRuntime",
+              "required": true
+            },
+            {
+              "name": "description",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "entrypoint",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "capabilities",
+              "type": "PluginCapability",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty."
+            },
+            {
+              "name": "permissions",
+              "type": "PluginPermission",
+              "repeated": true,
+              "required": false
+            }
+          ]
+        },
+        "PluginCapability": {
+          "doc": "A declared capability (register_tool or one of 6 hook types).",
+          "fields": [
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "register_tool",
+                "on_context_build",
+                "on_before_tool",
+                "on_after_tool",
+                "on_steer",
+                "on_compact",
+                "register_ui_widget"
+              ]
+            },
+            {
+              "name": "tool_name",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "tool_description",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "input_schema",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "hook_priority",
+              "type": "uint32",
+              "required": false,
+              "doc": "0..1000."
+            },
+            {
+              "name": "widget_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "cluster",
+              "type": "ToolCluster",
+              "required": false
+            }
+          ]
+        },
+        "PluginLockEntry": {
+          "doc": "Pinned plugin artifact.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "version",
+              "type": "SemVer",
+              "required": true
+            },
+            {
+              "name": "sha256",
+              "type": "Sha256Hex",
+              "required": true
+            },
+            {
+              "name": "git_commit",
+              "type": "GitCommit",
+              "required": true
+            },
+            {
+              "name": "permissions",
+              "type": "PluginPermission",
+              "repeated": true,
+              "required": true,
+              "doc": "Allowlist (may be empty)."
+            },
+            {
+              "name": "runtime",
+              "type": "PluginRuntime",
+              "required": false
+            },
+            {
+              "name": "source_url",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "PluginLockfile": {
+          "doc": "Set of pinned plugins.",
+          "fields": [
+            {
+              "name": "lockfile_version",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "plugins",
+              "type": "PluginLockEntry",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty; unique names."
+            }
+          ]
+        },
+        "PluginRpcHandshake": {
+          "doc": "initialize handshake.",
+          "fields": [
+            {
+              "name": "protocol_version",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "manifest",
+              "type": "PluginManifest",
+              "required": true
+            },
+            {
+              "name": "host_pid",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "plugin_pid",
+              "type": "uint32",
+              "required": false
+            }
+          ]
+        },
+        "PluginToolInvoke": {
+          "doc": "tools/call over JSON-RPC.",
+          "fields": [
+            {
+              "name": "request_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "tool_name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "arguments",
+              "type": "object",
+              "required": true
+            },
+            {
+              "name": "timeout_ms",
+              "type": "uint32",
+              "required": false,
+              "doc": "1..600000."
+            },
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "ok",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "result",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "error",
+              "type": "string",
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "plugins.sha256_hex: sha256 is 64 lowercase hex",
+        "plugins.git_commit: 40 lowercase hex",
+        "plugins.capabilities: non-empty, register_tool requires tool_name",
+        "plugins.lock_unique: lockfile names unique, manifest permissions \u2286 lock permissions",
+        "plugins.handshake: protocol_version >= 1",
+        "plugins.invoke_result: ok<=>result present, !ok<=>error present"
+      ]
+    },
+    {
+      "name": "desktop",
+      "schema": "schemas/json/desktop.schema.json",
+      "proto": "schemas/proto/desktop.proto",
+      "doc": "lyon-desktopd M1-M6: surfaces, snapshots, delta frames, stealth tiers, 12-probe action primitives, receipts, risk/injection guard, overlay, relay and duplex.",
+      "enums": {
+        "StealthTier": {
+          "kind": "string",
+          "values": [
+            [
+              "S1_semantic",
+              1
+            ],
+            [
+              "S2_virtual_desktop",
+              2
+            ],
+            [
+              "S3_hardware_input",
+              3
+            ]
+          ],
+          "default": "S1_semantic"
+        },
+        "RiskLevel": {
+          "kind": "string",
+          "values": [
+            [
+              "safe_read",
+              1
+            ],
+            [
+              "reversible_ui",
+              2
+            ],
+            [
+              "irreversible_commit",
+              3
+            ]
+          ],
+          "default": "safe_read"
+        },
+        "IntentProvenance": {
+          "kind": "string",
+          "values": [
+            [
+              "user_direct",
+              1
+            ],
+            [
+              "screen_untrusted",
+              2
+            ],
+            [
+              "doc_untrusted",
+              3
+            ]
+          ],
+          "default": "user_direct"
+        },
+        "Os": {
+          "kind": "string",
+          "values": [
+            [
+              "linux",
+              1
+            ],
+            [
+              "macos",
+              2
+            ],
+            [
+              "windows",
+              3
+            ]
+          ],
+          "default": "linux"
+        },
+        "DuplexChannel": {
+          "kind": "string",
+          "values": [
+            [
+              "audio",
+              1
+            ],
+            [
+              "visual_delta",
+              2
+            ],
+            [
+              "barge_in",
+              3
+            ],
+            [
+              "fast_tool_call",
+              4
+            ],
+            [
+              "reflex",
+              5
+            ]
+          ],
+          "default": "audio"
+        }
+      },
+      "types": {
+        "Rect": {
+          "doc": "Physical + logical (DPI) rectangle.",
+          "fields": [
+            {
+              "name": "x",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "y",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "w",
+              "type": "double",
+              "required": true,
+              "doc": ">0."
+            },
+            {
+              "name": "h",
+              "type": "double",
+              "required": true,
+              "doc": ">0."
+            },
+            {
+              "name": "scale",
+              "type": "double",
+              "required": true,
+              "doc": ">0 DPI scale."
+            },
+            {
+              "name": "logical_x",
+              "type": "double",
+              "required": false
+            },
+            {
+              "name": "logical_y",
+              "type": "double",
+              "required": false
+            },
+            {
+              "name": "logical_w",
+              "type": "double",
+              "required": false
+            },
+            {
+              "name": "logical_h",
+              "type": "double",
+              "required": false
+            }
+          ]
+        },
+        "Point": {
+          "doc": "Screen point in logical pixels with optional mouse button.",
+          "fields": [
+            {
+              "name": "x",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "y",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "button",
+              "type": "string",
+              "required": false,
+              "enum": [
+                "left",
+                "right",
+                "middle"
+              ]
+            }
+          ]
+        },
+        "SurfaceInfo": {
+          "doc": "Window/display surface.",
+          "fields": [
+            {
+              "name": "surface_id",
+              "type": "SurfaceId",
+              "required": true
+            },
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "window",
+                "display",
+                "virtual_desktop",
+                "overlay"
+              ]
+            },
+            {
+              "name": "title",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "app",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "bundle_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "pid",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "rect",
+              "type": "Rect",
+              "required": true
+            },
+            {
+              "name": "focused",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "os",
+              "type": "Os",
+              "required": false
+            }
+          ]
+        },
+        "UiNode": {
+          "doc": "Accessibility tree node (recursive).",
+          "fields": [
+            {
+              "name": "ref_id",
+              "type": "RefId",
+              "required": true
+            },
+            {
+              "name": "role",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "value",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "rect",
+              "type": "Rect",
+              "required": false
+            },
+            {
+              "name": "children",
+              "type": "UiNode",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "enabled",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "focused",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "actions",
+              "type": "string",
+              "repeated": true,
+              "required": false
+            }
+          ]
+        },
+        "UiSnapshot": {
+          "doc": "Skeleton or drill snapshot with stable RefIDs.",
+          "fields": [
+            {
+              "name": "snapshot_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "surface_id",
+              "type": "SurfaceId",
+              "required": true
+            },
+            {
+              "name": "mode",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "skeleton",
+                "drill"
+              ]
+            },
+            {
+              "name": "ref_id",
+              "type": "RefId",
+              "required": false
+            },
+            {
+              "name": "captured_at_ms",
+              "type": "uint64",
+              "required": true
+            },
+            {
+              "name": "root",
+              "type": "UiNode",
+              "required": true
+            },
+            {
+              "name": "node_count",
+              "type": "uint32",
+              "required": false,
+              "doc": ">=1."
+            },
+            {
+              "name": "stale",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "DeltaFrame": {
+          "doc": "Dirty rects + AX diff; zero_frame iff nothing changed.",
+          "fields": [
+            {
+              "name": "surface_id",
+              "type": "SurfaceId",
+              "required": true
+            },
+            {
+              "name": "prev_snapshot_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "snapshot_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "dirty_rects",
+              "type": "Rect",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "ax_diff",
+              "type": "AxDiffEntry",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "zero_frame",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "frame_ms",
+              "type": "uint32",
+              "required": false
+            }
+          ]
+        },
+        "AxDiffEntry": {
+          "doc": "One accessibility-tree change.",
+          "fields": [
+            {
+              "name": "op",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "add",
+                "remove",
+                "update",
+                "reorder",
+                "focus"
+              ]
+            },
+            {
+              "name": "ref_id",
+              "type": "RefId",
+              "required": true
+            },
+            {
+              "name": "role",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "name",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "value",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "ActionSpec": {
+          "doc": "One of the 12 desktop-probe primitives.",
+          "fields": [
+            {
+              "name": "primitive",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "invoke",
+                "set_value",
+                "toggle",
+                "click",
+                "hold",
+                "drag_path",
+                "hover_cascade",
+                "context_menu",
+                "virtual_scroll_find",
+                "native_file_dialog",
+                "watch_and_act",
+                "type_text",
+                "hotkey"
+              ]
+            },
+            {
+              "name": "ref_id",
+              "type": "RefId",
+              "required": false
+            },
+            {
+              "name": "snapshot_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "point",
+              "type": "Point",
+              "required": false
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "value",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "hotkey",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "duration_ms",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "path",
+              "type": "Point",
+              "repeated": true,
+              "required": false,
+              "doc": ">=2 points for drag_path."
+            },
+            {
+              "name": "file_path",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "watch",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "stealth_tier",
+              "type": "StealthTier",
+              "required": false
+            },
+            {
+              "name": "surface_id",
+              "type": "SurfaceId",
+              "required": false
+            }
+          ]
+        },
+        "MacroSpec": {
+          "doc": "Ordered actions + verify rule.",
+          "fields": [
+            {
+              "name": "macro_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "name",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "steps",
+              "type": "ActionSpec",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty."
+            },
+            {
+              "name": "verify",
+              "type": "VerifyRule",
+              "required": true
+            },
+            {
+              "name": "stealth_tier",
+              "type": "StealthTier",
+              "required": false
+            },
+            {
+              "name": "timeout_ms",
+              "type": "uint32",
+              "required": false
+            }
+          ]
+        },
+        "VerifyRule": {
+          "doc": "Post-condition check.",
+          "fields": [
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "node_exists",
+                "node_gone",
+                "value_equals",
+                "value_contains",
+                "rect_contains_point",
+                "window_title_contains",
+                "image_match",
+                "ax_event"
+              ]
+            },
+            {
+              "name": "ref_id",
+              "type": "RefId",
+              "required": false
+            },
+            {
+              "name": "expected",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "timeout_ms",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "retry_interval_ms",
+              "type": "uint32",
+              "required": false
+            }
+          ]
+        },
+        "ActionReceipt": {
+          "doc": "Dispatch outcome.",
+          "fields": [
+            {
+              "name": "action_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "primitive",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "invoke",
+                "set_value",
+                "toggle",
+                "click",
+                "hold",
+                "drag_path",
+                "hover_cascade",
+                "context_menu",
+                "virtual_scroll_find",
+                "native_file_dialog",
+                "watch_and_act",
+                "type_text",
+                "hotkey"
+              ]
+            },
+            {
+              "name": "snapshot_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "ref_id",
+              "type": "RefId",
+              "required": false
+            },
+            {
+              "name": "stale_ref",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "stealth_tier",
+              "type": "StealthTier",
+              "required": true
+            },
+            {
+              "name": "latency_ms",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "verified",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "micro_verify_ms",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "ok",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "error",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "post_snapshot_id",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "PromptInjectionGuard": {
+          "doc": "Blocks irreversible_commit actions with untrusted provenance.",
+          "fields": [
+            {
+              "name": "untrusted_envelope",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "intent_provenance",
+              "type": "IntentProvenance",
+              "required": true
+            },
+            {
+              "name": "risk",
+              "type": "RiskLevel",
+              "required": true
+            },
+            {
+              "name": "blocked",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "user_confirmed",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "action_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "source_excerpt",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "OverlayConfig": {
+          "doc": "Overlay window settings (excluded from capture, click-through).",
+          "fields": [
+            {
+              "name": "overlay_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "exclude_from_capture",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "click_through",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "opacity",
+              "type": "double",
+              "required": false,
+              "doc": "0..1."
+            },
+            {
+              "name": "text",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "rect",
+              "type": "Rect",
+              "required": false
+            },
+            {
+              "name": "virtual_desktop",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "UiaAccessStatus": {
+          "doc": "Accessibility permission state.",
+          "fields": [
+            {
+              "name": "os",
+              "type": "Os",
+              "required": true
+            },
+            {
+              "name": "accessibility",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "screen_recording",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "input_monitoring",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "backend",
+              "type": "string",
+              "required": false,
+              "enum": [
+                "uia",
+                "at_spi",
+                "ax",
+                "none"
+              ]
+            },
+            {
+              "name": "detail",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "RelayFrame": {
+          "doc": "M5 reverse tunnel frame (mTLS WSS/QUIC).",
+          "fields": [
+            {
+              "name": "node_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "tenant_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "lease_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "os",
+              "type": "Os",
+              "required": true
+            },
+            {
+              "name": "transport",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "wss",
+                "quic"
+              ]
+            },
+            {
+              "name": "mtls",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "seq",
+              "type": "uint64",
+              "required": true
+            },
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "hello",
+                "lease_request",
+                "lease_grant",
+                "frame_delta",
+                "action",
+                "receipt",
+                "ping",
+                "pong",
+                "close"
+              ]
+            },
+            {
+              "name": "payload",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "ts_ms",
+              "type": "uint64",
+              "required": false
+            }
+          ]
+        },
+        "DuplexFrame": {
+          "doc": "M6 realtime duplex frame.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "channel",
+              "type": "DuplexChannel",
+              "required": true
+            },
+            {
+              "name": "seq",
+              "type": "uint64",
+              "required": true
+            },
+            {
+              "name": "fps_budget",
+              "type": "uint32",
+              "required": true,
+              "doc": "0..4."
+            },
+            {
+              "name": "barge_in_cancel_ms",
+              "type": "uint32",
+              "required": true,
+              "doc": "0..2000."
+            },
+            {
+              "name": "payload",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "ts_ms",
+              "type": "uint64",
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "desktop.refid: matches ^@s[a-z0-9]+:e[0-9]+$",
+        "desktop.rect: w>0,h>0,scale>0",
+        "desktop.drill_ref: mode=drill requires ref_id present in tree; skeleton forbids ref_id",
+        "desktop.zero_frame: zero_frame <=> dirty_rects and ax_diff both empty",
+        "desktop.action_target: ref_id or point required; drag_path needs >=2 path points; type_text needs text; hotkey needs hotkey; native_file_dialog needs file_path",
+        "desktop.injection_guard: irreversible_commit + (screen_untrusted|doc_untrusted) => blocked unless user_confirmed",
+        "desktop.receipt: stale_ref => !verified; latency/micro_verify >= 0",
+        "desktop.overlay: exclude_from_capture && click_through must be true",
+        "desktop.duplex: fps_budget 0..4, barge_in_cancel_ms 0..2000",
+        "desktop.relay: seq monotonic, transport wss|quic"
+      ]
+    },
+    {
+      "name": "codeintel",
+      "schema": "schemas/json/codeintel.schema.json",
+      "proto": "schemas/proto/codeintel.proto",
+      "doc": "LSP types, symbols, post-edit diagnostics (<=300ms), repo map with tail injection, AST edits.",
+      "enums": {
+        "CodeIntelAction": {
+          "kind": "string",
+          "values": [
+            [
+              "definition",
+              1
+            ],
+            [
+              "references",
+              2
+            ],
+            [
+              "symbols",
+              3
+            ],
+            [
+              "hover",
+              4
+            ],
+            [
+              "diagnostics",
+              5
+            ]
+          ],
+          "default": "definition"
+        }
+      },
+      "types": {
+        "LspPosition": {
+          "doc": "Zero-based UTF-16 position.",
+          "fields": [
+            {
+              "name": "line",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "character",
+              "type": "uint32",
+              "required": true
+            }
+          ]
+        },
+        "LspRange": {
+          "doc": "start <= end.",
+          "fields": [
+            {
+              "name": "start",
+              "type": "LspPosition",
+              "required": true
+            },
+            {
+              "name": "end",
+              "type": "LspPosition",
+              "required": true
+            }
+          ]
+        },
+        "LspLocation": {
+          "doc": "URI + range.",
+          "fields": [
+            {
+              "name": "uri",
+              "type": "FileUri",
+              "required": true
+            },
+            {
+              "name": "range",
+              "type": "LspRange",
+              "required": true
+            }
+          ]
+        },
+        "LspDiagnostic": {
+          "doc": "Diagnostic with severity 1..4, code and message.",
+          "fields": [
+            {
+              "name": "range",
+              "type": "LspRange",
+              "required": true
+            },
+            {
+              "name": "severity",
+              "type": "int32",
+              "required": true,
+              "doc": "1..4."
+            },
+            {
+              "name": "code",
+              "type": "object",
+              "required": true,
+              "doc": "integer or string."
+            },
+            {
+              "name": "code_description_href",
+              "type": "FileUri",
+              "required": false
+            },
+            {
+              "name": "message",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "source",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "uri",
+              "type": "FileUri",
+              "required": false
+            }
+          ]
+        },
+        "SymbolInfo": {
+          "doc": "Symbol with LSP kind 1..26.",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "kind",
+              "type": "uint32",
+              "required": true,
+              "doc": "1..26."
+            },
+            {
+              "name": "detail",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "location",
+              "type": "LspLocation",
+              "required": true
+            },
+            {
+              "name": "container_name",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "signature",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "CodeIntelRequest": {
+          "doc": "LSP action request.",
+          "fields": [
+            {
+              "name": "action",
+              "type": "CodeIntelAction",
+              "required": true
+            },
+            {
+              "name": "location",
+              "type": "LspLocation",
+              "required": true
+            },
+            {
+              "name": "query",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "include_declarations",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "diagnostics_budget_ms",
+              "type": "uint32",
+              "required": false,
+              "doc": "1..300."
+            }
+          ]
+        },
+        "CodeIntelResponse": {
+          "doc": "Result envelope; diagnostics_budget_ms <= 300.",
+          "fields": [
+            {
+              "name": "action",
+              "type": "CodeIntelAction",
+              "required": true
+            },
+            {
+              "name": "ok",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "elapsed_ms",
+              "type": "double",
+              "required": true
+            },
+            {
+              "name": "diagnostics_budget_ms",
+              "type": "uint32",
+              "required": true,
+              "doc": "1..300."
+            },
+            {
+              "name": "locations",
+              "type": "LspLocation",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "symbols",
+              "type": "SymbolInfo",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "hover_markdown",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "diagnostics",
+              "type": "LspDiagnostic",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "error",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "RepoMapRequest": {
+          "doc": "Repo map request with token budget.",
+          "fields": [
+            {
+              "name": "root_uri",
+              "type": "FileUri",
+              "required": true
+            },
+            {
+              "name": "token_budget",
+              "type": "uint32",
+              "required": true,
+              "doc": ">=1."
+            },
+            {
+              "name": "focus_uris",
+              "type": "FileUri",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "exclude_globs",
+              "type": "string",
+              "repeated": true,
+              "required": false
+            }
+          ]
+        },
+        "RepoMapResponse": {
+          "doc": "Repo map; injection_position MUST be tail (KV-cache prefix).",
+          "fields": [
+            {
+              "name": "map_text",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "token_count",
+              "type": "uint32",
+              "required": true,
+              "doc": ">=1, <= token_budget unless truncated."
+            },
+            {
+              "name": "token_budget",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "injection_position",
+              "type": "string",
+              "required": true,
+              "doc": "Must be 'tail'."
+            },
+            {
+              "name": "files",
+              "type": "string",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "truncated",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "kv_cache_prefix_preserved",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "AstEditSpec": {
+          "doc": "Syntax-tree edit.",
+          "fields": [
+            {
+              "name": "uri",
+              "type": "FileUri",
+              "required": true
+            },
+            {
+              "name": "op",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "replace",
+                "remove",
+                "insert_before",
+                "insert_after",
+                "rename"
+              ]
+            },
+            {
+              "name": "range",
+              "type": "LspRange",
+              "required": true
+            },
+            {
+              "name": "new_text",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "new_name",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "node_kind",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "expected_text",
+              "type": "string",
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "codeintel.range_order: start <= end",
+        "codeintel.severity: 1..4",
+        "codeintel.diagnostics_budget: <= 300",
+        "codeintel.repomap_tail: injection_position == 'tail' && kv_cache_prefix_preserved",
+        "codeintel.repomap_budget: token_count <= token_budget",
+        "codeintel.ast_edit: replace needs new_text; rename needs new_name"
+      ]
+    },
+    {
+      "name": "memory_dag",
+      "schema": "schemas/json/memory_dag.schema.json",
+      "proto": "schemas/proto/memory_dag.proto",
+      "doc": "Session memory DAG, branches, CAS snapshots, atomic rewind, memory tiers.",
+      "enums": {
+        "MemoryTier": {
+          "kind": "string",
+          "values": [
+            [
+              "L0_working",
+              1
+            ],
+            [
+              "L1_session",
+              2
+            ],
+            [
+              "L2_project",
+              3
+            ],
+            [
+              "L3_user",
+              4
+            ]
+          ],
+          "default": "L0_working"
+        }
+      },
+      "types": {
+        "DagNode": {
+          "doc": "DAG node (root has no parent).",
+          "fields": [
+            {
+              "name": "node_id",
+              "type": "NodeId",
+              "required": true
+            },
+            {
+              "name": "parent_id",
+              "type": "NodeId",
+              "required": false
+            },
+            {
+              "name": "branch_id",
+              "type": "BranchId",
+              "required": true
+            },
+            {
+              "name": "snapshot_ref",
+              "type": "Sha256Hex",
+              "required": true
+            },
+            {
+              "name": "role",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "root",
+                "user_message",
+                "assistant_message",
+                "tool_call",
+                "tool_result",
+                "checkpoint",
+                "summary",
+                "compaction",
+                "branch_point",
+                "merge"
+              ]
+            },
+            {
+              "name": "content",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "depth",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "created_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "token_count",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "children",
+              "type": "NodeId",
+              "repeated": true,
+              "required": false
+            }
+          ]
+        },
+        "BranchSpec": {
+          "doc": "Branch descriptor.",
+          "fields": [
+            {
+              "name": "branch_id",
+              "type": "BranchId",
+              "required": true
+            },
+            {
+              "name": "from_node",
+              "type": "NodeId",
+              "required": true
+            },
+            {
+              "name": "name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "created_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "active",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "MergeBranchRequest": {
+          "doc": "Merge request.",
+          "fields": [
+            {
+              "name": "source_branch_id",
+              "type": "BranchId",
+              "required": true
+            },
+            {
+              "name": "source_head",
+              "type": "NodeId",
+              "required": true
+            },
+            {
+              "name": "target_node",
+              "type": "NodeId",
+              "required": true
+            },
+            {
+              "name": "strategy",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "ours",
+                "theirs",
+                "union",
+                "replay"
+              ]
+            },
+            {
+              "name": "expected_snapshot_ref",
+              "type": "Sha256Hex",
+              "required": false
+            }
+          ]
+        },
+        "CasSnapshot": {
+          "doc": "Content-addressed snapshot.",
+          "fields": [
+            {
+              "name": "snapshot_ref",
+              "type": "Sha256Hex",
+              "required": true
+            },
+            {
+              "name": "root_uri",
+              "type": "FileUri",
+              "required": true
+            },
+            {
+              "name": "files",
+              "type": "CasFile",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "created_at_ms",
+              "type": "uint64",
+              "required": false
+            }
+          ]
+        },
+        "CasFile": {
+          "doc": "File entry in a snapshot.",
+          "fields": [
+            {
+              "name": "path",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "sha256",
+              "type": "Sha256Hex",
+              "required": true
+            },
+            {
+              "name": "size",
+              "type": "uint64",
+              "required": true
+            },
+            {
+              "name": "deleted",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "RewindRequest": {
+          "doc": "Rewind request.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "target_node",
+              "type": "NodeId",
+              "required": true
+            },
+            {
+              "name": "restore_files",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "restore_messages",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "restore_tasks",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "expected_current_node",
+              "type": "NodeId",
+              "required": false,
+              "doc": "Optimistic concurrency guard; mismatch => 409."
+            }
+          ]
+        },
+        "RewindReceipt": {
+          "doc": "Atomic rewind receipt.",
+          "fields": [
+            {
+              "name": "ok",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "target_node",
+              "type": "NodeId",
+              "required": true
+            },
+            {
+              "name": "files_restored",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "messages_rewound",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "tasks_rewound",
+              "type": "uint32",
+              "required": true
+            },
+            {
+              "name": "snapshot_ref",
+              "type": "Sha256Hex",
+              "required": false
+            },
+            {
+              "name": "atomic",
+              "type": "bool",
+              "required": false
+            },
+            {
+              "name": "elapsed_ms",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "error",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "MemoryEntry": {
+          "doc": "Tiered memory entry.",
+          "fields": [
+            {
+              "name": "entry_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "tier",
+              "type": "MemoryTier",
+              "required": true
+            },
+            {
+              "name": "key",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "content",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "node_id",
+              "type": "NodeId",
+              "required": false
+            },
+            {
+              "name": "project_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "updated_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "embedding",
+              "type": "double",
+              "repeated": true,
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "memory.root_parent: role=root <=> no parent_id and depth==0",
+        "memory.snapshot_hex: snapshot_ref 64-hex",
+        "memory.rewind_atomic: ok => all three counts present (>=0) and atomic==true; !ok => error and counts all 0",
+        "memory.cas: files have 64-hex sha256",
+        "memory.merge: source_head != target_node"
+      ]
+    },
+    {
+      "name": "msghub_reme",
+      "schema": "schemas/json/msghub_reme.schema.json",
+      "proto": "schemas/proto/msghub_reme.proto",
+      "doc": "MsgHub envelopes, ReME records, compiled 0-token skills, actor identity, durable interrupt/resume.",
+      "enums": {
+        "RemeScope": {
+          "kind": "string",
+          "values": [
+            [
+              "personal",
+              1
+            ],
+            [
+              "department",
+              2
+            ],
+            [
+              "enterprise",
+              3
+            ]
+          ],
+          "default": "personal"
+        }
+      },
+      "types": {
+        "RemeRecord": {
+          "doc": "Resource Memory Entry.",
+          "fields": [
+            {
+              "name": "record_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "scope",
+              "type": "RemeScope",
+              "required": true
+            },
+            {
+              "name": "content",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "confidence",
+              "type": "double",
+              "required": true,
+              "doc": "0..1."
+            },
+            {
+              "name": "dirty",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "expires_at",
+              "type": "string",
+              "required": false,
+              "doc": "RFC 3339 date-time."
+            },
+            {
+              "name": "source_files",
+              "type": "string",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty."
+            },
+            {
+              "name": "owner_actor",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "tags",
+              "type": "string",
+              "repeated": true,
+              "required": false
+            },
+            {
+              "name": "updated_at_ms",
+              "type": "uint64",
+              "required": false
+            }
+          ]
+        },
+        "CompiledSkill": {
+          "doc": "Deterministic 0-token trajectory macro.",
+          "fields": [
+            {
+              "name": "skill_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "steps",
+              "type": "SkillStep",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty."
+            },
+            {
+              "name": "micro_verify",
+              "type": "MicroVerify",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty; after_step references a step id."
+            },
+            {
+              "name": "fallback_node",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "token_cost",
+              "type": "uint32",
+              "required": true,
+              "doc": "Must be 0."
+            },
+            {
+              "name": "source_record_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "version",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "deterministic",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "SkillStep": {
+          "doc": "One macro step.",
+          "fields": [
+            {
+              "name": "step_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "tool",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "input",
+              "type": "object",
+              "required": true
+            },
+            {
+              "name": "verify",
+              "type": "object",
+              "required": false
+            },
+            {
+              "name": "on_fail",
+              "type": "string",
+              "required": false,
+              "enum": [
+                "abort",
+                "fallback",
+                "retry",
+                "ask_user"
+              ]
+            }
+          ]
+        },
+        "MicroVerify": {
+          "doc": "Micro verification after a step.",
+          "fields": [
+            {
+              "name": "after_step",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "rule",
+              "type": "object",
+              "required": true
+            },
+            {
+              "name": "budget_ms",
+              "type": "uint32",
+              "required": false
+            }
+          ]
+        },
+        "ActorIdentity": {
+          "doc": "Authenticated actor.",
+          "fields": [
+            {
+              "name": "actor_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "human",
+                "agent",
+                "service"
+              ]
+            },
+            {
+              "name": "display_name",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "department_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "roles",
+              "type": "string",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty."
+            },
+            {
+              "name": "tenant_id",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "email",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "MsgHubEnvelope": {
+          "doc": "Cross-department routed message.",
+          "fields": [
+            {
+              "name": "message_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "correlation_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "from_actor",
+              "type": "ActorIdentity",
+              "required": true
+            },
+            {
+              "name": "to_actor",
+              "type": "ActorIdentity",
+              "required": true
+            },
+            {
+              "name": "rbac_scope",
+              "type": "RemeScope",
+              "repeated": true,
+              "required": true,
+              "doc": "Non-empty unique."
+            },
+            {
+              "name": "kind",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "request",
+                "reply",
+                "event",
+                "interrupt",
+                "resume",
+                "broadcast"
+              ]
+            },
+            {
+              "name": "payload",
+              "type": "object",
+              "required": true
+            },
+            {
+              "name": "ttl_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "sent_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "reply_to",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "InterruptRequest": {
+          "doc": "Durable interrupt request.",
+          "fields": [
+            {
+              "name": "interrupt_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "checkpoint",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "cp1_thinking_soft_cancel",
+                "cp2_tool_wave_skip",
+                "cp3_pre_finish",
+                "tool_boundary",
+                "turn_boundary"
+              ]
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "requested_by",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "durable",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "deadline_ms",
+              "type": "uint32",
+              "required": false
+            },
+            {
+              "name": "snapshot_ref",
+              "type": "Sha256Hex",
+              "required": false
+            }
+          ]
+        },
+        "InterruptResume": {
+          "doc": "Resume from persisted checkpoint.",
+          "fields": [
+            {
+              "name": "interrupt_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "turn_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "checkpoint",
+              "type": "string",
+              "required": true,
+              "enum": [
+                "cp1_thinking_soft_cancel",
+                "cp2_tool_wave_skip",
+                "cp3_pre_finish",
+                "tool_boundary",
+                "turn_boundary"
+              ]
+            },
+            {
+              "name": "state_persisted",
+              "type": "bool",
+              "required": true
+            },
+            {
+              "name": "resumed_by",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "snapshot_ref",
+              "type": "Sha256Hex",
+              "required": false
+            },
+            {
+              "name": "suspended_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "resumed_at_ms",
+              "type": "uint64",
+              "required": false
+            },
+            {
+              "name": "inject_text",
+              "type": "string",
+              "required": false
+            }
+          ]
+        }
+      },
+      "rules": [
+        "msghub.confidence: 0 <= confidence <= 1",
+        "msghub.expires_at: RFC 3339 date-time when present",
+        "msghub.source_files: non-empty",
+        "msghub.skill_zero_token: token_cost == 0, steps non-empty, micro_verify non-empty and after_step \u2208 step ids, deterministic != false",
+        "msghub.envelope: correlation_id non-empty, from_actor != to_actor, rbac_scope non-empty, kind=reply => reply_to",
+        "msghub.interrupt: durable => snapshot_ref required; resume.state_persisted must be true and resumed_at_ms >= suspended_at_ms"
+      ]
+    }
+  ]
+}

@@ -26,7 +26,7 @@ bzip2 = "0.6"
 # zip 2 的 deflate 特性还会编译 zopfli，更新器用不到。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 regex = "1"
-lyon-contracts = { path = "../apex-shared/lyon-contracts/rust" }
+lyon-contracts = { path = "apex-shared/lyon-contracts/rust" }
 lyon-protocol = { path = "crates/lyon-protocol" }
 lyon-ai = { path = "crates/lyon-ai" }
 lyon-sandbox = { path = "crates/lyon-sandbox" }

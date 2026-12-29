@@ -1,0 +1,11 @@
+{
+  "contract": "steering",
+  "type": "SteeringItem",
+  "payload": {
+    "id": 99,
+    "priority": 4,
+    "source": "terminal",
+    "seq": 1
+  },
+  "expected_error": "deserialize"
+}

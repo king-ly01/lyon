@@ -1,0 +1,13 @@
+{
+  "contract": "msghub_reme",
+  "expected_error": "msghub_resume_state",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "interrupt_id": "int_1",
+    "resumed_by": "actor_qa",
+    "session_id": "ses_1",
+    "state_persisted": false,
+    "turn_id": "turn_6f3a"
+  },
+  "type": "InterruptResume"
+}

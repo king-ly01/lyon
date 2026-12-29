@@ -22,7 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 fn golden_root() -> std::path::PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../apex-shared/lyon-contracts/golden");
+        .join("../../apex-shared/lyon-contracts/golden");
     assert!(dir.is_dir(), "missing shared golden dir: {}", dir.display());
     dir
 }

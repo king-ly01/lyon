@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_action_hotkey",
+  "payload": {
+    "primitive": "hotkey",
+    "stealth_tier": "S1_semantic"
+  },
+  "type": "ActionSpec"
+}

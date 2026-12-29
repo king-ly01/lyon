@@ -1,0 +1,17 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "action_id": "act_551",
+    "latency_ms": 42.5,
+    "micro_verify_ms": 11.25,
+    "ok": true,
+    "post_snapshot_id": "snap_1044",
+    "primitive": "click",
+    "ref_id": "@s1:e11",
+    "snapshot_id": "snap_1042",
+    "stale_ref": false,
+    "stealth_tier": "S1_semantic",
+    "verified": true
+  },
+  "type": "ActionReceipt"
+}

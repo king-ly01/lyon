@@ -1,0 +1,11 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "after_step": "s1",
+    "budget_ms": 250,
+    "rule": {
+      "kind": "node_exists"
+    }
+  },
+  "type": "MicroVerify"
+}

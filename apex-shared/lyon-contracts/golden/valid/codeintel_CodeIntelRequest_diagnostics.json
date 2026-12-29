@@ -1,0 +1,21 @@
+{
+  "contract": "codeintel",
+  "payload": {
+    "action": "diagnostics",
+    "diagnostics_budget_ms": 300,
+    "location": {
+      "range": {
+        "end": {
+          "character": 14,
+          "line": 42
+        },
+        "start": {
+          "character": 8,
+          "line": 42
+        }
+      },
+      "uri": "file:///home/linyang/proj/src/lib.rs"
+    }
+  },
+  "type": "CodeIntelRequest"
+}

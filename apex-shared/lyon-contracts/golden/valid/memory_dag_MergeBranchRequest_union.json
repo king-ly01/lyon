@@ -1,0 +1,11 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "expected_snapshot_ref": "cb1e255c630597f3b07fd4eae1761e0f4cf22d5df36d0d8830969fd4ad6fa218",
+    "source_branch_id": "b_alt",
+    "source_head": "n_zz99",
+    "strategy": "union",
+    "target_node": "n_ab12cd"
+  },
+  "type": "MergeBranchRequest"
+}

@@ -1,0 +1,20 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "allow_tools": [
+      "code_search",
+      "doc_lookup"
+    ],
+    "deny_tools": [
+      "shell_exec"
+    ],
+    "layer": "department",
+    "max_active_tools": 15,
+    "org_id": "lyon",
+    "rbac_roles": [
+      "engineer"
+    ],
+    "version": "2.1"
+  },
+  "type": "ProfileManifest"
+}

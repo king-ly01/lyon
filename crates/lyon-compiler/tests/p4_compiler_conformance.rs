@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
+        .join("../..")
         .join("apex-shared/lyon-contracts/golden")
 }
 
@@ -177,8 +177,8 @@ impl SelfHealHandler for MockLocalizedHealer {
 
 #[test]
 fn p4_compile_skill_zero_token_speedup_over_100x_and_localized_self_heal_hot_update() {
-    let dir = PathBuf::from(format!(
-        "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p4_compiler_{}",
+    let dir = std::env::temp_dir().join(format!(
+        "lyon_p4_compiler_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

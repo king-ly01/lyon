@@ -1,0 +1,15 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "barge_in_cancel_ms": 120,
+    "channel": "barge_in",
+    "fps_budget": 4,
+    "payload": {
+      "cancel": "turn_6f3a"
+    },
+    "seq": 12,
+    "session_id": "ses_1",
+    "ts_ms": 1767225600950
+  },
+  "type": "DuplexFrame"
+}

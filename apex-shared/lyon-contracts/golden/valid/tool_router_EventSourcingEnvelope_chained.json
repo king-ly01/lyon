@@ -1,0 +1,16 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "actor": "lyon",
+    "event_hash": "239cb67b21fd72742f39c9fa372492f7fef7459e260230b0a0ce9e6ac3e2e551",
+    "event_type": "steer_applied",
+    "payload": {
+      "item_id": 11
+    },
+    "prev_hash": "4ca086f5f4bda04e85f1e730c4e16a44e06bb48ad91a619c835165bf3ea80967",
+    "recorded_at_ms": 1767225600100,
+    "seq": 17,
+    "stream_id": "turn_6f3a"
+  },
+  "type": "EventSourcingEnvelope"
+}

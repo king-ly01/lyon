@@ -1,0 +1,11 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "priority": 4,
+    "session_id": "ses_1",
+    "source": "acp",
+    "text": "use cached",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "SteerCommand"
+}

@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "accessibility": true,
+    "backend": "at_spi",
+    "detail": "at-spi2 registered",
+    "input_monitoring": false,
+    "os": "linux",
+    "screen_recording": true
+  },
+  "type": "UiaAccessStatus"
+}

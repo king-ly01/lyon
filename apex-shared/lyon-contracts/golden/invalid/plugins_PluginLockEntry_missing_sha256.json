@@ -1,0 +1,13 @@
+{
+  "contract": "plugins",
+  "type": "PluginLockEntry",
+  "payload": {
+    "name": "lyon-demo",
+    "version": "1.0.0",
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "permissions": [
+      "fs_read"
+    ]
+  },
+  "expected_error": "deserialize"
+}

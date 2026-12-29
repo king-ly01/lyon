@@ -1,0 +1,25 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_zero_frame",
+  "payload": {
+    "ax_diff": [],
+    "dirty_rects": [
+      {
+        "h": 480,
+        "logical_h": 320,
+        "logical_w": 426.67,
+        "logical_x": 6.67,
+        "logical_y": 13.33,
+        "scale": 1.5,
+        "w": 640,
+        "x": 10,
+        "y": 20
+      }
+    ],
+    "prev_snapshot_id": "snap_1044",
+    "snapshot_id": "snap_1045",
+    "surface_id": "s1",
+    "zero_frame": true
+  },
+  "type": "DeltaFrame"
+}

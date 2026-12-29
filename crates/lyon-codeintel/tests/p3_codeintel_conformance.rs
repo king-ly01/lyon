@@ -18,13 +18,13 @@ use serde_json::{json, Value};
 fn golden_dir() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest
-        .join("../../..")
+        .join("../..")
         .join("apex-shared/lyon-contracts/golden")
 }
 
 fn test_root(tag: &str) -> PathBuf {
-    let dir = PathBuf::from(format!(
-        "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p3_codeintel_{}_{}",
+    let dir = std::env::temp_dir().join(format!(
+        "lyon_p3_codeintel_{}_{}",
         tag,
         std::process::id()
     ));

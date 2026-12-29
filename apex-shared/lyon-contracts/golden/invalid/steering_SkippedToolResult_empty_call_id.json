@@ -1,0 +1,9 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_skipped_pairing",
+  "payload": {
+    "content": "[skipped] no id",
+    "tool_call_id": ""
+  },
+  "type": "SkippedToolResult"
+}

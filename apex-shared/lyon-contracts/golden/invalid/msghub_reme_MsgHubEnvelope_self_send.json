@@ -1,0 +1,38 @@
+{
+  "contract": "msghub_reme",
+  "expected_error": "msghub_envelope_self_send",
+  "payload": {
+    "correlation_id": "corr_9",
+    "from_actor": {
+      "actor_id": "actor_qa",
+      "department_id": "dept_qa",
+      "display_name": "QA Engineer",
+      "email": "qa@lyon.local",
+      "kind": "human",
+      "roles": [
+        "engineer",
+        "reviewer"
+      ],
+      "tenant_id": "lyon"
+    },
+    "kind": "event",
+    "message_id": "msg_3",
+    "payload": {},
+    "rbac_scope": [
+      "department"
+    ],
+    "to_actor": {
+      "actor_id": "actor_qa",
+      "department_id": "dept_qa",
+      "display_name": "QA Engineer",
+      "email": "qa@lyon.local",
+      "kind": "human",
+      "roles": [
+        "engineer",
+        "reviewer"
+      ],
+      "tenant_id": "lyon"
+    }
+  },
+  "type": "MsgHubEnvelope"
+}

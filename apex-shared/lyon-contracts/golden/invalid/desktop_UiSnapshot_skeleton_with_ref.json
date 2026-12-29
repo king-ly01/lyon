@@ -1,0 +1,34 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_skeleton_ref",
+  "payload": {
+    "captured_at_ms": 1767225600600,
+    "mode": "skeleton",
+    "ref_id": "@s1:e11",
+    "root": {
+      "children": [
+        {
+          "actions": [
+            "invoke"
+          ],
+          "enabled": true,
+          "name": "Save",
+          "ref_id": "@s1:e11",
+          "role": "button"
+        },
+        {
+          "name": "Body",
+          "ref_id": "@s1:e12",
+          "role": "edit",
+          "value": "hello"
+        }
+      ],
+      "name": "Notes",
+      "ref_id": "@s1:e10",
+      "role": "window"
+    },
+    "snapshot_id": "snap_1043",
+    "surface_id": "s1"
+  },
+  "type": "UiSnapshot"
+}

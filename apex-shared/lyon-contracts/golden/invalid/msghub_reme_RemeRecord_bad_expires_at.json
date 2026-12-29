@@ -1,0 +1,16 @@
+{
+  "contract": "msghub_reme",
+  "expected_error": "msghub_expires_at",
+  "payload": {
+    "confidence": 0.5,
+    "content": "x",
+    "dirty": false,
+    "expires_at": "2026-13-40 25:00:00",
+    "record_id": "reme_1",
+    "scope": "department",
+    "source_files": [
+      "src/lib.rs"
+    ]
+  },
+  "type": "RemeRecord"
+}

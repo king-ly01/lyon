@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "virtual_scroll_find",
+    "ref_id": "@s1:e12",
+    "stealth_tier": "S1_semantic",
+    "text": "Invoice 42"
+  },
+  "type": "ActionSpec"
+}

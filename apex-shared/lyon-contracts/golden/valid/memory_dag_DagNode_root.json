@@ -1,0 +1,14 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "branch_id": "b_main",
+    "content": "session start",
+    "created_at_ms": 1767225600000,
+    "depth": 0,
+    "node_id": "n_root01",
+    "role": "root",
+    "snapshot_ref": "947c6182d7ddd25461e8d808db02827cf91a9458908fd791902e478a2458af97",
+    "token_count": 12
+  },
+  "type": "DagNode"
+}

@@ -19,13 +19,13 @@ use serde_json::{json, Value};
 
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
+        .join("../..")
         .join("apex-shared/lyon-contracts/golden")
 }
 
 fn test_dir(tag: &str) -> PathBuf {
-    let dir = PathBuf::from(format!(
-        "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p4_mem_{}_{}",
+    let dir = std::env::temp_dir().join(format!(
+        "lyon_p4_mem_{}_{}",
         tag,
         std::process::id()
     ));

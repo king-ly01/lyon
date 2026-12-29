@@ -1,0 +1,12 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "cluster": "desktop",
+    "cost_ms": 180,
+    "description": "click a UI node",
+    "name": "desktop_click",
+    "requires_approval": false,
+    "risk": "reversible_ui"
+  },
+  "type": "ToolDescriptor"
+}

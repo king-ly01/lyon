@@ -1,0 +1,13 @@
+{
+  "contract": "acp_jsonrpc",
+  "payload": {
+    "data": {
+      "delta": "x"
+    },
+    "event": "turn_delta",
+    "seq": 42,
+    "stream_id": "str_77",
+    "ts_ms": 1767225600123
+  },
+  "type": "StreamEvent"
+}

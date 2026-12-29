@@ -1,0 +1,16 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "git_commit": "27fe3d4b83b63f1064f599b30dd83e9e0041ea87",
+    "name": "lyon-code-graph",
+    "permissions": [
+      "fs_read",
+      "net"
+    ],
+    "runtime": "jsonrpc_stdio",
+    "sha256": "d888b851ed5da7d596b583aa2f99bc6ded0d486de9c9f2bca18e28b87da67d20",
+    "source_url": "https://git.lyon.local/plugins/code-graph",
+    "version": "1.4.2"
+  },
+  "type": "PluginLockEntry"
+}

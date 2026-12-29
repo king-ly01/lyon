@@ -6,7 +6,7 @@ publish = false
 description = "Lyon Personal Phase 5: M6 desktop-duplex Voice & Meeting mode and lightweight zero-idle-overhead Local Routines"
 
 [dependencies]
-lyon-contracts = { path = "../../../apex-shared/lyon-contracts/rust" }
+lyon-contracts = { path = "../../apex-shared/lyon-contracts/rust" }
 lyon-codeintel = { path = "../lyon-codeintel" }
 lyon-desktop-client = { path = "../lyon-desktop-client" }
 lyon-memory = { path = "../lyon-memory" }

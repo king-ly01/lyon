@@ -1,0 +1,12 @@
+{
+  "contract": "memory_dag",
+  "expected_error": "memory_rewind_error",
+  "payload": {
+    "files_restored": 0,
+    "messages_rewound": 0,
+    "ok": false,
+    "target_node": "n_ab12cd",
+    "tasks_rewound": 0
+  },
+  "type": "RewindReceipt"
+}

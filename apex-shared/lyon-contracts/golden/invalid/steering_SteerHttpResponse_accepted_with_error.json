@@ -1,0 +1,10 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_http_error",
+  "payload": {
+    "accepted": true,
+    "error": "boom",
+    "status": 200
+  },
+  "type": "SteerHttpResponse"
+}

@@ -1,0 +1,113 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_queue_capacity",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "delivered": [
+      {
+        "id": 1,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 2,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 3,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 4,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 5,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 6,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 7,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 8,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 9,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 10,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 11,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 12,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 13,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 14,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 15,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 16,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 17,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      }
+    ],
+    "turn_id": "turn_6f3a"
+  },
+  "type": "SteeredEvent"
+}

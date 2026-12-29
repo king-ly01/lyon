@@ -1,0 +1,9 @@
+{
+  "contract": "acp_jsonrpc",
+  "expected_error": "acp_response_exclusive",
+  "payload": {
+    "id": "req-1",
+    "jsonrpc": "2.0"
+  },
+  "type": "Response"
+}

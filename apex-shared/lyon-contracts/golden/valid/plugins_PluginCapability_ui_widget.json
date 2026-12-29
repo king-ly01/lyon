@@ -1,0 +1,9 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "hook_priority": 200,
+    "kind": "register_ui_widget",
+    "widget_id": "steer-timeline"
+  },
+  "type": "PluginCapability"
+}

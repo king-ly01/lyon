@@ -1,0 +1,35 @@
+{
+  "contract": "plugins",
+  "payload": {
+    "capabilities": [
+      {
+        "hook_priority": 10,
+        "kind": "on_before_tool"
+      },
+      {
+        "hook_priority": 10,
+        "kind": "on_after_tool"
+      },
+      {
+        "hook_priority": 20,
+        "kind": "on_steer"
+      },
+      {
+        "hook_priority": 30,
+        "kind": "on_compact"
+      },
+      {
+        "kind": "register_ui_widget",
+        "widget_id": "meeting-panel"
+      }
+    ],
+    "name": "meeting-bridge",
+    "permissions": [
+      "ui",
+      "net"
+    ],
+    "runtime": "wasm",
+    "version": "0.9.0"
+  },
+  "type": "PluginManifest"
+}

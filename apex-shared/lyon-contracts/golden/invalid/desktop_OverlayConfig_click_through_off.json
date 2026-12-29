@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_overlay_capture",
+  "payload": {
+    "click_through": false,
+    "exclude_from_capture": true,
+    "overlay_id": "ov_1"
+  },
+  "type": "OverlayConfig"
+}

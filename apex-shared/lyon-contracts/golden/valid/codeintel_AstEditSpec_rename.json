@@ -1,0 +1,19 @@
+{
+  "contract": "codeintel",
+  "payload": {
+    "new_name": "sum_all",
+    "op": "rename",
+    "range": {
+      "end": {
+        "character": 14,
+        "line": 42
+      },
+      "start": {
+        "character": 8,
+        "line": 42
+      }
+    },
+    "uri": "file:///home/linyang/proj/src/lib.rs"
+  },
+  "type": "AstEditSpec"
+}

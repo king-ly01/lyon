@@ -1,0 +1,14 @@
+{
+  "contract": "plugins",
+  "expected_error": "plugins_sha256_hex",
+  "payload": {
+    "git_commit": "2e7d2c03a9507ae265ecf5b5356885a53393a202",
+    "name": "lyon-code-graph",
+    "permissions": [
+      "fs_read"
+    ],
+    "sha256": "D888B851ED5DA7D596B583AA2F99BC6DED0D486DE9C9F2BCA18E28B87DA67D20",
+    "version": "1.4.2"
+  },
+  "type": "PluginLockEntry"
+}

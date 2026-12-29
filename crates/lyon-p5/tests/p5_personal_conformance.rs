@@ -25,7 +25,7 @@ fn test_dir(name: &str) -> PathBuf {
 
 fn golden_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../apex-shared/lyon-contracts/golden")
+        .join("../../apex-shared/lyon-contracts/golden")
 }
 
 #[test]

@@ -1263,8 +1263,8 @@ mod r3_hardening_tests {
 
     #[test]
     fn peercred_positive_ownership_only_arms_for_matching_pid() {
-        let dir = PathBuf::from(format!(
-            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p2_r3_peercred_{}",
+        let dir = std::env::temp_dir().join(format!(
+            "lyon_p2_r3_peercred_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1290,8 +1290,8 @@ mod r3_hardening_tests {
 
     #[tokio::test]
     async fn failed_unlink_retains_owned_socket_and_blocks_reconnect_until_retry_succeeds() {
-        let dir = PathBuf::from(format!(
-            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p2_r3_retry_{}",
+        let dir = std::env::temp_dir().join(format!(
+            "lyon_p2_r3_retry_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1360,7 +1360,7 @@ mod r3_hardening_tests {
     #[tokio::test]
     async fn armed_pgid_blocks_reconnect_and_respawn() {
         let mut cfg = DesktopClientConfig::default();
-        cfg.socket_path = PathBuf::from("/home/linyang/lyon-local/run/.test_xdg_apex_rs/nonexistent_r3.sock");
+        cfg.socket_path = std::env::temp_dir().join("lyon_p2_nonexistent_r3.sock");
         cfg.auto_spawn = false;
         let client = ManagedDesktopClient::new(cfg);
         client.pgid.store(999_999, Ordering::Release);
@@ -1374,8 +1374,8 @@ mod r3_hardening_tests {
 
     #[tokio::test]
     async fn foreign_socket_replacement_returns_error_and_keeps_fail_closed_state() {
-        let dir = PathBuf::from(format!(
-            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p2_r4_foreign_{}",
+        let dir = std::env::temp_dir().join(format!(
+            "lyon_p2_r4_foreign_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

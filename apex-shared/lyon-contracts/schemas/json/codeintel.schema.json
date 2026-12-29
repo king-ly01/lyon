@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/codeintel.schema.json",
+  "title": "Lyon Contracts v2 - Code Intelligence (LSP / RepoMap / AST edit)",
+  "description": "Code intelligence contract shared by the Rust and Go runtimes: LSP positions/ranges/locations/diagnostics, symbol info, post-edit actions (budget <= 300 ms), repo map with tail injection to preserve KV-cache prefix, and AST edit specs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "codeintel"
+    },
+    "type": {
+      "enum": [
+        "CodeIntelAction",
+        "LspPosition",
+        "LspRange",
+        "LspLocation",
+        "LspDiagnostic",
+        "SymbolInfo",
+        "CodeIntelRequest",
+        "CodeIntelResponse",
+        "RepoMapRequest",
+        "RepoMapResponse",
+        "AstEditSpec"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "CodeIntelAction"
+        },
+        "payload": {
+          "$ref": "#/$defs/CodeIntelAction"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LspPosition"
+        },
+        "payload": {
+          "$ref": "#/$defs/LspPosition"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LspRange"
+        },
+        "payload": {
+          "$ref": "#/$defs/LspRange"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LspLocation"
+        },
+        "payload": {
+          "$ref": "#/$defs/LspLocation"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LspDiagnostic"
+        },
+        "payload": {
+          "$ref": "#/$defs/LspDiagnostic"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "SymbolInfo"
+        },
+        "payload": {
+          "$ref": "#/$defs/SymbolInfo"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "CodeIntelRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/CodeIntelRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "CodeIntelResponse"
+        },
+        "payload": {
+          "$ref": "#/$defs/CodeIntelResponse"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RepoMapRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/RepoMapRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RepoMapResponse"
+        },
+        "payload": {
+          "$ref": "#/$defs/RepoMapResponse"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "AstEditSpec"
+        },
+        "payload": {
+          "$ref": "#/$defs/AstEditSpec"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Uri": {
+      "type": "string",
+      "pattern": "^file://"
+    },
+    "LspPosition": {
+      "title": "LspPosition",
+      "description": "Zero-based UTF-16 line/character position (LSP).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line",
+        "character"
+      ],
+      "properties": {
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "character": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "LspRange": {
+      "title": "LspRange",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end"
+      ],
+      "properties": {
+        "start": {
+          "$ref": "#/$defs/LspPosition"
+        },
+        "end": {
+          "$ref": "#/$defs/LspPosition"
+        }
+      }
+    },
+    "LspLocation": {
+      "title": "LspLocation",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "uri",
+        "range"
+      ],
+      "properties": {
+        "uri": {
+          "$ref": "#/$defs/Uri"
+        },
+        "range": {
+          "$ref": "#/$defs/LspRange"
+        }
+      }
+    },
+    "LspDiagnostic": {
+      "title": "LspDiagnostic",
+      "description": "LSP diagnostic with severity (1=Error 2=Warning 3=Information 4=Hint), code and human message.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "range",
+        "severity",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "range": {
+          "$ref": "#/$defs/LspRange"
+        },
+        "severity": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        "code": {
+          "type": [
+            "integer",
+            "string"
+          ]
+        },
+        "code_description_href": {
+          "$ref": "#/$defs/Uri"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string"
+        },
+        "uri": {
+          "$ref": "#/$defs/Uri"
+        }
+      }
+    },
+    "SymbolKind": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 26
+    },
+    "SymbolInfo": {
+      "title": "SymbolInfo",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "location"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "$ref": "#/$defs/SymbolKind"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/LspLocation"
+        },
+        "container_name": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        }
+      }
+    },
+    "CodeIntelAction": {
+      "title": "CodeIntelAction",
+      "type": "string",
+      "enum": [
+        "definition",
+        "references",
+        "symbols",
+        "hover",
+        "diagnostics"
+      ]
+    },
+    "CodeIntelRequest": {
+      "title": "CodeIntelRequest",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "location"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/CodeIntelAction"
+        },
+        "location": {
+          "$ref": "#/$defs/LspLocation"
+        },
+        "query": {
+          "type": "string"
+        },
+        "include_declarations": {
+          "type": "boolean"
+        },
+        "diagnostics_budget_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        }
+      }
+    },
+    "CodeIntelResponse": {
+      "title": "CodeIntelResponse",
+      "description": "Result envelope. Post-edit diagnostics MUST return within diagnostics_budget_ms <= 300 (the interception window before the model sees the next tool result).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "ok",
+        "elapsed_ms",
+        "diagnostics_budget_ms"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/CodeIntelAction"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "elapsed_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "diagnostics_budget_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LspLocation"
+          }
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SymbolInfo"
+          }
+        },
+        "hover_markdown": {
+          "type": "string"
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LspDiagnostic"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "RepoMapRequest": {
+      "title": "RepoMapRequest",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root_uri",
+        "token_budget"
+      ],
+      "properties": {
+        "root_uri": {
+          "$ref": "#/$defs/Uri"
+        },
+        "token_budget": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "focus_uris": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Uri"
+          }
+        },
+        "exclude_globs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RepoMapResponse": {
+      "title": "RepoMapResponse",
+      "description": "Repository map for context injection. `injection_position` MUST be `tail`: injecting at the head or middle invalidates the KV-cache prefix and forces a full prompt re-encode.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "map_text",
+        "token_count",
+        "token_budget",
+        "injection_position"
+      ],
+      "properties": {
+        "map_text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "token_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "token_budget": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "injection_position": {
+          "const": "tail"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "kv_cache_prefix_preserved": {
+          "type": "boolean"
+        }
+      }
+    },
+    "AstEditSpec": {
+      "title": "AstEditSpec",
+      "description": "Syntax-tree edit: replace/remove/insert/rename at a node range with a specificity scope.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "uri",
+        "op",
+        "range"
+      ],
+      "properties": {
+        "uri": {
+          "$ref": "#/$defs/Uri"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "replace",
+            "remove",
+            "insert_before",
+            "insert_after",
+            "rename"
+          ]
+        },
+        "range": {
+          "$ref": "#/$defs/LspRange"
+        },
+        "new_text": {
+          "type": "string"
+        },
+        "new_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "node_kind": {
+          "type": "string"
+        },
+        "expected_text": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

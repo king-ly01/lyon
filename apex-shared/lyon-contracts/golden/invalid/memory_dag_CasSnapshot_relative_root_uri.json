@@ -1,0 +1,10 @@
+{
+  "contract": "memory_dag",
+  "expected_error": "memory_root_uri",
+  "payload": {
+    "files": [],
+    "root_uri": "/home/linyang/proj",
+    "snapshot_ref": "947c6182d7ddd25461e8d808db02827cf91a9458908fd791902e478a2458af97"
+  },
+  "type": "CasSnapshot"
+}

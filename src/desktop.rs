@@ -743,10 +743,6 @@ fn allow_legacy_subprocess_fallback() -> bool {
 }
 
 fn desktopd_ipc_config() -> Option<lyon_desktop_client::DesktopClientConfig> {
-    #[cfg(test)]
-    if std::env::var_os("LYON_TEST_DISABLE_DESKTOPD").is_some() {
-        return None;
-    }
     if let Ok(sock) = std::env::var("LYON_DESKTOPD_SOCKET") {
         let trimmed = sock.trim();
         if !trimmed.is_empty() {
@@ -760,10 +756,6 @@ fn desktopd_ipc_config() -> Option<lyon_desktop_client::DesktopClientConfig> {
             return Some(cfg);
         }
     }
-    let default_sock = lyon_desktop_client::default_ipc_path();
-    if default_sock.exists() {
-        return Some(lyon_desktop_client::DesktopClientConfig::connect_only(default_sock));
-    }
     if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
         if !bin.trim().is_empty() {
             let mut cfg = lyon_desktop_client::DesktopClientConfig::default();
@@ -771,8 +763,16 @@ fn desktopd_ipc_config() -> Option<lyon_desktop_client::DesktopClientConfig> {
             return Some(cfg);
         }
     }
-    if lyon_desktop_client::resolve_desktopd_binary(None).is_ok() {
-        return Some(lyon_desktop_client::DesktopClientConfig::default());
+    // Never auto-attach unit tests to an ambient developer lyon-desktopd daemon or ~/.local/bin binary.
+    #[cfg(not(test))]
+    {
+        let default_sock = lyon_desktop_client::default_ipc_path();
+        if default_sock.exists() {
+            return Some(lyon_desktop_client::DesktopClientConfig::connect_only(default_sock));
+        }
+        if lyon_desktop_client::resolve_desktopd_binary(None).is_ok() {
+            return Some(lyon_desktop_client::DesktopClientConfig::default());
+        }
     }
     None
 }
@@ -2889,7 +2889,6 @@ esac
             std::env::remove_var("WAYLAND_DISPLAY");
             std::env::remove_var("XDG_SESSION_TYPE");
             std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
-            std::env::set_var("LYON_TEST_DISABLE_DESKTOPD", "1");
             std::env::set_var("FAKE_SHOT_MODE", "fail");
         }
 
@@ -2982,15 +2981,10 @@ esac
                     .as_nanos()
             ));
             std::fs::create_dir_all(&root).unwrap();
-            let mut previous: Vec<(&'static str, Option<std::ffi::OsString>)> = names
+            let previous = names
                 .iter()
                 .map(|name| (*name, std::env::var_os(name)))
                 .collect();
-            if !names.contains(&"LYON_DESKTOPD_SOCKET") {
-                previous.push(("LYON_TEST_DISABLE_DESKTOPD", std::env::var_os("LYON_TEST_DISABLE_DESKTOPD")));
-                // SAFETY: isolated child test process; restored in Drop.
-                unsafe { std::env::set_var("LYON_TEST_DISABLE_DESKTOPD", "1"); }
-            }
             Self { previous, root }
         }
         fn set(&self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
@@ -3740,13 +3734,22 @@ esac
         if crate::run_env_fixture_in_child() {
             return;
         }
-        let desktopd_bin = [
-            PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd"),
-            PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/debug/lyon-desktopd"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-        .expect("compiled lyon-desktopd binary required for P2 desktop.rs test");
+        let Some(desktopd_bin) = std::env::var_os("LYON_DESKTOPD_BIN")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                [
+                    PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd"),
+                    PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/debug/lyon-desktopd"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            })
+            .or_else(|| lyon_desktop_client::resolve_desktopd_binary(None).ok())
+        else {
+            eprintln!("SKIP p2_src_desktop_routes_observe_windows_and_actions_over_live_desktopd_uds: lyon-desktopd binary not installed");
+            return;
+        };
 
         let env = EnvReset::new(
             "p2-desktopd-uds",

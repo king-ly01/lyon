@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_duplex_barge",
+  "payload": {
+    "barge_in_cancel_ms": 5000,
+    "channel": "barge_in",
+    "fps_budget": 2,
+    "seq": 13,
+    "session_id": "ses_1"
+  },
+  "type": "DuplexFrame"
+}

@@ -1,0 +1,23 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_priority_ordering",
+  "payload": {
+    "checkpoint": "cp2_tool_wave_skip",
+    "delivered": [
+      {
+        "id": 1,
+        "priority": 1,
+        "source": "terminal",
+        "text": "steer"
+      },
+      {
+        "id": 2,
+        "priority": 4,
+        "source": "terminal",
+        "text": "steer"
+      }
+    ],
+    "turn_id": "turn_6f3a"
+  },
+  "type": "SteeredEvent"
+}

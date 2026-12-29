@@ -1,0 +1,13 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "action_id": "act_551",
+    "blocked": false,
+    "intent_provenance": "user_direct",
+    "risk": "reversible_ui",
+    "source_excerpt": "click Save",
+    "untrusted_envelope": true,
+    "user_confirmed": false
+  },
+  "type": "PromptInjectionGuard"
+}

@@ -312,8 +312,8 @@ mod tests {
 
     #[tokio::test]
     async fn p3_tools_wiring_edit_file_post_diagnostics_ast_edit_and_repomap() {
-        let ws = PathBuf::from(format!(
-            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p3_bin_tools_{}",
+        let ws = std::env::temp_dir().join(format!(
+            "lyon_p3_bin_tools_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&ws);

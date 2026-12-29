@@ -1,0 +1,39 @@
+{
+  "contract": "msghub_reme",
+  "payload": {
+    "correlation_id": "corr_9",
+    "from_actor": {
+      "actor_id": "actor_qa",
+      "department_id": "dept_qa",
+      "display_name": "QA Engineer",
+      "email": "qa@lyon.local",
+      "kind": "human",
+      "roles": [
+        "engineer",
+        "reviewer"
+      ],
+      "tenant_id": "lyon"
+    },
+    "kind": "request",
+    "message_id": "msg_1",
+    "payload": {
+      "task": "run tests"
+    },
+    "rbac_scope": [
+      "department"
+    ],
+    "sent_at_ms": 1767225604000,
+    "to_actor": {
+      "actor_id": "actor_agent",
+      "department_id": "dept_eng",
+      "display_name": "Lyon Agent",
+      "kind": "agent",
+      "roles": [
+        "agent"
+      ],
+      "tenant_id": "lyon"
+    },
+    "ttl_ms": 30000
+  },
+  "type": "MsgHubEnvelope"
+}

@@ -1,0 +1,10 @@
+{
+  "contract": "steering",
+  "expected_error": "steering_user_message_stripped",
+  "payload": {
+    "lyon_steering": false,
+    "stripped_before_model": true,
+    "text": "leaks into model"
+  },
+  "type": "SteeringUserMessage"
+}

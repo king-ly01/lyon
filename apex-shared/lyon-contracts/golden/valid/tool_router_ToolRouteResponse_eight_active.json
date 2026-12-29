@@ -1,0 +1,31 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "active_tools": [
+      "code_search",
+      "code_diagnostics",
+      "code_symbols",
+      "doc_lookup",
+      "desktop_click",
+      "desktop_snapshot",
+      "memory_recall",
+      "msg_send"
+    ],
+    "clusters": [
+      "codeintel",
+      "system_docs",
+      "desktop",
+      "memory_timetravel"
+    ],
+    "denied_tools": [
+      "shell_exec"
+    ],
+    "layers_applied": [
+      "enterprise",
+      "role_rbac"
+    ],
+    "route_reason": "codeintel wins the intent",
+    "turn_id": "turn_6f3a"
+  },
+  "type": "ToolRouteResponse"
+}

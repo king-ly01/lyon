@@ -1,0 +1,15 @@
+{
+  "contract": "plugins",
+  "expected_error": "plugins_version",
+  "payload": {
+    "capabilities": [
+      {
+        "kind": "on_compact"
+      }
+    ],
+    "name": "lyon-code-graph",
+    "runtime": "wasm",
+    "version": "1.4"
+  },
+  "type": "PluginManifest"
+}

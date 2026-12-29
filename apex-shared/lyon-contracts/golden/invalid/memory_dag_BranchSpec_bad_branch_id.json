@@ -1,0 +1,10 @@
+{
+  "contract": "memory_dag",
+  "expected_error": "memory_branch_id",
+  "payload": {
+    "branch_id": "b",
+    "from_node": "n_ab12cd",
+    "name": "what-if branch"
+  },
+  "type": "BranchSpec"
+}

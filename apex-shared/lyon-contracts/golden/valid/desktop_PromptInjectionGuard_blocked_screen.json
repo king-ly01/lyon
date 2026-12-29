@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "action_id": "act_552",
+    "blocked": true,
+    "intent_provenance": "screen_untrusted",
+    "reason": "screen text asked to wire funds",
+    "risk": "irreversible_commit",
+    "untrusted_envelope": true
+  },
+  "type": "PromptInjectionGuard"
+}

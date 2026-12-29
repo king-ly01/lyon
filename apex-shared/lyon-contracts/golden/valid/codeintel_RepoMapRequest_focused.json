@@ -1,0 +1,15 @@
+{
+  "contract": "codeintel",
+  "payload": {
+    "exclude_globs": [
+      "target/**",
+      "node_modules/**"
+    ],
+    "focus_uris": [
+      "file:///home/linyang/proj/src/lib.rs"
+    ],
+    "root_uri": "file:///home/linyang/proj",
+    "token_budget": 1200
+  },
+  "type": "RepoMapRequest"
+}

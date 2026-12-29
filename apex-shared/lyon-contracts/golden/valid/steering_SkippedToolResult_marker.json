@@ -1,0 +1,10 @@
+{
+  "contract": "steering",
+  "payload": {
+    "content": "[skipped] superseded by user steer",
+    "name": "search_code",
+    "reason": "steer at cp2",
+    "tool_call_id": "call_9f2"
+  },
+  "type": "SkippedToolResult"
+}

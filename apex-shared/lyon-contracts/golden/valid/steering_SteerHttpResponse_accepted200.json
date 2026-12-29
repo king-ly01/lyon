@@ -1,0 +1,10 @@
+{
+  "contract": "steering",
+  "payload": {
+    "accepted": true,
+    "item_id": 11,
+    "queue_depth": 1,
+    "status": 200
+  },
+  "type": "SteerHttpResponse"
+}

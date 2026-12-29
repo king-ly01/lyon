@@ -1,0 +1,1050 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/desktop.schema.json",
+  "title": "Lyon Contracts v2 - lyon-desktopd (M1-M6)",
+  "description": "lyon-desktopd daemon contract. M1/M2 surface + UI tree snapshots (skeleton/drill) with stable RefIDs and delta frames; M3 stealth tiers, 12-probe action primitives, macros, verify rules and action receipts; M4 risk levels + prompt-injection guard + overlay + UIA access; M5 mTLS WSS/QUIC reverse relay; M6 realtime duplex adapter.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "desktop"
+    },
+    "type": {
+      "enum": [
+        "StealthTier",
+        "RiskLevel",
+        "IntentProvenance",
+        "Os",
+        "DuplexChannel",
+        "Rect",
+        "Point",
+        "SurfaceInfo",
+        "UiNode",
+        "UiSnapshot",
+        "DeltaFrame",
+        "AxDiffEntry",
+        "ActionSpec",
+        "MacroSpec",
+        "VerifyRule",
+        "ActionReceipt",
+        "PromptInjectionGuard",
+        "OverlayConfig",
+        "UiaAccessStatus",
+        "RelayFrame",
+        "DuplexFrame"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "StealthTier"
+        },
+        "payload": {
+          "$ref": "#/$defs/StealthTier"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RiskLevel"
+        },
+        "payload": {
+          "$ref": "#/$defs/RiskLevel"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "IntentProvenance"
+        },
+        "payload": {
+          "$ref": "#/$defs/IntentProvenance"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "Os"
+        },
+        "payload": {
+          "$ref": "#/$defs/Os"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "DuplexChannel"
+        },
+        "payload": {
+          "$ref": "#/$defs/DuplexChannel"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "Rect"
+        },
+        "payload": {
+          "$ref": "#/$defs/Rect"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "Point"
+        },
+        "payload": {
+          "$ref": "#/$defs/Point"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "SurfaceInfo"
+        },
+        "payload": {
+          "$ref": "#/$defs/SurfaceInfo"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "UiNode"
+        },
+        "payload": {
+          "$ref": "#/$defs/UiNode"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "UiSnapshot"
+        },
+        "payload": {
+          "$ref": "#/$defs/UiSnapshot"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "DeltaFrame"
+        },
+        "payload": {
+          "$ref": "#/$defs/DeltaFrame"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "AxDiffEntry"
+        },
+        "payload": {
+          "$ref": "#/$defs/AxDiffEntry"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ActionSpec"
+        },
+        "payload": {
+          "$ref": "#/$defs/ActionSpec"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "MacroSpec"
+        },
+        "payload": {
+          "$ref": "#/$defs/MacroSpec"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "VerifyRule"
+        },
+        "payload": {
+          "$ref": "#/$defs/VerifyRule"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ActionReceipt"
+        },
+        "payload": {
+          "$ref": "#/$defs/ActionReceipt"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "PromptInjectionGuard"
+        },
+        "payload": {
+          "$ref": "#/$defs/PromptInjectionGuard"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "OverlayConfig"
+        },
+        "payload": {
+          "$ref": "#/$defs/OverlayConfig"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "UiaAccessStatus"
+        },
+        "payload": {
+          "$ref": "#/$defs/UiaAccessStatus"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RelayFrame"
+        },
+        "payload": {
+          "$ref": "#/$defs/RelayFrame"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "DuplexFrame"
+        },
+        "payload": {
+          "$ref": "#/$defs/DuplexFrame"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "RefId": {
+      "description": "Stable element reference assigned per snapshot: '@s' + surface id + ':e' + element ordinal.",
+      "type": "string",
+      "pattern": "^@s[a-z0-9]+:e[0-9]+$"
+    },
+    "Os": {
+      "type": "string",
+      "enum": [
+        "linux",
+        "macos",
+        "windows"
+      ]
+    },
+    "Rect": {
+      "title": "Rect",
+      "description": "Rectangle in physical pixels plus logical (DPI-scaled) coordinates.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h",
+        "scale"
+      ],
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "h": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "scale": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "logical_x": {
+          "type": "number"
+        },
+        "logical_y": {
+          "type": "number"
+        },
+        "logical_w": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "logical_h": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "SurfaceInfo": {
+      "title": "SurfaceInfo",
+      "description": "A window, display or virtual desktop surface.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "surface_id",
+        "kind",
+        "title",
+        "pid",
+        "rect"
+      ],
+      "properties": {
+        "surface_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "window",
+            "display",
+            "virtual_desktop",
+            "overlay"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "app": {
+          "type": "string"
+        },
+        "bundle_id": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rect": {
+          "$ref": "#/$defs/Rect"
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "os": {
+          "$ref": "#/$defs/Os"
+        }
+      }
+    },
+    "UiNode": {
+      "title": "UiNode",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref_id",
+        "role",
+        "name"
+      ],
+      "properties": {
+        "ref_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "rect": {
+          "$ref": "#/$defs/Rect"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "UiSnapshot": {
+      "title": "UiSnapshot",
+      "description": "UI tree snapshot. mode=skeleton returns a shallow structural outline; mode=drill returns the full subtree rooted at ref_id (which MUST be present in the tree).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "surface_id",
+        "mode",
+        "captured_at_ms",
+        "root"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "surface_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "skeleton",
+            "drill"
+          ]
+        },
+        "ref_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "captured_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "root": {
+          "$ref": "#/$defs/UiNode"
+        },
+        "node_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stale": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DeltaFrame": {
+      "title": "DeltaFrame",
+      "description": "Frame-to-frame delta: dirty rects + accessibility-tree diff. `zero_frame` is true only when nothing changed (no dirty rects and empty diff).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "surface_id",
+        "prev_snapshot_id",
+        "snapshot_id",
+        "dirty_rects",
+        "ax_diff",
+        "zero_frame"
+      ],
+      "properties": {
+        "surface_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+$"
+        },
+        "prev_snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dirty_rects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rect"
+          }
+        },
+        "ax_diff": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AxDiffEntry"
+          }
+        },
+        "zero_frame": {
+          "type": "boolean"
+        },
+        "frame_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "StealthTier": {
+      "title": "StealthTier",
+      "description": "S1 semantic (AX/UIA reads), S2 virtual desktop (isolated offscreen session), S3 hardware input (physical-level HID injection).",
+      "type": "string",
+      "enum": [
+        "S1_semantic",
+        "S2_virtual_desktop",
+        "S3_hardware_input"
+      ]
+    },
+    "ActionPrimitive": {
+      "title": "ActionPrimitive",
+      "description": "The 12 desktop-probe primitives.",
+      "type": "string",
+      "enum": [
+        "invoke",
+        "set_value",
+        "toggle",
+        "click",
+        "hold",
+        "drag_path",
+        "hover_cascade",
+        "context_menu",
+        "virtual_scroll_find",
+        "native_file_dialog",
+        "watch_and_act",
+        "type_text",
+        "hotkey"
+      ]
+    },
+    "ActionSpec": {
+      "title": "ActionSpec",
+      "description": "One desktop action. ref_id (semantic targets) and/or point (pixel targets) identify the element; primitives needing coordinates (click/hold/drag_path/hover_cascade/context_menu/hotkey-free) require `point` when no ref_id resolves to a rect.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "primitive"
+      ],
+      "properties": {
+        "primitive": {
+          "$ref": "#/$defs/ActionPrimitive"
+        },
+        "ref_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "point": {
+          "$ref": "#/$defs/Point"
+        },
+        "text": {
+          "type": "string"
+        },
+        "value": {},
+        "hotkey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/Point"
+          }
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "watch": {
+          "type": "object",
+          "required": [
+            "until"
+          ],
+          "properties": {
+            "until": {
+              "type": "string",
+              "minLength": 1
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "then": {
+              "$ref": "#/$defs/ActionSpec"
+            }
+          }
+        },
+        "stealth_tier": {
+          "$ref": "#/$defs/StealthTier"
+        },
+        "surface_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+$"
+        }
+      }
+    },
+    "MacroSpec": {
+      "title": "MacroSpec",
+      "description": "Ordered list of actions with a verification rule; replays against a fresh snapshot before every step.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "macro_id",
+        "steps",
+        "verify"
+      ],
+      "properties": {
+        "macro_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ActionSpec"
+          }
+        },
+        "verify": {
+          "$ref": "#/$defs/VerifyRule"
+        },
+        "stealth_tier": {
+          "$ref": "#/$defs/StealthTier"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "VerifyRule": {
+      "title": "VerifyRule",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "node_exists",
+            "node_gone",
+            "value_equals",
+            "value_contains",
+            "rect_contains_point",
+            "window_title_contains",
+            "image_match",
+            "ax_event"
+          ]
+        },
+        "ref_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "expected": {},
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "retry_interval_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "ActionReceipt": {
+      "title": "ActionReceipt",
+      "description": "Outcome of a dispatched action. `stale_ref` is true when the targeted RefID no longer resolves (snapshot drifted).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action_id",
+        "primitive",
+        "stealth_tier",
+        "latency_ms",
+        "verified",
+        "micro_verify_ms",
+        "stale_ref",
+        "ok"
+      ],
+      "properties": {
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "primitive": {
+          "$ref": "#/$defs/ActionPrimitive"
+        },
+        "snapshot_id": {
+          "type": "string"
+        },
+        "ref_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "stale_ref": {
+          "type": "boolean"
+        },
+        "stealth_tier": {
+          "$ref": "#/$defs/StealthTier"
+        },
+        "latency_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "micro_verify_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "post_snapshot_id": {
+          "type": "string"
+        }
+      }
+    },
+    "RiskLevel": {
+      "title": "RiskLevel",
+      "type": "string",
+      "enum": [
+        "safe_read",
+        "reversible_ui",
+        "irreversible_commit"
+      ]
+    },
+    "IntentProvenance": {
+      "title": "IntentProvenance",
+      "type": "string",
+      "enum": [
+        "user_direct",
+        "screen_untrusted",
+        "doc_untrusted"
+      ]
+    },
+    "PromptInjectionGuard": {
+      "title": "PromptInjectionGuard",
+      "description": "Guard applied to every action derived from untrusted content. irreversible_commit actions whose intent came from screen_untrusted or doc_untrusted are blocked (blocked=true) unless a user_direct confirmation is attached.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "untrusted_envelope",
+        "intent_provenance",
+        "risk",
+        "blocked"
+      ],
+      "properties": {
+        "untrusted_envelope": {
+          "type": "boolean"
+        },
+        "intent_provenance": {
+          "$ref": "#/$defs/IntentProvenance"
+        },
+        "risk": {
+          "$ref": "#/$defs/RiskLevel"
+        },
+        "blocked": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "user_confirmed": {
+          "type": "boolean"
+        },
+        "action_id": {
+          "type": "string"
+        },
+        "source_excerpt": {
+          "type": "string"
+        }
+      }
+    },
+    "OverlayConfig": {
+      "title": "OverlayConfig",
+      "description": "On-screen overlay / watermark window settings. The overlay MUST be excluded from capture and never receive input (click-through).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "overlay_id",
+        "exclude_from_capture",
+        "click_through"
+      ],
+      "properties": {
+        "overlay_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exclude_from_capture": {
+          "type": "boolean"
+        },
+        "click_through": {
+          "type": "boolean"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "rect": {
+          "$ref": "#/$defs/Rect"
+        },
+        "virtual_desktop": {
+          "type": "boolean"
+        }
+      }
+    },
+    "UiaAccessStatus": {
+      "title": "UiaAccessStatus",
+      "description": "Accessibility (UIA/AT-SPI/AX) access state for the daemon.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "os",
+        "accessibility",
+        "screen_recording"
+      ],
+      "properties": {
+        "os": {
+          "$ref": "#/$defs/Os"
+        },
+        "accessibility": {
+          "type": "boolean"
+        },
+        "screen_recording": {
+          "type": "boolean"
+        },
+        "input_monitoring": {
+          "type": "boolean"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "uia",
+            "at_spi",
+            "ax",
+            "none"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "RelayFrame": {
+      "title": "RelayFrame",
+      "description": "M5 reverse tunnel frame. The desktop daemon dials OUT to the relay over mTLS WSS or QUIC; the relay never needs to reach the node. Each frame is scoped to node_id + tenant_id + lease_id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "tenant_id",
+        "lease_id",
+        "os",
+        "transport",
+        "seq",
+        "kind"
+      ],
+      "properties": {
+        "node_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tenant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "os": {
+          "$ref": "#/$defs/Os"
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "wss",
+            "quic"
+          ]
+        },
+        "mtls": {
+          "type": "boolean"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "hello",
+            "lease_request",
+            "lease_grant",
+            "frame_delta",
+            "action",
+            "receipt",
+            "ping",
+            "pong",
+            "close"
+          ]
+        },
+        "payload": {},
+        "ts_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "DuplexChannel": {
+      "title": "DuplexChannel",
+      "type": "string",
+      "enum": [
+        "audio",
+        "visual_delta",
+        "barge_in",
+        "fast_tool_call",
+        "reflex"
+      ]
+    },
+    "DuplexFrame": {
+      "title": "DuplexFrame",
+      "description": "M6 RealtimeDuplexAdapter frame. `fps_budget` is the per-channel frame budget 0..4 (0 = event-driven only). `barge_in_cancel_ms` bounds how fast an in-flight action is cancelled after a barge-in.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "channel",
+        "seq",
+        "fps_budget",
+        "barge_in_cancel_ms"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "channel": {
+          "$ref": "#/$defs/DuplexChannel"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fps_budget": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "barge_in_cancel_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000
+        },
+        "payload": {},
+        "ts_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "AxDiffEntry": {
+      "title": "AxDiffEntry",
+      "description": "One accessibility-tree change entry inside a delta frame.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "ref_id"
+      ],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "add",
+            "remove",
+            "update",
+            "reorder",
+            "focus"
+          ]
+        },
+        "ref_id": {
+          "$ref": "#/$defs/RefId"
+        },
+        "role": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "Point": {
+      "title": "Point",
+      "description": "Screen point in logical pixels; optional mouse button for pointer primitives.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "middle"
+          ]
+        }
+      }
+    }
+  }
+}

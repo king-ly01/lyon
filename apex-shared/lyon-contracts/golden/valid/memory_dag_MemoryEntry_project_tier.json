@@ -1,0 +1,18 @@
+{
+  "contract": "memory_dag",
+  "payload": {
+    "content": "cargo test --offline",
+    "embedding": [
+      0.125,
+      0.5,
+      0.875
+    ],
+    "entry_id": "mem_1",
+    "key": "build_command",
+    "node_id": "n_ab12cd",
+    "project_id": "prj_lyon",
+    "tier": "L2_project",
+    "updated_at_ms": 1767225602000
+  },
+  "type": "MemoryEntry"
+}

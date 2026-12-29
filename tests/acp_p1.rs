@@ -548,7 +548,7 @@ fn lyon_acp_binary_replays_all_acp_and_tool_router_golden_fixtures_end_to_end() 
     use std::path::Path;
 
     let golden_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../apex-shared/lyon-contracts/golden");
+        .join("apex-shared/lyon-contracts/golden");
     assert!(golden_root.is_dir(), "missing golden dir: {}", golden_root.display());
 
     let dir = unique_temp_dir("golden_e2e");

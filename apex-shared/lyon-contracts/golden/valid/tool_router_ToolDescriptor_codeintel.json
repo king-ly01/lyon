@@ -1,0 +1,12 @@
+{
+  "contract": "tool_router",
+  "payload": {
+    "cluster": "codeintel",
+    "cost_ms": 25,
+    "description": "search symbols",
+    "name": "code_search",
+    "requires_approval": false,
+    "risk": "safe_read"
+  },
+  "type": "ToolDescriptor"
+}

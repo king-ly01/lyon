@@ -1,0 +1,9 @@
+{
+  "contract": "plugins",
+  "expected_error": "plugins_hook_priority",
+  "payload": {
+    "hook_priority": 5000,
+    "kind": "on_context_build"
+  },
+  "type": "PluginCapability"
+}

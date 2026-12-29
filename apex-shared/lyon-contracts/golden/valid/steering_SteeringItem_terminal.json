@@ -1,0 +1,12 @@
+{
+  "contract": "steering",
+  "payload": {
+    "created_at_ms": 1767225600000,
+    "id": 1,
+    "priority": 4,
+    "seq": 1,
+    "source": "terminal",
+    "text": "rerun the failing test"
+  },
+  "type": "SteeringItem"
+}

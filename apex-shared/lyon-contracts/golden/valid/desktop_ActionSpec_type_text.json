@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "type_text",
+    "ref_id": "@s1:e12",
+    "stealth_tier": "S1_semantic",
+    "text": "hello world"
+  },
+  "type": "ActionSpec"
+}

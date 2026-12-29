@@ -1435,8 +1435,8 @@ mod tests {
 
     #[test]
     fn confined_dir_rejects_traversal_separators_dot_nul_and_colon() {
-        let dir = PathBuf::from(format!(
-            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p3_r4_single_comp_{}",
+        let dir = std::env::temp_dir().join(format!(
+            "lyon_p3_r4_single_comp_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

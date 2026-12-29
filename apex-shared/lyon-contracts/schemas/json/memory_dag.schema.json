@@ -1,0 +1,462 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/memory_dag.schema.json",
+  "title": "Lyon Contracts v2 - Memory DAG / Snapshots / Rewind",
+  "description": "Session memory as a directed acyclic graph: every node references a parent, a branch, a content-addressed snapshot, a role and its content. Rewind is ATOMIC: files, messages and tasks are restored together or not at all.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "memory_dag"
+    },
+    "type": {
+      "enum": [
+        "MemoryTier",
+        "DagNode",
+        "BranchSpec",
+        "MergeBranchRequest",
+        "CasSnapshot",
+        "CasFile",
+        "RewindRequest",
+        "RewindReceipt",
+        "MemoryEntry"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "MemoryTier"
+        },
+        "payload": {
+          "$ref": "#/$defs/MemoryTier"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "DagNode"
+        },
+        "payload": {
+          "$ref": "#/$defs/DagNode"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "BranchSpec"
+        },
+        "payload": {
+          "$ref": "#/$defs/BranchSpec"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "MergeBranchRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/MergeBranchRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "CasSnapshot"
+        },
+        "payload": {
+          "$ref": "#/$defs/CasSnapshot"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "CasFile"
+        },
+        "payload": {
+          "$ref": "#/$defs/CasFile"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RewindRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/RewindRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RewindReceipt"
+        },
+        "payload": {
+          "$ref": "#/$defs/RewindReceipt"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "MemoryEntry"
+        },
+        "payload": {
+          "$ref": "#/$defs/MemoryEntry"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "NodeId": {
+      "type": "string",
+      "pattern": "^n_[0-9a-z]{4,32}$"
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "DagRole": {
+      "type": "string",
+      "enum": [
+        "root",
+        "user_message",
+        "assistant_message",
+        "tool_call",
+        "tool_result",
+        "checkpoint",
+        "summary",
+        "compaction",
+        "branch_point",
+        "merge"
+      ]
+    },
+    "DagNode": {
+      "title": "DagNode",
+      "description": "One node in the session DAG. Exactly one parent (root has none). snapshot_ref points at a CasSnapshot blob; content holds the node payload (message text, tool io, summary).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "branch_id",
+        "snapshot_ref",
+        "role",
+        "content",
+        "depth"
+      ],
+      "properties": {
+        "node_id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "parent_id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "branch_id": {
+          "type": "string",
+          "pattern": "^b_[0-9a-z]{2,32}$"
+        },
+        "snapshot_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "role": {
+          "$ref": "#/$defs/DagRole"
+        },
+        "content": {
+          "type": "string"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "children": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/NodeId"
+          }
+        }
+      }
+    },
+    "BranchSpec": {
+      "title": "BranchSpec",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch_id",
+        "from_node",
+        "name"
+      ],
+      "properties": {
+        "branch_id": {
+          "type": "string",
+          "pattern": "^b_[0-9a-z]{2,32}$"
+        },
+        "from_node": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active": {
+          "type": "boolean"
+        }
+      }
+    },
+    "MergeBranchRequest": {
+      "title": "MergeBranchRequest",
+      "description": "Merge a branch head into a target node; the result is a new node with role=merge and two parents (parent_id + merge_parent_id).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_branch_id",
+        "source_head",
+        "target_node",
+        "strategy"
+      ],
+      "properties": {
+        "source_branch_id": {
+          "type": "string",
+          "pattern": "^b_[0-9a-z]{2,32}$"
+        },
+        "source_head": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "target_node": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "ours",
+            "theirs",
+            "union",
+            "replay"
+          ]
+        },
+        "expected_snapshot_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      }
+    },
+    "CasSnapshot": {
+      "title": "CasSnapshot",
+      "description": "Content-addressed workspace snapshot (sha256 over the sorted file manifest).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_ref",
+        "root_uri",
+        "files"
+      ],
+      "properties": {
+        "snapshot_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "root_uri": {
+          "type": "string",
+          "pattern": "^file://"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CasFile"
+          }
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "RewindRequest": {
+      "title": "RewindRequest",
+      "description": "Restore the session to a prior DAG node.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "target_node",
+        "restore_files"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_node": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "restore_files": {
+          "type": "boolean"
+        },
+        "restore_messages": {
+          "type": "boolean"
+        },
+        "restore_tasks": {
+          "type": "boolean"
+        },
+        "expected_current_node": {
+          "$ref": "#/$defs/NodeId"
+        }
+      }
+    },
+    "RewindReceipt": {
+      "title": "RewindReceipt",
+      "description": "Atomic rewind receipt. ok=true requires files_restored, messages_rewound and tasks_rewound to all be present (zero is allowed). ok=false requires an error and must report no partial success counts.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "target_node",
+        "files_restored",
+        "messages_rewound",
+        "tasks_rewound"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "target_node": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "files_restored": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "messages_rewound": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tasks_rewound": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "snapshot_ref": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "atomic": {
+          "type": "boolean"
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "MemoryTier": {
+      "title": "MemoryTier",
+      "description": "L0 working (in-context), L1 session, L2 project, L3 user (cross-project).",
+      "type": "string",
+      "enum": [
+        "L0_working",
+        "L1_session",
+        "L2_project",
+        "L3_user"
+      ]
+    },
+    "MemoryEntry": {
+      "title": "MemoryEntry",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry_id",
+        "tier",
+        "key",
+        "content"
+      ],
+      "properties": {
+        "entry_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tier": {
+          "$ref": "#/$defs/MemoryTier"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string"
+        },
+        "node_id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "embedding": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "CasFile": {
+      "title": "CasFile",
+      "description": "One content-addressed file entry inside a snapshot.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deleted": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

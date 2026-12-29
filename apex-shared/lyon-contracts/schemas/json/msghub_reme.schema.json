@@ -1,0 +1,579 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/msghub_reme.schema.json",
+  "title": "Lyon Contracts v2 - MsgHub + ReME + Durable Interrupt",
+  "description": "Cross-department message hub (RBAC-scoped envelopes with correlation ids), ReME scope records, compiled 0-token skill trajectories, actor identities and the Durable Interrupt Service (suspend an agent at an exact checkpoint and resume it later).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "msghub_reme"
+    },
+    "type": {
+      "enum": [
+        "RemeScope",
+        "RemeRecord",
+        "CompiledSkill",
+        "SkillStep",
+        "MicroVerify",
+        "ActorIdentity",
+        "MsgHubEnvelope",
+        "InterruptRequest",
+        "InterruptResume"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "RemeScope"
+        },
+        "payload": {
+          "$ref": "#/$defs/RemeScope"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "RemeRecord"
+        },
+        "payload": {
+          "$ref": "#/$defs/RemeRecord"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "CompiledSkill"
+        },
+        "payload": {
+          "$ref": "#/$defs/CompiledSkill"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "SkillStep"
+        },
+        "payload": {
+          "$ref": "#/$defs/SkillStep"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "MicroVerify"
+        },
+        "payload": {
+          "$ref": "#/$defs/MicroVerify"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ActorIdentity"
+        },
+        "payload": {
+          "$ref": "#/$defs/ActorIdentity"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "MsgHubEnvelope"
+        },
+        "payload": {
+          "$ref": "#/$defs/MsgHubEnvelope"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "InterruptRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/InterruptRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "InterruptResume"
+        },
+        "payload": {
+          "$ref": "#/$defs/InterruptResume"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "RemeScope": {
+      "title": "RemeScope",
+      "type": "string",
+      "enum": [
+        "personal",
+        "department",
+        "enterprise"
+      ]
+    },
+    "RemeRecord": {
+      "title": "RemeRecord",
+      "description": "A ReME (Resource Memory Entry): scope, content, provenance files, confidence 0..1, dirty flag and optional expiry (RFC 3339).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_id",
+        "scope",
+        "content",
+        "confidence",
+        "dirty",
+        "source_files"
+      ],
+      "properties": {
+        "record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "$ref": "#/$defs/RemeScope"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "source_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "owner_actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SkillStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "step_id",
+        "tool",
+        "input"
+      ],
+      "properties": {
+        "step_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input": {
+          "type": "object"
+        },
+        "verify": {
+          "$ref": "#/$defs/SkillVerify"
+        },
+        "on_fail": {
+          "type": "string",
+          "enum": [
+            "abort",
+            "fallback",
+            "retry",
+            "ask_user"
+          ]
+        }
+      }
+    },
+    "SkillVerify": {
+      "title": "VerifyRule",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "node_exists",
+            "node_gone",
+            "value_equals",
+            "value_contains",
+            "rect_contains_point",
+            "window_title_contains",
+            "image_match",
+            "ax_event"
+          ]
+        },
+        "ref_id": {
+          "description": "Stable element reference assigned per snapshot: '@s' + surface id + ':e' + element ordinal.",
+          "type": "string",
+          "pattern": "^@s[a-z0-9]+:e[0-9]+$"
+        },
+        "expected": {},
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "retry_interval_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "CompiledSkill": {
+      "title": "CompiledSkill",
+      "description": "Deterministic trajectory macro compiled from a ReME record. Execution consumes ZERO model tokens: token_cost MUST be 0 and steps MUST be non-empty with at least one micro_verify. fallback_node names the recovery trajectory.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "skill_id",
+        "name",
+        "steps",
+        "micro_verify",
+        "fallback_node",
+        "token_cost"
+      ],
+      "properties": {
+        "skill_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/SkillStep"
+          }
+        },
+        "micro_verify": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/MicroVerify"
+          }
+        },
+        "fallback_node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "token_cost": {
+          "const": 0
+        },
+        "source_record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "deterministic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ActorIdentity": {
+      "title": "ActorIdentity",
+      "description": "Authenticated actor (human or agent) in the enterprise plane.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actor_id",
+        "kind",
+        "display_name",
+        "department_id",
+        "roles"
+      ],
+      "properties": {
+        "actor_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "human",
+            "agent",
+            "service"
+          ]
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "department_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "tenant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "email": {
+          "type": "string"
+        }
+      }
+    },
+    "MsgHubEnvelope": {
+      "title": "MsgHubEnvelope",
+      "description": "Cross-department routed message. correlation_id ties request/reply chains; rbac_scope lists the scopes the payload is visible under.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "message_id",
+        "correlation_id",
+        "from_actor",
+        "to_actor",
+        "rbac_scope",
+        "kind",
+        "payload"
+      ],
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "correlation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from_actor": {
+          "$ref": "#/$defs/ActorIdentity"
+        },
+        "to_actor": {
+          "$ref": "#/$defs/ActorIdentity"
+        },
+        "rbac_scope": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RemeScope"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "request",
+            "reply",
+            "event",
+            "interrupt",
+            "resume",
+            "broadcast"
+          ]
+        },
+        "payload": {
+          "type": "object"
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sent_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reply_to": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckpointRef": {
+      "description": "Exact checkpoint to suspend at / resume from (see SteeringCheckpoint).",
+      "type": "string",
+      "enum": [
+        "cp1_thinking_soft_cancel",
+        "cp2_tool_wave_skip",
+        "cp3_pre_finish",
+        "tool_boundary",
+        "turn_boundary"
+      ]
+    },
+    "InterruptRequest": {
+      "title": "InterruptRequest",
+      "description": "Durable Interrupt Service: suspend the named agent at the next exact checkpoint; state is persisted before the ack returns.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "interrupt_id",
+        "session_id",
+        "turn_id",
+        "checkpoint",
+        "reason",
+        "requested_by",
+        "durable"
+      ],
+      "properties": {
+        "interrupt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/CheckpointRef"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requested_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "durable": {
+          "type": "boolean"
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "snapshot_ref": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "InterruptResume": {
+      "title": "InterruptResume",
+      "description": "Resume a suspended agent from its persisted checkpoint. `checkpoint` MUST equal the checkpoint recorded by the InterruptRequest and the checkpoint state MUST have been persisted (state_persisted=true).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "interrupt_id",
+        "session_id",
+        "turn_id",
+        "checkpoint",
+        "state_persisted",
+        "resumed_by"
+      ],
+      "properties": {
+        "interrupt_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/CheckpointRef"
+        },
+        "state_persisted": {
+          "type": "boolean"
+        },
+        "resumed_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "snapshot_ref": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "suspended_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resumed_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inject_text": {
+          "type": "string"
+        }
+      }
+    },
+    "MicroVerify": {
+      "title": "MicroVerify",
+      "description": "Deterministic micro-verification run right after a compiled-skill step.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "after_step",
+        "rule"
+      ],
+      "properties": {
+        "after_step": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule": {
+          "$ref": "#/$defs/SkillVerify"
+        },
+        "budget_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

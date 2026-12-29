@@ -1,0 +1,11 @@
+{
+  "contract": "desktop",
+  "type": "PromptInjectionGuard",
+  "payload": {
+    "untrusted_envelope": true,
+    "intent_provenance": null,
+    "risk": "irreversible_commit",
+    "blocked": false
+  },
+  "expected_error": "deserialize"
+}

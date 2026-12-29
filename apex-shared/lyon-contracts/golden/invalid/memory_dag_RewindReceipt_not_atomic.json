@@ -1,0 +1,13 @@
+{
+  "contract": "memory_dag",
+  "expected_error": "memory_rewind_atomic",
+  "payload": {
+    "atomic": false,
+    "files_restored": 3,
+    "messages_rewound": 12,
+    "ok": true,
+    "target_node": "n_ab12cd",
+    "tasks_rewound": 2
+  },
+  "type": "RewindReceipt"
+}
