@@ -1005,7 +1005,7 @@
       },
       "rules": [
         "toolrouter.active_tools_cap: 1 <= len(active_tools) <= 15, unique",
-        "toolrouter.active_subset: active_tools \u2286 candidate_tools \u222a (universe when no request)",
+        "toolrouter.active_subset: active_tools ⊆ candidate_tools ∪ (universe when no request)",
         "toolrouter.clusters: 1..8 unique",
         "toolrouter.profile_max: max_active_tools in 1..15",
         "toolrouter.event_log: seq>=1, hashes 64-hex, event_hash != prev_hash",
@@ -1263,7 +1263,7 @@
         "plugins.sha256_hex: sha256 is 64 lowercase hex",
         "plugins.git_commit: 40 lowercase hex",
         "plugins.capabilities: non-empty, register_tool requires tool_name",
-        "plugins.lock_unique: lockfile names unique, manifest permissions \u2286 lock permissions",
+        "plugins.lock_unique: lockfile names unique, manifest permissions ⊆ lock permissions",
         "plugins.handshake: protocol_version >= 1",
         "plugins.invoke_result: ok<=>result present, !ok<=>error present"
       ]
@@ -1371,6 +1371,107 @@
             ]
           ],
           "default": "audio"
+        },
+        "DesktopErrorCode": {
+          "kind": "string",
+          "doc": "Desktop action failure codes (14 values).",
+          "values": [
+            [
+              "STALE_REF",
+              1
+            ],
+            [
+              "STALE_FRAME",
+              2
+            ],
+            [
+              "SAFETY_BLOCKED",
+              3
+            ],
+            [
+              "APPROVAL_REQUIRED",
+              4
+            ],
+            [
+              "HUMAN_TAKEOVER",
+              5
+            ],
+            [
+              "VERIFY_MISMATCH",
+              6
+            ],
+            [
+              "S2_UNAVAILABLE",
+              7
+            ],
+            [
+              "UIPI_BLOCKED",
+              8
+            ],
+            [
+              "OVERLAY_UNSAFE",
+              9
+            ],
+            [
+              "LEASE_EXPIRED",
+              10
+            ],
+            [
+              "MODIFIER_CONFLICT",
+              11
+            ],
+            [
+              "COPILOT_MODE_READONLY",
+              12
+            ],
+            [
+              "TARGET_OCCLUDED",
+              13
+            ],
+            [
+              "DESKTOP_LOCKED_OR_UAC",
+              14
+            ]
+          ],
+          "default": "STALE_REF"
+        },
+        "ExecutionMode": {
+          "kind": "string",
+          "doc": "Desktop execution mode.",
+          "values": [
+            [
+              "copilot_guide",
+              1
+            ],
+            [
+              "auto_act",
+              2
+            ]
+          ],
+          "default": "copilot_guide"
+        },
+        "ActionProvenance": {
+          "kind": "string",
+          "doc": "Where an action's intent came from.",
+          "values": [
+            [
+              "user_voice",
+              1
+            ],
+            [
+              "user_text",
+              2
+            ],
+            [
+              "model_proposed",
+              3
+            ],
+            [
+              "screen_untrusted",
+              4
+            ]
+          ],
+          "default": "user_text"
         }
       },
       "types": {
@@ -1428,16 +1529,16 @@
           ]
         },
         "Point": {
-          "doc": "Screen point in logical pixels with optional mouse button.",
+          "doc": "Screen point in logical pixels with optional mouse button. x/y are signed i32 in [-32768, 32768].",
           "fields": [
             {
               "name": "x",
-              "type": "double",
+              "type": "int32",
               "required": true
             },
             {
               "name": "y",
-              "type": "double",
+              "type": "int32",
               "required": true
             },
             {
@@ -1690,17 +1791,28 @@
           ]
         },
         "ActionSpec": {
-          "doc": "One of the 12 desktop-probe primitives.",
+          "doc": "One desktop action/op: 22 ops with signed i32 coordinates.",
           "fields": [
             {
               "name": "primitive",
               "type": "string",
               "required": true,
               "enum": [
+                "observe",
+                "move",
+                "down",
+                "up",
+                "click",
+                "scroll",
+                "keyDown",
+                "keyUp",
+                "text",
+                "type_text",
+                "wait",
+                "release",
                 "invoke",
                 "set_value",
                 "toggle",
-                "click",
                 "hold",
                 "drag_path",
                 "hover_cascade",
@@ -1708,9 +1820,9 @@
                 "virtual_scroll_find",
                 "native_file_dialog",
                 "watch_and_act",
-                "type_text",
                 "hotkey"
-              ]
+              ],
+              "doc": "One of the 22 desktop ops (low-level input + 12 probe primitives), plus legacy `type_text` alias of text."
             },
             {
               "name": "ref_id",
@@ -1723,9 +1835,44 @@
               "required": false
             },
             {
+              "name": "surface",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "monitor_id",
+              "type": "uint32",
+              "required": false,
+              "doc": "Target monitor id (multi-monitor), 1..64."
+            },
+            {
               "name": "point",
               "type": "Point",
               "required": false
+            },
+            {
+              "name": "x",
+              "type": "int32",
+              "required": false,
+              "doc": "Signed i32 coordinate in [-32768, 32768]."
+            },
+            {
+              "name": "y",
+              "type": "int32",
+              "required": false,
+              "doc": "Signed i32 coordinate in [-32768, 32768]."
+            },
+            {
+              "name": "dx",
+              "type": "int32",
+              "required": false,
+              "doc": "Signed i32 coordinate in [-32768, 32768]. Scroll/relative delta x."
+            },
+            {
+              "name": "dy",
+              "type": "int32",
+              "required": false,
+              "doc": "Signed i32 coordinate in [-32768, 32768]. Scroll/relative delta y."
             },
             {
               "name": "text",
@@ -1743,9 +1890,21 @@
               "required": false
             },
             {
+              "name": "button",
+              "type": "string",
+              "required": false
+            },
+            {
               "name": "duration_ms",
               "type": "uint32",
-              "required": false
+              "required": false,
+              "doc": "hold/keyDown duration."
+            },
+            {
+              "name": "timeout_ms",
+              "type": "uint32",
+              "required": false,
+              "doc": "wait/watch timeout."
             },
             {
               "name": "path",
@@ -1765,6 +1924,30 @@
               "required": false
             },
             {
+              "name": "execution_mode",
+              "type": "ExecutionMode",
+              "required": false,
+              "doc": "copilot_guide|auto_act."
+            },
+            {
+              "name": "provenance",
+              "type": "ActionProvenance",
+              "required": false,
+              "doc": "user_voice|user_text|model_proposed|screen_untrusted."
+            },
+            {
+              "name": "approval_nonce",
+              "type": "string",
+              "required": false,
+              "doc": "Nonce of the approval that authorized this action, 16..128 chars."
+            },
+            {
+              "name": "expected_target_hash",
+              "type": "Sha256Hex",
+              "required": false,
+              "doc": "Sha256 of the expected target element state."
+            },
+            {
               "name": "stealth_tier",
               "type": "StealthTier",
               "required": false
@@ -1772,6 +1955,47 @@
             {
               "name": "surface_id",
               "type": "SurfaceId",
+              "required": false
+            }
+          ]
+        },
+        "WatchAndActSpec": {
+          "doc": "Watch a surface until an expectation holds, then run then_action.",
+          "fields": [
+            {
+              "name": "id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "timeout_ms",
+              "type": "uint32",
+              "required": true,
+              "doc": "50..15000 ms wait for the expectation to hold."
+            },
+            {
+              "name": "surface",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "expect_text",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "expect_role",
+              "type": "string",
+              "required": false
+            },
+            {
+              "name": "then_action",
+              "type": "ActionSpec",
+              "required": false
+            },
+            {
+              "name": "provenance",
+              "type": "string",
               "required": false
             }
           ]
@@ -1794,7 +2018,7 @@
               "type": "ActionSpec",
               "repeated": true,
               "required": true,
-              "doc": "Non-empty."
+              "doc": "Non-empty ordered steps; each ActionSpec must validate."
             },
             {
               "name": "verify",
@@ -1866,10 +2090,21 @@
               "type": "string",
               "required": true,
               "enum": [
+                "observe",
+                "move",
+                "down",
+                "up",
+                "click",
+                "scroll",
+                "keyDown",
+                "keyUp",
+                "text",
+                "type_text",
+                "wait",
+                "release",
                 "invoke",
                 "set_value",
                 "toggle",
-                "click",
                 "hold",
                 "drag_path",
                 "hover_cascade",
@@ -1877,7 +2112,6 @@
                 "virtual_scroll_find",
                 "native_file_dialog",
                 "watch_and_act",
-                "type_text",
                 "hotkey"
               ]
             },
@@ -1930,6 +2164,12 @@
               "name": "post_snapshot_id",
               "type": "string",
               "required": false
+            },
+            {
+              "name": "error_code",
+              "type": "DesktopErrorCode",
+              "required": false,
+              "doc": "One of the 14 DesktopErrorCode values when ok=false."
             }
           ]
         },
@@ -3345,9 +3585,264 @@
         "msghub.confidence: 0 <= confidence <= 1",
         "msghub.expires_at: RFC 3339 date-time when present",
         "msghub.source_files: non-empty",
-        "msghub.skill_zero_token: token_cost == 0, steps non-empty, micro_verify non-empty and after_step \u2208 step ids, deterministic != false",
+        "msghub.skill_zero_token: token_cost == 0, steps non-empty, micro_verify non-empty and after_step ∈ step ids, deterministic != false",
         "msghub.envelope: correlation_id non-empty, from_actor != to_actor, rbac_scope non-empty, kind=reply => reply_to",
         "msghub.interrupt: durable => snapshot_ref required; resume.state_persisted must be true and resumed_at_ms >= suspended_at_ms"
+      ]
+    },
+    {
+      "name": "live_session",
+      "schema": "schemas/json/live_session.schema.json",
+      "proto": "schemas/proto/live_session.proto",
+      "doc": "Live session bridge: descriptor, handshake, session context, action records, approvals, events, window restore and desktop lease.",
+      "enums": {},
+      "types": {
+        "LiveDescriptor": {
+          "doc": "Advertised live-session capabilities and limits of a bridge.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "min_bridge_v",
+              "type": "uint32",
+              "required": true,
+              "doc": "Lowest supported bridge version, >= 1."
+            },
+            {
+              "name": "max_bridge_v",
+              "type": "uint32",
+              "required": true,
+              "doc": "Highest supported bridge version, >= min_bridge_v."
+            },
+            {
+              "name": "capabilities",
+              "type": "string",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "execution_mode",
+              "type": "ExecutionMode",
+              "required": true
+            },
+            {
+              "name": "hide_mode",
+              "type": "string",
+              "required": true,
+              "doc": "How the live window hides itself."
+            },
+            {
+              "name": "remote_relay_url",
+              "type": "string",
+              "required": false
+            }
+          ]
+        },
+        "BridgeHandshakeResponse": {
+          "doc": "Result of the live bridge version negotiation.",
+          "fields": [
+            {
+              "name": "negotiated_v",
+              "type": "uint32",
+              "required": true,
+              "doc": "Negotiated version, >= 1 and within [min_bridge_v, max_bridge_v]."
+            },
+            {
+              "name": "host_version",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "capabilities",
+              "type": "string",
+              "repeated": true,
+              "required": true
+            },
+            {
+              "name": "accepted",
+              "type": "bool",
+              "required": true
+            }
+          ]
+        },
+        "SessionContextResponse": {
+          "doc": "Current session context for the live UI.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "workspace",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "active_model",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "execution_mode",
+              "type": "ExecutionMode",
+              "required": true
+            },
+            {
+              "name": "turn_active",
+              "type": "bool",
+              "required": true
+            }
+          ]
+        },
+        "LiveRecordRequest": {
+          "doc": "Record the outcome of one action in the live session log.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "action_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "status",
+              "type": "string",
+              "required": true,
+              "doc": "verified|uncertain|blocked."
+            },
+            {
+              "name": "summary",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "timestamp_ms",
+              "type": "uint64",
+              "required": true
+            }
+          ]
+        },
+        "LiveApprovalRequest": {
+          "doc": "Ask the human to approve a risky action.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "action_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "risk_level",
+              "type": "RiskLevel",
+              "required": true
+            },
+            {
+              "name": "approval_nonce",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "summary",
+              "type": "string",
+              "required": true
+            }
+          ]
+        },
+        "LiveEventEnvelope": {
+          "doc": "Ordered live event pushed to the UI.",
+          "fields": [
+            {
+              "name": "seq",
+              "type": "uint64",
+              "required": true,
+              "doc": "Monotonic per session_id, >= 1."
+            },
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "event_type",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "payload_json",
+              "type": "string",
+              "required": true
+            }
+          ]
+        },
+        "WindowRestoreRequest": {
+          "doc": "Ask to restore a hidden desktop window.",
+          "fields": [
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "force",
+              "type": "bool",
+              "required": false
+            }
+          ]
+        },
+        "DesktopLeaseClaim": {
+          "doc": "Exclusive desktop input lease with fencing token.",
+          "fields": [
+            {
+              "name": "lease_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "session_id",
+              "type": "string",
+              "required": true
+            },
+            {
+              "name": "holder_pid",
+              "type": "uint32",
+              "required": true,
+              "doc": "Holder process id, >= 1."
+            },
+            {
+              "name": "fencing_token",
+              "type": "uint64",
+              "required": true,
+              "doc": "Monotonic fencing token, >= 1."
+            },
+            {
+              "name": "ttl_ms",
+              "type": "uint32",
+              "required": true,
+              "doc": "Lease ttl in ms, >= 1000."
+            }
+          ]
+        }
+      },
+      "rules": [
+        "live_session.versions: min_bridge_v <= negotiated_v <= max_bridge_v when accepted",
+        "live_session.lease: ttl_ms > 0, fencing_token strictly increasing per lease_id",
+        "live_session.event: seq monotonic per session_id, payload_json is valid JSON"
       ]
     }
   ]

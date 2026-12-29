@@ -1,0 +1,8 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "text",
+    "text": "hello"
+  },
+  "type": "ActionSpec"
+}

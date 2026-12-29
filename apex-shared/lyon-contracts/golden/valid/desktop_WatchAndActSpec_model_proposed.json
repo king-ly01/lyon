@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "id": "w4",
+    "provenance": "model_proposed",
+    "timeout_ms": 500
+  },
+  "type": "WatchAndActSpec"
+}

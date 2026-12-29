@@ -1,0 +1,12 @@
+{
+  "contract": "live_session",
+  "expected_error": "deserialize",
+  "payload": {
+    "action_id": "act_1",
+    "approval_nonce": "0123456789abcdef",
+    "risk_level": "nuclear",
+    "session_id": "ls1",
+    "summary": "x"
+  },
+  "type": "LiveApprovalRequest"
+}

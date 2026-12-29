@@ -1,0 +1,12 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "accepted": true,
+    "capabilities": [
+      "observe"
+    ],
+    "host_version": "1.4.0",
+    "negotiated_v": 2
+  },
+  "type": "BridgeHandshakeResponse"
+}

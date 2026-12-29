@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "monitor_id": 2,
+    "primitive": "keyDown",
+    "text": "a"
+  },
+  "type": "ActionSpec"
+}

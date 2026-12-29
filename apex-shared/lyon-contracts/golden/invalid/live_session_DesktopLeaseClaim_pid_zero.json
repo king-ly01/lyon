@@ -1,0 +1,12 @@
+{
+  "contract": "live_session",
+  "expected_error": "live_session_lease",
+  "payload": {
+    "fencing_token": 1,
+    "holder_pid": 0,
+    "lease_id": "l1",
+    "session_id": "ls1",
+    "ttl_ms": 5000
+  },
+  "type": "DesktopLeaseClaim"
+}

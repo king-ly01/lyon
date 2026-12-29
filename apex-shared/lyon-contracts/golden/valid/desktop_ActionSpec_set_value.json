@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "set_value",
+    "ref_id": "@s1:e10",
+    "value": "42"
+  },
+  "type": "ActionSpec"
+}

@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_coords",
+  "payload": {
+    "point": {
+      "x": -40000,
+      "y": 0
+    },
+    "primitive": "move"
+  },
+  "type": "ActionSpec"
+}

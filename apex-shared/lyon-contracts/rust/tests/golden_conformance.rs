@@ -49,6 +49,7 @@ fn decode_typed(contract: &str, ty: &str, payload: &Value) -> Result<(), serde_j
         ("desktop", "DeltaFrame") => typed!(desktop::DeltaFrame, payload),
         ("desktop", "AxDiffEntry") => typed!(desktop::AxDiffEntry, payload),
         ("desktop", "ActionSpec") => typed!(desktop::ActionSpec, payload),
+        ("desktop", "WatchAndActSpec") => typed!(desktop::WatchAndActSpec, payload),
         ("desktop", "MacroSpec") => typed!(desktop::MacroSpec, payload),
         ("desktop", "VerifyRule") => typed!(desktop::VerifyRule, payload),
         ("desktop", "ActionReceipt") => typed!(desktop::ActionReceipt, payload),
@@ -83,6 +84,14 @@ fn decode_typed(contract: &str, ty: &str, payload: &Value) -> Result<(), serde_j
         ("msghub_reme", "MsgHubEnvelope") => typed!(msghub_reme::MsgHubEnvelope, payload),
         ("msghub_reme", "InterruptRequest") => typed!(msghub_reme::InterruptRequest, payload),
         ("msghub_reme", "InterruptResume") => typed!(msghub_reme::InterruptResume, payload),
+        ("live_session", "LiveDescriptor") => typed!(live_session::LiveDescriptor, payload),
+        ("live_session", "BridgeHandshakeResponse") => typed!(live_session::BridgeHandshakeResponse, payload),
+        ("live_session", "SessionContextResponse") => typed!(live_session::SessionContextResponse, payload),
+        ("live_session", "LiveRecordRequest") => typed!(live_session::LiveRecordRequest, payload),
+        ("live_session", "LiveApprovalRequest") => typed!(live_session::LiveApprovalRequest, payload),
+        ("live_session", "LiveEventEnvelope") => typed!(live_session::LiveEventEnvelope, payload),
+        ("live_session", "WindowRestoreRequest") => typed!(live_session::WindowRestoreRequest, payload),
+        ("live_session", "DesktopLeaseClaim") => typed!(live_session::DesktopLeaseClaim, payload),
         _ => Err(serde::de::Error::custom(format!("unknown type {contract}::{ty}"))),
     }
 }
@@ -106,10 +115,28 @@ fn load(path: &Path) -> (Value, ContractEnvelope) {
     (value, env)
 }
 
+fn assert_domain_coverage(seen: &std::collections::BTreeSet<String>, kind: &str) {
+    const EXPECTED: [&str; 9] = [
+        "acp_jsonrpc",
+        "codeintel",
+        "desktop",
+        "live_session",
+        "memory_dag",
+        "msghub_reme",
+        "plugins",
+        "steering",
+        "tool_router",
+    ];
+    let expected: std::collections::BTreeSet<String> =
+        EXPECTED.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(seen.len(), EXPECTED.len(), "{kind} fixtures must cover {EXPECTED:?}, got {seen:?}");
+    assert_eq!(seen, &expected, "{kind} fixtures must cover exactly {EXPECTED:?}, got {seen:?}");
+}
+
 #[test]
 fn golden_valid_fixtures_deserialize_and_validate() {
     let files = fixtures("valid");
-    assert!(files.len() >= 24, "expected >= 24 valid fixtures, got {}", files.len());
+    assert!(files.len() >= 130, "expected >= 130 valid fixtures, got {}", files.len());
     let mut seen_domains = std::collections::BTreeSet::new();
     for path in &files {
         let (_, env) = load(path);
@@ -118,13 +145,13 @@ fn golden_valid_fixtures_deserialize_and_validate() {
             .unwrap_or_else(|e| panic!("{}: typed decode failed: {e}", path.display()));
         validate_envelope(&env).unwrap_or_else(|e| panic!("{}: validate failed: {e}", path.display()));
     }
-    assert_eq!(seen_domains.len(), 8, "valid fixtures must cover all 8 domains: {seen_domains:?}");
+    assert_domain_coverage(&seen_domains, "valid");
 }
 
 #[test]
 fn golden_invalid_fixtures_reject_with_expected_code() {
     let files = fixtures("invalid");
-    assert!(files.len() >= 16, "expected >= 16 invalid fixtures, got {}", files.len());
+    assert!(files.len() >= 120, "expected >= 120 invalid fixtures, got {}", files.len());
     let mut seen_domains = std::collections::BTreeSet::new();
     let mut failures: Vec<String> = Vec::new();
     for path in &files {
@@ -143,12 +170,17 @@ fn golden_invalid_fixtures_reject_with_expected_code() {
                 Err(v) => failures.push(format!("{name}: expected `{expected}`, got `{}` ({})", v.code, v.detail)),
                 Ok(()) => failures.push(format!("{name}: expected `{expected}`, but payload validated Ok")),
             }
-        } else if let Err(v) = checked {
-            if v.code != expected {
-                failures.push(format!("{name}: expected `{expected}`, got `{}`", v.code));
+        } else {
+            // Typed decode failed: validate_envelope must reject too, with the fixture's code.
+            match checked {
+                Err(v) if v.code == expected => {}
+                Err(v) => failures.push(format!("{name}: expected `{expected}`, got `{}`", v.code)),
+                Ok(()) => failures.push(format!(
+                    "{name}: typed decode failed but validate_envelope accepted the payload"
+                )),
             }
         }
     }
-    assert_eq!(seen_domains.len(), 8, "invalid fixtures must cover all 8 domains: {seen_domains:?}");
+    assert_domain_coverage(&seen_domains, "invalid");
     assert!(failures.is_empty(), "{} invalid fixture mismatches:\n{}", failures.len(), failures.join("\n"));
 }

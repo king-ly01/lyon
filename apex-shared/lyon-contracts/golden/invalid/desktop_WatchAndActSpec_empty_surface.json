@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_empty_field",
+  "payload": {
+    "id": "w1",
+    "surface": "",
+    "timeout_ms": 500
+  },
+  "type": "WatchAndActSpec"
+}

@@ -92,6 +92,8 @@ func typedDecode(contract, t string, p map[string]any) *Violation {
 		return typed[DeltaFrame](p)
 	case "AxDiffEntry":
 		return typed[AxDiffEntry](p)
+	case "WatchAndActSpec":
+		return typed[WatchAndActSpec](p)
 	case "ActionSpec":
 		return typed[ActionSpec](p)
 	case "MacroSpec":
@@ -162,6 +164,22 @@ func typedDecode(contract, t string, p map[string]any) *Violation {
 		return typed[InterruptRequest](p)
 	case "InterruptResume":
 		return typed[InterruptResume](p)
+	case "LiveDescriptor":
+		return typed[LiveDescriptor](p)
+	case "BridgeHandshakeResponse":
+		return typed[BridgeHandshakeResponse](p)
+	case "SessionContextResponse":
+		return typed[SessionContextResponse](p)
+	case "LiveRecordRequest":
+		return typed[LiveRecordRequest](p)
+	case "LiveApprovalRequest":
+		return typed[LiveApprovalRequest](p)
+	case "LiveEventEnvelope":
+		return typed[LiveEventEnvelope](p)
+	case "WindowRestoreRequest":
+		return typed[WindowRestoreRequest](p)
+	case "DesktopLeaseClaim":
+		return typed[DesktopLeaseClaim](p)
 	}
 	return vnew("unknown_type", contract+"/"+t)
 }
@@ -216,7 +234,7 @@ func TestGoldenValidFixturesDeserializeAndValidate(t *testing.T) {
 			t.Errorf("%s: expected valid, got %v", f.name, e)
 		}
 	}
-	want := []string{"acp_jsonrpc", "codeintel", "desktop", "memory_dag", "msghub_reme", "plugins", "steering", "tool_router"}
+	want := []string{"acp_jsonrpc", "codeintel", "desktop", "live_session", "memory_dag", "msghub_reme", "plugins", "steering", "tool_router"}
 	for _, d := range want {
 		if domains[d] == 0 {
 			t.Errorf("valid fixtures missing domain %s", d)
@@ -252,8 +270,8 @@ func TestGoldenInvalidFixturesRejectWithExpectedCode(t *testing.T) {
 		seen = append(seen, d)
 	}
 	sort.Strings(seen)
-	if len(seen) != 8 {
-		t.Errorf("invalid fixtures should cover 8 domains, got %v", seen)
+	if len(seen) != 9 {
+		t.Errorf("invalid fixtures should cover 9 domains, got %v", seen)
 	}
 	t.Logf("invalid fixtures: %d across %d domains", len(fixtures), len(seen))
 }

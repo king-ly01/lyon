@@ -1,0 +1,10 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "event_type": "heartbeat",
+    "payload_json": "{\"ok\": true}",
+    "seq": 1,
+    "session_id": "ls1"
+  },
+  "type": "LiveEventEnvelope"
+}

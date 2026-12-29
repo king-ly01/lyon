@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_coords",
+  "payload": {
+    "x": -40000,
+    "y": 0
+  },
+  "type": "Point"
+}

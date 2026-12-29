@@ -1,0 +1,8 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "reason": "disconnect",
+    "session_id": "ls1"
+  },
+  "type": "WindowRestoreRequest"
+}

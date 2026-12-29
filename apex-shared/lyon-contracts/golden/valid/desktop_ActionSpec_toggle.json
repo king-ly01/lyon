@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "toggle",
+    "ref_id": "@s1:e10",
+    "value": true
+  },
+  "type": "ActionSpec"
+}

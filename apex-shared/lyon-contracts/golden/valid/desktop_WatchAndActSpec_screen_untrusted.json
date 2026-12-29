@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "id": "w5",
+    "provenance": "screen_untrusted",
+    "timeout_ms": 500
+  },
+  "type": "WatchAndActSpec"
+}

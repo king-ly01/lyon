@@ -1,0 +1,9 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "force": true,
+    "reason": "user_toggle",
+    "session_id": "ls1"
+  },
+  "type": "WindowRestoreRequest"
+}

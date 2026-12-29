@@ -21,6 +21,9 @@
         "IntentProvenance",
         "Os",
         "DuplexChannel",
+        "DesktopErrorCode",
+        "ExecutionMode",
+        "ActionProvenance",
         "Rect",
         "Point",
         "SurfaceInfo",
@@ -29,6 +32,7 @@
         "DeltaFrame",
         "AxDiffEntry",
         "ActionSpec",
+        "WatchAndActSpec",
         "MacroSpec",
         "VerifyRule",
         "ActionReceipt",
@@ -93,6 +97,36 @@
         },
         "payload": {
           "$ref": "#/$defs/DuplexChannel"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "DesktopErrorCode"
+        },
+        "payload": {
+          "$ref": "#/$defs/DesktopErrorCode"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ExecutionMode"
+        },
+        "payload": {
+          "$ref": "#/$defs/ExecutionMode"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ActionProvenance"
+        },
+        "payload": {
+          "$ref": "#/$defs/ActionProvenance"
         }
       }
     },
@@ -173,6 +207,16 @@
         },
         "payload": {
           "$ref": "#/$defs/ActionSpec"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "WatchAndActSpec"
+        },
+        "payload": {
+          "$ref": "#/$defs/WatchAndActSpec"
         }
       }
     },
@@ -520,13 +564,24 @@
     },
     "ActionPrimitive": {
       "title": "ActionPrimitive",
-      "description": "The 12 desktop-probe primitives.",
+      "description": "The 22 desktop ops (low-level input primitives plus the 12 probe primitives), plus the legacy `type_text` alias of `text`.",
       "type": "string",
       "enum": [
+        "observe",
+        "move",
+        "down",
+        "up",
+        "click",
+        "scroll",
+        "keyDown",
+        "keyUp",
+        "text",
+        "type_text",
+        "wait",
+        "release",
         "invoke",
         "set_value",
         "toggle",
-        "click",
         "hold",
         "drag_path",
         "hover_cascade",
@@ -534,7 +589,6 @@
         "virtual_scroll_find",
         "native_file_dialog",
         "watch_and_act",
-        "type_text",
         "hotkey"
       ]
     },
@@ -607,6 +661,60 @@
         "surface_id": {
           "type": "string",
           "pattern": "^[a-z0-9]+$"
+        },
+        "surface": {
+          "type": "string"
+        },
+        "monitor_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "x": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32768
+        },
+        "y": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32768
+        },
+        "dx": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32768
+        },
+        "dy": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32768
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "middle"
+          ]
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/ExecutionMode"
+        },
+        "provenance": {
+          "$ref": "#/$defs/ActionProvenance"
+        },
+        "approval_nonce": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "expected_target_hash": {
+          "$ref": "#/$defs/Sha256Hex"
         }
       }
     },
@@ -736,6 +844,9 @@
         },
         "post_snapshot_id": {
           "type": "string"
+        },
+        "error_code": {
+          "$ref": "#/$defs/DesktopErrorCode"
         }
       }
     },
@@ -1022,7 +1133,7 @@
     },
     "Point": {
       "title": "Point",
-      "description": "Screen point in logical pixels; optional mouse button for pointer primitives.",
+      "description": "Screen point in logical pixels; x/y are signed integers in [-32768, 32768]; optional mouse button.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -1031,10 +1142,14 @@
       ],
       "properties": {
         "x": {
-          "type": "number"
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32768
         },
         "y": {
-          "type": "number"
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32768
         },
         "button": {
           "type": "string",
@@ -1043,6 +1158,87 @@
             "right",
             "middle"
           ]
+        }
+      }
+    },
+    "DesktopErrorCode": {
+      "title": "DesktopErrorCode",
+      "description": "Desktop action failure codes.",
+      "type": "string",
+      "enum": [
+        "STALE_REF",
+        "STALE_FRAME",
+        "SAFETY_BLOCKED",
+        "APPROVAL_REQUIRED",
+        "HUMAN_TAKEOVER",
+        "VERIFY_MISMATCH",
+        "S2_UNAVAILABLE",
+        "UIPI_BLOCKED",
+        "OVERLAY_UNSAFE",
+        "LEASE_EXPIRED",
+        "MODIFIER_CONFLICT",
+        "COPILOT_MODE_READONLY",
+        "TARGET_OCCLUDED",
+        "DESKTOP_LOCKED_OR_UAC"
+      ]
+    },
+    "ExecutionMode": {
+      "title": "ExecutionMode",
+      "description": "Desktop execution mode.",
+      "type": "string",
+      "enum": [
+        "copilot_guide",
+        "auto_act"
+      ]
+    },
+    "ActionProvenance": {
+      "title": "ActionProvenance",
+      "description": "Where an action's intent came from.",
+      "type": "string",
+      "enum": [
+        "user_voice",
+        "user_text",
+        "model_proposed",
+        "screen_untrusted"
+      ]
+    },
+    "Sha256Hex": {
+      "title": "Sha256Hex",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "WatchAndActSpec": {
+      "title": "WatchAndActSpec",
+      "description": "Watch a surface until an expectation holds, then run then_action.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "timeout_ms"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 15000
+        },
+        "surface": {
+          "type": "string"
+        },
+        "expect_text": {
+          "type": "string"
+        },
+        "expect_role": {
+          "type": "string"
+        },
+        "then_action": {
+          "$ref": "#/$defs/ActionSpec"
+        },
+        "provenance": {
+          "type": "string"
         }
       }
     }

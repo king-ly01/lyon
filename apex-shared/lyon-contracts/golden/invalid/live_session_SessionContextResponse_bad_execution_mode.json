@@ -1,0 +1,12 @@
+{
+  "contract": "live_session",
+  "expected_error": "deserialize",
+  "payload": {
+    "active_model": "m1",
+    "execution_mode": "auto_pilot",
+    "session_id": "ls1",
+    "turn_active": true,
+    "workspace": "/repo"
+  },
+  "type": "SessionContextResponse"
+}

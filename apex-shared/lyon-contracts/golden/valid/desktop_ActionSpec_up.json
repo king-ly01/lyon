@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "button": "right",
+    "point": {
+      "x": -100,
+      "y": 200
+    },
+    "primitive": "up"
+  },
+  "type": "ActionSpec"
+}

@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_point_button",
+  "payload": {
+    "button": "thumb",
+    "x": 0,
+    "y": 0
+  },
+  "type": "Point"
+}

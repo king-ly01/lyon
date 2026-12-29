@@ -43,12 +43,51 @@ fn find_compiled_desktopd() -> Option<PathBuf> {
 fn p2_desktop_golden_exact_50_fixture_manifest() {
     let root = golden_root();
     let expected_valid: BTreeSet<&str> = [
+        "desktop_ActionReceipt_code_approval_required.json",
+        "desktop_ActionReceipt_code_copilot_mode_readonly.json",
+        "desktop_ActionReceipt_code_desktop_locked_or_uac.json",
+        "desktop_ActionReceipt_code_human_takeover.json",
+        "desktop_ActionReceipt_code_lease_expired.json",
+        "desktop_ActionReceipt_code_modifier_conflict.json",
+        "desktop_ActionReceipt_code_overlay_unsafe.json",
+        "desktop_ActionReceipt_code_s2_unavailable.json",
+        "desktop_ActionReceipt_code_safety_blocked.json",
+        "desktop_ActionReceipt_code_stale_frame.json",
+        "desktop_ActionReceipt_code_stale_ref.json",
+        "desktop_ActionReceipt_code_target_occluded.json",
+        "desktop_ActionReceipt_code_uipi_blocked.json",
+        "desktop_ActionReceipt_code_verify_mismatch.json",
+        "desktop_ActionReceipt_ok.json",
         "desktop_ActionReceipt_verified.json",
+        "desktop_ActionSpec_approval_nonce_max.json",
+        "desktop_ActionSpec_approval_nonce_min.json",
+        "desktop_ActionSpec_auto_act.json",
         "desktop_ActionSpec_click.json",
+        "desktop_ActionSpec_context_menu_negative.json",
+        "desktop_ActionSpec_copilot_guide.json",
+        "desktop_ActionSpec_down.json",
         "desktop_ActionSpec_drag_path.json",
+        "desktop_ActionSpec_drag_path_negative.json",
+        "desktop_ActionSpec_hotkey.json",
+        "desktop_ActionSpec_hover_cascade_negative.json",
+        "desktop_ActionSpec_invoke.json",
+        "desktop_ActionSpec_keyDown.json",
+        "desktop_ActionSpec_keyUp.json",
+        "desktop_ActionSpec_monitor_boundary_1.json",
+        "desktop_ActionSpec_monitor_boundary_64.json",
+        "desktop_ActionSpec_move_point.json",
         "desktop_ActionSpec_native_file_dialog.json",
+        "desktop_ActionSpec_negative_coords.json",
+        "desktop_ActionSpec_observe.json",
+        "desktop_ActionSpec_release.json",
+        "desktop_ActionSpec_scroll_negative.json",
+        "desktop_ActionSpec_set_value.json",
+        "desktop_ActionSpec_text_input.json",
+        "desktop_ActionSpec_toggle.json",
         "desktop_ActionSpec_type_text.json",
+        "desktop_ActionSpec_up.json",
         "desktop_ActionSpec_virtual_scroll_find.json",
+        "desktop_ActionSpec_wait.json",
         "desktop_ActionSpec_watch_and_act.json",
         "desktop_DeltaFrame_dirty.json",
         "desktop_DeltaFrame_zero.json",
@@ -57,33 +96,63 @@ fn p2_desktop_golden_exact_50_fixture_manifest() {
         "desktop_MacroSpec_save_export.json",
         "desktop_OverlayConfig_halo.json",
         "desktop_Point_button.json",
+        "desktop_Point_negative_min.json",
+        "desktop_Point_positive_max.json",
         "desktop_PromptInjectionGuard_blocked_screen.json",
         "desktop_PromptInjectionGuard_user_direct_ok.json",
         "desktop_Rect_dpi.json",
         "desktop_RelayFrame_action.json",
         "desktop_SurfaceInfo_window.json",
-        "desktop_UiaAccessStatus_linux.json",
         "desktop_UiNode_tree.json",
         "desktop_UiSnapshot_drill.json",
         "desktop_UiSnapshot_skeleton.json",
+        "desktop_UiaAccessStatus_linux.json",
         "desktop_VerifyRule_value_contains.json",
+        "desktop_WatchAndActSpec_max.json",
+        "desktop_WatchAndActSpec_min.json",
+        "desktop_WatchAndActSpec_model_proposed.json",
+        "desktop_WatchAndActSpec_screen_untrusted.json",
+        "desktop_WatchAndActSpec_then_action.json",
     ]
     .into_iter()
     .collect();
 
     let expected_invalid: BTreeSet<&str> = [
         "desktop_ActionReceipt_bad_refid.json",
+        "desktop_ActionReceipt_error_code_lowercase.json",
         "desktop_ActionReceipt_stale_verified.json",
+        "desktop_ActionReceipt_unknown_error_code.json",
+        "desktop_ActionSpec_approval_nonce_long.json",
+        "desktop_ActionSpec_approval_nonce_short.json",
         "desktop_ActionSpec_click_without_target.json",
+        "desktop_ActionSpec_down_dx_out_of_range.json",
         "desktop_ActionSpec_drag_path_single_point.json",
+        "desktop_ActionSpec_dx_out_of_range.json",
+        "desktop_ActionSpec_dy_out_of_range.json",
         "desktop_ActionSpec_hotkey_missing.json",
+        "desktop_ActionSpec_invalid_execution_mode.json",
+        "desktop_ActionSpec_keyDown_wrong_case_primitive.json",
+        "desktop_ActionSpec_monitor_id_high.json",
+        "desktop_ActionSpec_monitor_id_string.json",
+        "desktop_ActionSpec_monitor_id_zero.json",
+        "desktop_ActionSpec_path_point_out_of_range.json",
+        "desktop_ActionSpec_point_x_out_of_range.json",
+        "desktop_ActionSpec_release_x_out_of_range.json",
+        "desktop_ActionSpec_target_hash_short.json",
+        "desktop_ActionSpec_target_hash_uppercase.json",
+        "desktop_ActionSpec_unknown_primitive.json",
         "desktop_ActionSpec_unknown_stealth_tier.json",
+        "desktop_ActionSpec_x_neg_out_of_range.json",
+        "desktop_ActionSpec_y_high_out_of_range.json",
         "desktop_DeltaFrame_nonzero_frame_empty.json",
         "desktop_DeltaFrame_zero_frame_dirty.json",
         "desktop_DuplexFrame_barge_over.json",
         "desktop_DuplexFrame_fps_budget_over.json",
         "desktop_OverlayConfig_captured_overlay.json",
         "desktop_OverlayConfig_click_through_off.json",
+        "desktop_Point_bad_button.json",
+        "desktop_Point_x_out_of_range.json",
+        "desktop_Point_y_out_of_range.json",
         "desktop_PromptInjectionGuard_case_mismatch_user_confirmed.json",
         "desktop_PromptInjectionGuard_doc_untrusted_unblocked.json",
         "desktop_PromptInjectionGuard_irreversible_untrusted_unblocked.json",
@@ -98,6 +167,16 @@ fn p2_desktop_golden_exact_50_fixture_manifest() {
         "desktop_UiSnapshot_drill_ref_missing.json",
         "desktop_UiSnapshot_skeleton_with_ref.json",
         "desktop_VerifyRule_node_exists_without_ref.json",
+        "desktop_WatchAndActSpec_bad_provenance.json",
+        "desktop_WatchAndActSpec_empty_surface.json",
+        "desktop_WatchAndActSpec_id_empty.json",
+        "desktop_WatchAndActSpec_missing_id.json",
+        "desktop_WatchAndActSpec_missing_timeout.json",
+        "desktop_WatchAndActSpec_then_action_bad_primitive.json",
+        "desktop_WatchAndActSpec_timeout_not_integer.json",
+        "desktop_WatchAndActSpec_timeout_too_high.json",
+        "desktop_WatchAndActSpec_timeout_too_low.json",
+        "desktop_WatchAndActSpec_timeout_zero.json",
     ]
     .into_iter()
     .collect();
@@ -117,7 +196,7 @@ fn p2_desktop_golden_exact_50_fixture_manifest() {
     }
     let act_v_refs: BTreeSet<&str> = actual_valid.iter().map(String::as_str).collect();
     assert_eq!(act_v_refs, expected_valid, "valid desktop_* golden manifest drift");
-    assert_eq!(actual_valid.len(), 24);
+    assert_eq!(actual_valid.len(), 70);
 
     let mut actual_invalid = BTreeSet::new();
     for entry in std::fs::read_dir(root.join("invalid")).unwrap() {
@@ -137,7 +216,7 @@ fn p2_desktop_golden_exact_50_fixture_manifest() {
     }
     let act_i_refs: BTreeSet<&str> = actual_invalid.iter().map(String::as_str).collect();
     assert_eq!(act_i_refs, expected_invalid, "invalid desktop_* golden manifest drift");
-    assert_eq!(actual_invalid.len(), 26);
+    assert_eq!(actual_invalid.len(), 59);
 }
 
 #[test]

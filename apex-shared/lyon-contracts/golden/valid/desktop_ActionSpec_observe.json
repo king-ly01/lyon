@@ -1,0 +1,8 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "observe",
+    "surface": "@s0"
+  },
+  "type": "ActionSpec"
+}

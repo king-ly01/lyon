@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "dx": -120,
+    "dy": -400,
+    "primitive": "scroll",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

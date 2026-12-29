@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "deserialize",
+  "payload": {
+    "execution_mode": "ghost_mode",
+    "primitive": "click",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

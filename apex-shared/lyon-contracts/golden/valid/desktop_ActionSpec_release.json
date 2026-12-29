@@ -1,0 +1,8 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "release",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

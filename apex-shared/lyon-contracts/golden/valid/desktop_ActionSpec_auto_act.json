@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "execution_mode": "auto_act",
+    "primitive": "click",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

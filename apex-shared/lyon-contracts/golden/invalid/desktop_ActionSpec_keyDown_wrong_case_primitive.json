@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_action_primitive",
+  "payload": {
+    "primitive": "keydown",
+    "text": "a"
+  },
+  "type": "ActionSpec"
+}

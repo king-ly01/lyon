@@ -221,6 +221,229 @@ func unique[T comparable](items []T) bool {
 	return true
 }
 
+// ---------------------------------------------------------------- live_session
+
+func liveField(name, value string) *Violation {
+	return okIf(nonempty(value), "live_session_required_field", name)
+}
+
+func liveCaps(caps []string) *Violation {
+	if len(caps) == 0 {
+		return vnew("live_session_capabilities", "capabilities must not be empty")
+	}
+	for _, c := range caps {
+		if !nonempty(c) {
+			return vnew("live_session_capabilities", "capabilities entries must not be empty")
+		}
+	}
+	return nil
+}
+
+func liveDescriptor(d *LiveDescriptor) *Violation {
+	if v := liveField("session_id", d.SessionId); v != nil {
+		return v
+	}
+	if v := okIf(d.MinBridgeV >= 1, "live_session_versions", "min_bridge_v must be >= 1"); v != nil {
+		return v
+	}
+	if v := okIf(d.MaxBridgeV >= d.MinBridgeV, "live_session_versions", "max_bridge_v must be >= min_bridge_v"); v != nil {
+		return v
+	}
+	if v := liveCaps(d.Capabilities); v != nil {
+		return v
+	}
+	if v := liveField("hide_mode", d.HideMode); v != nil {
+		return v
+	}
+	return okIf(optNonempty(d.RemoteRelayUrl), "live_session_required_field", "remote_relay_url")
+}
+
+func liveHandshake(h *BridgeHandshakeResponse) *Violation {
+	if v := liveField("host_version", h.HostVersion); v != nil {
+		return v
+	}
+	if v := liveCaps(h.Capabilities); v != nil {
+		return v
+	}
+	return okIf(h.NegotiatedV >= 1, "live_session_versions", "negotiated_v must be >= 1")
+}
+
+func liveSessionContext(c *SessionContextResponse) *Violation {
+	if v := liveField("session_id", c.SessionId); v != nil {
+		return v
+	}
+	if v := liveField("workspace", c.Workspace); v != nil {
+		return v
+	}
+	return liveField("active_model", c.ActiveModel)
+}
+
+func liveRecord(r *LiveRecordRequest) *Violation {
+	if v := liveField("session_id", r.SessionId); v != nil {
+		return v
+	}
+	if v := liveField("action_id", r.ActionId); v != nil {
+		return v
+	}
+	if v := liveField("status", r.Status); v != nil {
+		return v
+	}
+	switch r.Status {
+	case "verified", "uncertain", "blocked":
+	default:
+		return vnew("live_session_record_status", r.Status)
+	}
+	return liveField("summary", r.Summary)
+}
+
+func liveApproval(a *LiveApprovalRequest) *Violation {
+	if v := liveField("session_id", a.SessionId); v != nil {
+		return v
+	}
+	if v := liveField("action_id", a.ActionId); v != nil {
+		return v
+	}
+	if v := liveField("approval_nonce", a.ApprovalNonce); v != nil {
+		return v
+	}
+	return liveField("summary", a.Summary)
+}
+
+func liveEvent(e *LiveEventEnvelope) *Violation {
+	if v := liveField("session_id", e.SessionId); v != nil {
+		return v
+	}
+	if v := liveField("event_type", e.EventType); v != nil {
+		return v
+	}
+	if v := okIf(e.Seq >= 1, "live_session_event", "seq must be >= 1"); v != nil {
+		return v
+	}
+	return okIf(json.Valid([]byte(e.PayloadJson)), "live_session_event", "payload_json must be valid JSON")
+}
+
+func liveWindowRestore(w *WindowRestoreRequest) *Violation {
+	if v := liveField("session_id", w.SessionId); v != nil {
+		return v
+	}
+	return liveField("reason", w.Reason)
+}
+
+func liveLease(l *DesktopLeaseClaim) *Violation {
+	if v := liveField("lease_id", l.LeaseId); v != nil {
+		return v
+	}
+	if v := liveField("session_id", l.SessionId); v != nil {
+		return v
+	}
+	if v := okIf(l.HolderPid >= 1, "live_session_lease", "holder_pid must be >= 1"); v != nil {
+		return v
+	}
+	if v := okIf(l.FencingToken >= 1, "live_session_lease", "fencing_token must be >= 1"); v != nil {
+		return v
+	}
+	return okIf(l.TtlMs >= 1000, "live_session_lease", "ttl_ms must be >= 1000")
+}
+
+func liveSessionCheck(t string, p map[string]any) *Violation {
+	switch t {
+	case "LiveDescriptor":
+		v, err := decode[LiveDescriptor](p)
+		if err != nil {
+			return err
+		}
+		return liveDescriptor(&v)
+	case "BridgeHandshakeResponse":
+		v, err := decode[BridgeHandshakeResponse](p)
+		if err != nil {
+			return err
+		}
+		return liveHandshake(&v)
+	case "SessionContextResponse":
+		v, err := decode[SessionContextResponse](p)
+		if err != nil {
+			return err
+		}
+		return liveSessionContext(&v)
+	case "LiveRecordRequest":
+		v, err := decode[LiveRecordRequest](p)
+		if err != nil {
+			return err
+		}
+		return liveRecord(&v)
+	case "LiveApprovalRequest":
+		v, err := decode[LiveApprovalRequest](p)
+		if err != nil {
+			return err
+		}
+		return liveApproval(&v)
+	case "LiveEventEnvelope":
+		v, err := decode[LiveEventEnvelope](p)
+		if err != nil {
+			return err
+		}
+		return liveEvent(&v)
+	case "WindowRestoreRequest":
+		v, err := decode[WindowRestoreRequest](p)
+		if err != nil {
+			return err
+		}
+		return liveWindowRestore(&v)
+	case "DesktopLeaseClaim":
+		v, err := decode[DesktopLeaseClaim](p)
+		if err != nil {
+			return err
+		}
+		return liveLease(&v)
+	default:
+		return vnew("unknown_type", t)
+	}
+}
+
+// ValidateLiveHandshake enforces the negotiated version window against the descriptor.
+func ValidateLiveHandshake(desc *LiveDescriptor, hs *BridgeHandshakeResponse) *Violation {
+	if !hs.Accepted {
+		return nil
+	}
+	return okIf(hs.NegotiatedV >= desc.MinBridgeV && hs.NegotiatedV <= desc.MaxBridgeV,
+		"live_session_versions",
+		fmt.Sprintf("negotiated_v %d outside [%d, %d]", hs.NegotiatedV, desc.MinBridgeV, desc.MaxBridgeV))
+}
+
+// ValidateLiveLeaseSequence enforces strictly increasing fencing tokens per lease_id.
+func ValidateLiveLeaseSequence(claims []DesktopLeaseClaim) *Violation {
+	seen := map[string]uint64{}
+	for i := range claims {
+		c := &claims[i]
+		if v := liveLease(c); v != nil {
+			return v
+		}
+		if prev, ok := seen[c.LeaseId]; ok && c.FencingToken <= prev {
+			return vnew("live_session_lease",
+				fmt.Sprintf("fencing_token %d not increasing for lease %s", c.FencingToken, c.LeaseId))
+		}
+		seen[c.LeaseId] = c.FencingToken
+	}
+	return nil
+}
+
+// ValidateLiveEventSequence enforces monotonic seq per session_id.
+func ValidateLiveEventSequence(events []LiveEventEnvelope) *Violation {
+	seen := map[string]uint64{}
+	for i := range events {
+		e := &events[i]
+		if v := liveEvent(e); v != nil {
+			return v
+		}
+		if prev, ok := seen[e.SessionId]; ok && e.Seq <= prev {
+			return vnew("live_session_event",
+				fmt.Sprintf("seq %d not monotonic after %d for session %s", e.Seq, prev, e.SessionId))
+		}
+		seen[e.SessionId] = e.Seq
+	}
+	return nil
+}
+
 // ---------------------------------------------------------------- public API
 
 func Validate(contract, typeName string, payload map[string]any) *Violation {
@@ -244,6 +467,8 @@ func Validate(contract, typeName string, payload map[string]any) *Violation {
 		return memoryDagCheck(typeName, payload)
 	case "msghub_reme":
 		return msghubCheck(typeName, payload)
+	case "live_session":
+		return liveSessionCheck(typeName, payload)
 	default:
 		return vnew("unknown_contract", contract)
 	}
@@ -263,6 +488,9 @@ func validateCodeintel(t string, p map[string]any) *Violation  { return codeinte
 func validateMemoryDag(t string, p map[string]any) *Violation  { return memoryDagCheck(t, p) }
 func validateMsghubReme(t string, p map[string]any) *Violation {
 	return msghubCheck(t, p)
+}
+func validateLiveSession(t string, p map[string]any) *Violation {
+	return liveSessionCheck(t, p)
 }
 
 func ValidateBytesSHA256(b []byte, expectedHex string) *Violation {
@@ -1133,6 +1361,22 @@ func desktopCheck(t string, p map[string]any) *Violation {
 			return err
 		}
 		return desktopAction(&v)
+	case "WatchAndActSpec":
+		// Required fields are checked on the raw map so a missing `id` /
+		// `timeout_ms` yields the same domain codes as an empty `id` or an
+		// out-of-window timeout instead of a generic parse error (Rust parity).
+		id, _ := p["id"].(string)
+		if err := okIf(nonempty(id), "desktop_watch_id", "id is required and must not be empty"); err != nil {
+			return err
+		}
+		if err := okIf(watchTimeoutOK(p["timeout_ms"]), "desktop_watch_timeout", "timeout_ms is required and must be an integer in [50, 15000]"); err != nil {
+			return err
+		}
+		v, err := decode[WatchAndActSpec](p)
+		if err != nil {
+			return err
+		}
+		return desktopWatchAndAct(&v)
 	case "MacroSpec":
 		v, err := decode[MacroSpec](p)
 		if err != nil {
@@ -1202,7 +1446,84 @@ func desktopRect(r *Rect) *Violation {
 	return nil
 }
 
-func desktopPoint(_ *Point) *Violation { return nil }
+// watchTimeoutOK mirrors Rust's `Value::as_i64()`: only an integral number in
+// [50, 15000] passes, so floats and strings are rejected identically.
+func watchTimeoutOK(v any) bool {
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case int:
+		f = float64(n)
+	case int64:
+		f = float64(n)
+	case json.Number:
+		parsed, err := n.Float64()
+		if err != nil {
+			return false
+		}
+		f = parsed
+	default:
+		return false
+	}
+	return float64(int64(f)) == f && f >= 50 && f <= 15000
+}
+
+func coordOK(v int32, what string) *Violation {
+	if v < -32768 || v > 32768 {
+		return vnew("desktop_coords", fmt.Sprintf("%s=%d outside [-32768, 32768]", what, v))
+	}
+	return nil
+}
+
+func desktopPoint(p *Point) *Violation {
+	if err := coordOK(p.X, "x"); err != nil {
+		return err
+	}
+	if err := coordOK(p.Y, "y"); err != nil {
+		return err
+	}
+	if p.Button != nil {
+		switch *p.Button {
+		case "left", "right", "middle":
+		default:
+			return vnew("desktop_point_button", *p.Button)
+		}
+	}
+	return nil
+}
+
+func desktopWatchAndAct(w *WatchAndActSpec) *Violation {
+	if err := okIf(nonempty(w.Id), "desktop_watch_id", "id must not be empty"); err != nil {
+		return err
+	}
+	if err := okIf(w.TimeoutMs >= 50 && w.TimeoutMs <= 15000, "desktop_watch_timeout", fmt.Sprintf("timeout_ms=%d outside [50, 15000]", w.TimeoutMs)); err != nil {
+		return err
+	}
+	if err := okIf(optNonempty(w.Surface), "desktop_empty_field", "surface"); err != nil {
+		return err
+	}
+	if err := okIf(optNonempty(w.ExpectText), "desktop_empty_field", "expect_text"); err != nil {
+		return err
+	}
+	if err := okIf(optNonempty(w.ExpectRole), "desktop_empty_field", "expect_role"); err != nil {
+		return err
+	}
+	if err := okIf(optNonempty(w.Provenance), "desktop_empty_field", "provenance"); err != nil {
+		return err
+	}
+	if w.Provenance != nil {
+		switch *w.Provenance {
+		case "user_voice", "user_text", "model_proposed", "screen_untrusted":
+		default:
+			return vnew("desktop_watch_provenance", *w.Provenance)
+		}
+	}
+	if w.ThenAction != nil {
+		return desktopAction(w.ThenAction)
+	}
+	return nil
+}
 
 func desktopSurface(s *SurfaceInfo) *Violation {
 	if err := okIf(isSurfaceID(s.SurfaceId), "desktop_surface_id", s.SurfaceId); err != nil {
@@ -1340,9 +1661,11 @@ func actionNeedsTarget(prim string) bool {
 }
 
 var actionPrimitives = map[string]bool{
-	"invoke": true, "set_value": true, "toggle": true, "click": true, "hold": true,
-	"drag_path": true, "hover_cascade": true, "context_menu": true, "virtual_scroll_find": true,
-	"native_file_dialog": true, "watch_and_act": true, "type_text": true, "hotkey": true,
+	"observe": true, "move": true, "down": true, "up": true, "click": true, "scroll": true,
+	"keyDown": true, "keyUp": true, "text": true, "type_text": true, "wait": true, "release": true,
+	"invoke": true, "set_value": true, "toggle": true, "hold": true, "drag_path": true,
+	"hover_cascade": true, "context_menu": true, "virtual_scroll_find": true,
+	"native_file_dialog": true, "watch_and_act": true, "hotkey": true,
 }
 
 func desktopAction(a *ActionSpec) *Violation {
@@ -1361,6 +1684,37 @@ func desktopAction(a *ActionSpec) *Violation {
 	}
 	if err := okIf(optNonempty(a.SnapshotId), "desktop_snapshot_id", "snapshot_id"); err != nil {
 		return err
+	}
+	if a.Point != nil {
+		if err := desktopPoint(a.Point); err != nil {
+			return err
+		}
+	}
+	for _, c := range []struct {
+		v *int32
+		n string
+	}{{a.X, "x"}, {a.Y, "y"}, {a.Dx, "dx"}, {a.Dy, "dy"}} {
+		if c.v != nil {
+			if err := coordOK(*c.v, c.n); err != nil {
+				return err
+			}
+		}
+	}
+	if a.MonitorId != nil {
+		if err := okIf(*a.MonitorId >= 1 && *a.MonitorId <= 64, "desktop_monitor_id", fmt.Sprintf("monitor_id=%d outside 1..64", *a.MonitorId)); err != nil {
+			return err
+		}
+	}
+	if a.ApprovalNonce != nil {
+		n := len([]rune(*a.ApprovalNonce))
+		if err := okIf(n >= 16 && n <= 128, "desktop_approval_nonce", "approval_nonce must be 16..128 chars"); err != nil {
+			return err
+		}
+	}
+	if a.ExpectedTargetHash != nil {
+		if err := okIf(hex64(*a.ExpectedTargetHash), "desktop_target_hash", *a.ExpectedTargetHash); err != nil {
+			return err
+		}
 	}
 	for i := range a.Path {
 		if err := desktopPoint(&a.Path[i]); err != nil {

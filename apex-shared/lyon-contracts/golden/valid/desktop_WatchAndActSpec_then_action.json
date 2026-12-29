@@ -1,0 +1,13 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "id": "w3",
+    "provenance": "user_text",
+    "then_action": {
+      "primitive": "click",
+      "ref_id": "@s1:e10"
+    },
+    "timeout_ms": 1000
+  },
+  "type": "WatchAndActSpec"
+}

@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_watch_provenance",
+  "payload": {
+    "id": "w1",
+    "provenance": "robot",
+    "timeout_ms": 500
+  },
+  "type": "WatchAndActSpec"
+}
