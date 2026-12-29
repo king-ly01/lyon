@@ -22,6 +22,13 @@ impl KeyboardProtocol {
         Self { vt, armed: std::cell::Cell::new(false), sink: None }
     }
 
+    /// Windows Terminal / ConPTY injects Kitty CSI-u sequences (`\x1b[27;129u`) as raw
+    /// character events into Win32 ReadConsoleInputW, where native KEY_EVENT_RECORD already
+    /// carries Shift/Ctrl/Alt modifiers. Only enable VT keyboard protocols on non-Windows.
+    pub(crate) fn for_host(vt: bool) -> Self {
+        Self::new(!cfg!(windows) && vt)
+    }
+
     /// A console without VT processing prints a raw sequence as text, so nothing is
     /// written there and nothing is popped on the way out.
     pub(crate) fn enable(&self, out: &mut impl Write) -> io::Result<()> {
@@ -111,5 +118,18 @@ mod tests {
         }));
         assert!(crashed.is_err(), "the probe must unwind");
         assert_eq!(String::from_utf8(sink.lock().unwrap().clone()).unwrap(), DISABLE);
+    }
+
+    #[test]
+    fn kbd_p1_for_host_disables_kitty_protocol_on_windows() {
+        let mut out = Vec::new();
+        let protocol = KeyboardProtocol::for_host(true);
+        protocol.enable(&mut out).unwrap();
+        protocol.release(&mut out);
+        if cfg!(windows) {
+            assert!(out.is_empty(), "Windows ConPTY must not emit Kitty CSI-u: {:?}", String::from_utf8_lossy(&out));
+        } else {
+            assert_eq!(String::from_utf8(out).unwrap(), format!("{ENABLE}{DISABLE}"));
+        }
     }
 }

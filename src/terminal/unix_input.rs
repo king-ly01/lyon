@@ -21,7 +21,7 @@ fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
     key(code, modifiers, KeyEventKind::Press)
 }
 
-fn decode_modifiers(mask: u8) -> KeyModifiers {
+fn decode_modifiers(mask: u16) -> KeyModifiers {
     let mask = mask.saturating_sub(1);
     let mut modifiers = KeyModifiers::empty();
     if mask & 1 != 0 {
@@ -50,7 +50,7 @@ fn parse_modifier_param(param: Option<&&[u8]>) -> KeyModifiers {
     let Some(first) = param.split(|b| *b == b':').next() else { return KeyModifiers::NONE };
     std::str::from_utf8(first)
         .ok()
-        .and_then(|s| s.parse::<u8>().ok())
+        .and_then(|s| s.parse::<u16>().ok())
         .map(decode_modifiers)
         .unwrap_or(KeyModifiers::NONE)
 }
@@ -729,6 +729,13 @@ mod tests {
         let mut decoder = Decoder::default();
         assert!(feed(&mut decoder, b"\x1b").is_empty());
         assert!(decoder.take_lone_esc());
+        assert_eq!(code(decoder.pop().unwrap()), (KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn kitty_csiu_esc_with_numlock_modifier_129_decodes_to_esc() {
+        let mut decoder = Decoder::default();
+        decoder.feed(b"\x1b[27;129u");
         assert_eq!(code(decoder.pop().unwrap()), (KeyCode::Esc, KeyModifiers::NONE));
     }
 }

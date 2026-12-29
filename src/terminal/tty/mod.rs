@@ -311,7 +311,7 @@ impl Terminal {
             paste_wanted,
             vt,
             paste_active: std::cell::Cell::new(false),
-            keyboard: KeyboardProtocol::new(vt),
+            keyboard: KeyboardProtocol::for_host(vt),
         };
         guard.setup()?;
         Ok(guard)
