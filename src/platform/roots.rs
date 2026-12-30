@@ -286,7 +286,8 @@ pub fn create_absolute_dir(path: &Path) -> Result<Dir> {
 }
 
 /// The directory the file at `path` belongs in, created private to the user where it is
-/// missing, and the file name; a directory that exists but is open to others is closed.
+/// missing, and the file name; a directory that already exists keeps its own mode, as
+/// it may be shared on purpose and is not Lyon's to close.
 #[cfg(unix)]
 fn private_dir(path: &Path) -> Result<(Dir, String)> {
     let mut parts = absolute(path)?;
@@ -296,16 +297,12 @@ fn private_dir(path: &Path) -> Result<(Dir, String)> {
         .ok_or("path must name a file")?
         .to_owned();
     let mut dir = root_dir()?;
-    let last = parts.len();
-    for (index, part) in parts.iter().enumerate() {
+    for part in parts.iter() {
         dir = match dir.child(part) {
             Ok(dir) => dir,
             Err(error) if missing(error.as_ref()) => dir.create_private(part)?,
             Err(error) => return Err(error),
         };
-        if index + 1 == last && dir.file().metadata()?.mode() & 0o777 != 0o700 {
-            fchmod(dir.file(), Mode::RWXU)?;
-        }
     }
     Ok((dir, name))
 }

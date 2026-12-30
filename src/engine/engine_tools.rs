@@ -439,7 +439,7 @@ impl Engine {
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
-                    || messages[spill_checked..].iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|text| text.contains("\"spilled\":true"))))
+                    || messages[spill_checked..].iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(super::turn_feedback::spilled_footer)))
             {
                 definitions.push(read_output_definition());
             }
@@ -1150,7 +1150,7 @@ impl Engine {
                 call_ids.insert(id.to_owned());
                 let name = call["function"]["name"].as_str().unwrap_or_default();
                 let args = call["function"]["arguments"].as_str().unwrap_or("{}");
-                let error = if calls.len() > MAX_TOOL_CALLS {
+                let error = if !tool_batch_in_cap(calls.len()) {
                     Some(format!("tool call limit exceeded: at most {MAX_TOOL_CALLS} per batch; no calls executed. Split the batch."))
                 } else if let Some(reason) = invalid.get(&index) {
                     Some(format!("tool error: {reason}; not executed. Retry with a unique ID."))

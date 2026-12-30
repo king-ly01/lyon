@@ -10046,6 +10046,42 @@ fn p1_r2_tool_router_fails_closed_and_kv_cache_guard_persists() {
 }
 
 #[test]
+fn active_tool_surface_under_15_cap() {
+    use std::collections::HashSet;
+    let names = [
+        "read_file", "edit_file", "write_file", "apply_patch", "list_dir", "find_files", "grep_search", "load_skill",
+        "web_search", "web_fetch", "browser", "office_create", "shell", "desktop_windows", "desktop_observe",
+        "desktop_act", "update_tasks", "delegate", "read_tool_output", "mcp_github_issues", "recall_memory",
+        "code_symbols", "repo_map",
+    ];
+    let defs: Vec<Value> = names
+        .iter()
+        .map(|name| json!({"type": "function", "function": {"name": name, "description": format!("{name} tool"), "parameters": {"type": "object", "properties": {}}}}))
+        .collect();
+    let known: HashSet<&str> = names.iter().copied().collect();
+    let deny: Vec<String> = Vec::new();
+    // Whatever cap is asked for, the active surface stays in the 8..=15 band, holds only
+    // known names, and never repeats one.
+    for cap in [None, Some(8), Some(12), Some(15), Some(16), Some(40)] {
+        for intent in [
+            "summarise the repository",
+            "debug rust code and edit source files",
+            "desktop screenshot window restore and click",
+            "general task",
+        ] {
+            let (routed, _) = route_tool_definitions_for_intent(&defs, "t_cap", intent, &deny, cap);
+            assert!((8..=15).contains(&routed.len()), "cap={cap:?} intent={intent} routed {} tools", routed.len());
+            let mut seen = HashSet::new();
+            for def in &routed {
+                let name = def["function"]["name"].as_str().unwrap();
+                assert!(known.contains(name), "name drift: {name}");
+                assert!(seen.insert(name), "{name} routed twice");
+            }
+        }
+    }
+}
+
+#[test]
 fn tool_router_keeps_8_to_15_active_across_default_coding_desktop_and_fallback() {
     use std::collections::{HashMap, HashSet};
     let names = [

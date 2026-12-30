@@ -536,7 +536,7 @@ impl Decoder<'_> {
                 for part in calls {
                     let index = part["index"]
                         .as_u64()
-                        .filter(|i| *i <= crate::engine::MAX_TOOL_CALLS as u64)
+                        .filter(|i| crate::engine::tool_call_index_in_cap(*i))
                         .ok_or("invalid tool index")? as usize;
                     let call = self.calls.entry(index).or_insert_with(|| json!({"id":"", "type":"function", "function":{"name":"", "arguments":""}}));
                     if let Some(kind) = part.get("type").filter(|v| !v.is_null())

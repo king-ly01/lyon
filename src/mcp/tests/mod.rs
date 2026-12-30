@@ -13,6 +13,7 @@ fn sanitize_tool_schema_strips_forbidden_top_level_and_invalid_required() {
 
 use super::*;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -1529,7 +1530,8 @@ fn add_and_remove_follow_the_loader_rules_and_keep_every_other_entry() {
     #[cfg(unix)]
     {
         assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        // Only a directory Lyon creates is closed; one that already exists keeps its mode.
+        assert_eq!(mode(path.parent().unwrap()), 0o755, "an existing directory keeps its mode");
         assert_eq!(mode(&xdg), 0o755, "the XDG root keeps its mode");
     }
     assert!(std::fs::read_to_string(&path).unwrap().ends_with("}\n"));
@@ -2372,4 +2374,48 @@ async fn fs_p1_045_reconnect_without_replay_and_cache_clones() {
     assert_eq!(starts.lines().count(), 2, "a cache hit must not respawn servers");
     drop((handle, cached, again, cache));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mcp_win_pathext_and_unix_env_preserved() {
+    // CreateProcess only appends `.exe`: a bare server command such as `npx` must be
+    // resolved through PATH and PATHEXT to the `npx.cmd` that actually exists.
+    let dir = std::env::temp_dir().join(format!(
+        "lyon-pathext-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("npx.CMD"), "@echo off").unwrap();
+    let path = dir.as_os_str();
+    let ext = std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD");
+    // PATHEXT spells the extensions in the case Windows matches them case-insensitively.
+    assert_eq!(super::resolve_pathext("npx", path, ext), Some(dir.join("npx.CMD")));
+    // An empty PATHEXT still means the Windows default list.
+    assert_eq!(
+        super::resolve_pathext("npx", path, std::ffi::OsStr::new("")),
+        Some(dir.join("npx.CMD"))
+    );
+    assert_eq!(super::resolve_pathext("missing", path, ext), None);
+    // A name that already carries its extension is not rewritten.
+    assert_eq!(super::resolve_pathext("npx.cmd", path, ext), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    // On Unix the child is cleared: `npx`/`uvx` still need the home directory for
+    // their cache and a temp directory, and nothing that could carry a secret.
+    #[cfg(unix)]
+    {
+        let mut child = std::process::Command::new("npx");
+        child.env_clear();
+        super::keep_unix_env(&mut child);
+        let kept: Vec<String> = child
+            .get_envs()
+            .filter(|(_, value)| value.is_some())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in super::UNIX_KEEP_ENVS {
+            assert_eq!(kept.iter().any(|n| n == name), std::env::var_os(name).is_some(), "{name}");
+        }
+        assert!(kept.contains(&"HOME".to_owned()) || std::env::var_os("HOME").is_none());
+        assert!(!kept.iter().any(|n| n.contains("KEY") || n.contains("TOKEN")), "{kept:?}");
+    }
 }

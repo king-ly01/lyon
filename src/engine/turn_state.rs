@@ -12,6 +12,14 @@ pub(crate) fn turn_steps(max_tool_calls: usize) -> usize {
 
 pub(crate) const MAX_TOOL_CALLS: usize = 256;
 
+/// The one cap both sides use: a batch of `MAX_TOOL_CALLS` calls is allowed and one
+/// more is refused, so a streamed call's index is `0..MAX_TOOL_CALLS`. The decoder
+/// bounds indices with [`tool_call_index_in_cap`] and the executor bounds the batch
+/// with [`tool_batch_in_cap`]; they agree on the exact boundary.
+pub(crate) fn tool_call_index_in_cap(index: u64) -> bool { index < MAX_TOOL_CALLS as u64 }
+
+pub(crate) fn tool_batch_in_cap(count: usize) -> bool { count <= MAX_TOOL_CALLS }
+
 /// Default per-turn ceiling: a runaway backstop, not a working limit. Like Claude Code,
 /// Codex and Gemini CLI, a turn runs until the model stops calling tools; only an explicit
 /// `--max-tool-calls` (at most 2000) brings back the hard budget, reserve and read guard.

@@ -337,48 +337,49 @@ const PASSAGE_PROBES: usize = 16;
 /// Context lines quoted before and after a candidate.
 const PASSAGE_CONTEXT: usize = 3;
 
-/// `text` with every whitespace run reduced to one space, plus a flag per output byte
-/// telling whether that space replaced a run containing a line break.
-fn fold(text: &str) -> (String, Vec<bool>) {
+/// `text` with every whitespace run reduced to one space, plus per output byte the
+/// number of line breaks in the run that space replaced: a blank line is two, so a
+/// hunk cannot match text that dropped or gained one.
+fn fold(text: &str) -> (String, Vec<u8>) {
     let mut folded = String::with_capacity(text.len());
-    let mut breaks = Vec::with_capacity(text.len());
+    let mut breaks: Vec<u8> = Vec::with_capacity(text.len());
     let mut run: Option<usize> = None;
     for c in text.chars() {
         if c.is_whitespace() {
             match run {
-                Some(index) if c == '\n' => breaks[index] = true,
+                Some(index) if c == '\n' => breaks[index] = breaks[index].saturating_add(1),
                 Some(_) => (),
                 None => {
                     run = Some(folded.len());
                     folded.push(' ');
-                    breaks.push(c == '\n');
+                    breaks.push(u8::from(c == '\n'));
                 }
             }
             continue;
         }
         run = None;
         folded.push(c);
-        breaks.extend(std::iter::repeat_n(false, c.len_utf8()));
+        breaks.extend(std::iter::repeat_n(0u8, c.len_utf8()));
     }
     (folded, breaks)
 }
 
 /// [`fold`] of `content` with the `content` byte behind each byte of the result.
-fn fold_with_offsets(content: &str) -> (String, Vec<u32>, Vec<bool>) {
+fn fold_with_offsets(content: &str) -> (String, Vec<u32>, Vec<u8>) {
     let mut folded = String::with_capacity(content.len());
     let mut offsets = Vec::with_capacity(content.len());
-    let mut breaks = Vec::with_capacity(content.len());
+    let mut breaks: Vec<u8> = Vec::with_capacity(content.len());
     let mut run: Option<usize> = None;
     for (offset, c) in content.char_indices() {
         if c.is_whitespace() {
             match run {
-                Some(index) if c == '\n' => breaks[index] = true,
+                Some(index) if c == '\n' => breaks[index] = breaks[index].saturating_add(1),
                 Some(_) => (),
                 None => {
                     run = Some(folded.len());
                     folded.push(' ');
                     offsets.push(offset as u32);
-                    breaks.push(c == '\n');
+                    breaks.push(u8::from(c == '\n'));
                 }
             }
             continue;
@@ -386,7 +387,7 @@ fn fold_with_offsets(content: &str) -> (String, Vec<u32>, Vec<bool>) {
         run = None;
         folded.push(c);
         offsets.extend((0..c.len_utf8()).map(|i| (offset + i) as u32));
-        breaks.extend(std::iter::repeat_n(false, c.len_utf8()));
+        breaks.extend(std::iter::repeat_n(0u8, c.len_utf8()));
     }
     (folded, offsets, breaks)
 }

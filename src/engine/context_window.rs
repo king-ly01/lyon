@@ -650,10 +650,16 @@ pub(crate) fn normalize_unified_call(call: &mut Value) -> std::result::Result<()
             background = Some(flag);
         }
     }
-    if let Some(mode) = object.get("mode").and_then(Value::as_str) {
-        let flag = match mode { "background" => true, "foreground" | "sync" => false, _ => return Err("invalid shell mode") };
-        if background.is_some_and(|old| old != flag) { return Err("conflicting background selectors"); }
-        background = Some(flag);
+    match object.get("mode") {
+        None => (),
+        Some(Value::String(mode)) => {
+            let flag = match mode.as_str() { "background" => true, "foreground" | "sync" => false, _ => return Err("invalid shell mode") };
+            if background.is_some_and(|old| old != flag) { return Err("conflicting background selectors"); }
+            background = Some(flag);
+        }
+        // A mode of any other type is a bad request, not an absent one: dropped here it
+        // would reach the shell tool as an unknown argument, or run in the wrong mode.
+        Some(_) => return Err("shell mode must be a string: \"background\" or \"foreground\""),
     }
     let Some(background) = background else { return Ok(()) };
     let mut next = args.clone();
@@ -1259,4 +1265,27 @@ pub(crate) fn extract_identifiers(region: &str) -> Vec<String> {
         }
     }
     names
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::normalize_unified_call;
+    use serde_json::json;
+
+    #[test]
+    fn non_string_mode_not_silently_dropped_rb3() {
+        for mode in [json!(true), json!(1), json!(null), json!(["background"]), json!("async")] {
+            let mut call = json!({"id":"c1","type":"function","function":{"name":"shell","arguments":format!(r#"{{"command":"echo hi","mode":{mode}}}"#)}});
+            let error = normalize_unified_call(&mut call).unwrap_err();
+            assert!(error.contains("mode"), "{error}");
+            // The rejected call is left as it arrived: the key was not dropped, the
+            // call was not re-routed, and the model gets to correct it.
+            assert_eq!(call["function"]["name"], "shell");
+            assert!(call["function"]["arguments"].as_str().unwrap().contains("\"mode\""));
+        }
+        let mut ok = json!({"id":"c2","type":"function","function":{"name":"shell","arguments":r#"{"command":"echo hi","mode":"background"}"#}});
+        assert!(normalize_unified_call(&mut ok).is_ok());
+        assert_eq!(ok["function"]["name"], "background_run");
+        assert!(!ok["function"]["arguments"].as_str().unwrap().contains("\"mode\""));
+    }
 }

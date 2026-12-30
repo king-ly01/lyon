@@ -1393,3 +1393,22 @@ assert os.waitpid(pid, 0)[1] == 0'";
         .expect("the process survived a normal Task::drop");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_bg_drain_sets_terminal_after_settle_rb6() {
+    let tasks = memory();
+    // The shell exits at once; the background sleep holds the pipes open for 30 s, so
+    // only a bounded drain lets the task settle while the sleep still runs.
+    let id = run(&tasks, "a", "printf 'done\\n'; sleep 30 &").await;
+    let started = std::time::Instant::now();
+    let result = until(&tasks, &id, |v| v["status"] == "exited").await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(8), "drain was not bounded");
+    assert_eq!(result["output"], "done\n");
+    // The terminal status comes with every readable byte in: the wait resolves at
+    // once with the same final output, never a Running record or a timeout.
+    let waited = manage(&tasks, "a", "wait", &id, None).await.unwrap();
+    assert_eq!(waited["timed_out"], false);
+    assert_eq!(waited["exit_code"], 0);
+    assert_eq!(waited["output"], "done\n");
+}

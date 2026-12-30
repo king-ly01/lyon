@@ -2,20 +2,20 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::ChildStdout;
 use tokio::sync::Mutex as AsyncMutex;
 
 mod http;
+mod stdio;
 #[cfg(test)]
 pub(crate) use http::test_probe as http_test_probe;
+use stdio::*;
 
 const CONFIG_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
@@ -421,7 +421,7 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
         if command.is_empty()
             || command.len() > 4096
             || command.chars().any(char::is_control)
-            || (command.contains('/') && !command.starts_with('/'))
+            || !bare_or_absolute(command)
         {
             return Err(
                 "MCP command must be an absolute path or a bare name without control characters"
@@ -740,140 +740,6 @@ pub(crate) fn set_enabled(path: &Path, name: &str, enabled: bool) -> crate::Resu
         }
         Ok(())
     })
-}
-
-// Never relay raw stderr into the transcript or model: it can contain
-// tokens, arbitrary control sequences and copies of request bodies.
-struct StderrDrain {
-    task: tokio::task::JoinHandle<()>,
-    hint: Arc<std::sync::Mutex<Option<&'static str>>>,
-}
-
-/// The one phrase of a server's stderr that may reach the transcript, from a fixed
-/// list matched on lowercased text; `None` when nothing known is in it. Raw text is
-/// never kept: it can carry tokens, control sequences and copies of request bodies.
-pub(crate) fn stderr_hint(text: &str) -> Option<&'static str> {
-    const HINTS: &[&str] = &[
-        "permission denied",
-        "module not found",
-        "cannot find module",
-        "no such file or directory",
-        "address already in use",
-        "connection refused",
-        "command not found",
-        "syntax error",
-        "syntaxerror",
-        "modulenotfounderror",
-        "module not founderror",
-    ];
-    let text = text.to_ascii_lowercase();
-    HINTS.iter().copied().find(|hint| text.contains(hint))
-}
-
-impl StderrDrain {
-    fn start(mut pipe: tokio::process::ChildStderr) -> Self {
-        let hint = Arc::new(std::sync::Mutex::new(None));
-        let slot = hint.clone();
-        let task = tokio::spawn(async move {
-            let mut bytes = [0; 4096];
-            // The tail of the previous read is looked at again, so a phrase that a
-            // read boundary splits (`permission de|nied`) is still recognised.
-            let mut carry = Vec::new();
-            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut pipe, &mut bytes).await {
-                if n == 0 { break; }
-                let mut text = carry;
-                text.extend_from_slice(&bytes[..n]);
-                let reason = stderr_hint(&String::from_utf8_lossy(&text));
-                carry = text[text.len().saturating_sub(24)..].to_vec();
-                let mut previous = slot.lock().unwrap_or_else(|e| e.into_inner());
-                *previous = reason.or(*previous).or(Some("output redacted"));
-            }
-        });
-        Self { task, hint }
-    }
-}
-
-impl Drop for StderrDrain {
-    fn drop(&mut self) { self.task.abort(); }
-}
-
-struct StdioSession {
-    stderr: StderrDrain,
-    child: Child,
-    group: crate::platform::Group,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Drop for StdioSession {
-    fn drop(&mut self) {
-        self.group.kill();
-        let _ = self.child.start_kill();
-    }
-}
-
-fn command_path(command: &std::process::Command) -> Option<&OsStr> {
-    command
-        .get_envs()
-        .find(|(name, _)| {
-            name.to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case("PATH"))
-        })
-        .and_then(|(_, value)| value)
-}
-
-fn child_path(kept: Option<&OsStr>, inherited: Option<OsString>) -> OsString {
-    kept.filter(|value| !value.is_empty())
-        .map(OsStr::to_os_string)
-        .or_else(|| inherited.filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| DEFAULT_PATH.into())
-}
-
-impl StdioSession {
-    fn spawn(config: &StdioConfig) -> crate::Result<Self> {
-        let mut command = Command::new(&config.command);
-        command.args(&config.args).env_clear();
-        #[cfg(not(windows))]
-        crate::platform::apply_extra_env(command.as_std_mut());
-        #[cfg(windows)]
-        crate::platform::keep_basics(&mut command);
-        let kept = command_path(command.as_std_mut()).map(OsStr::to_os_string);
-        command.env(
-            "PATH",
-            child_path(kept.as_deref(), std::env::var_os("PATH")),
-        );
-        command
-            .envs(&config.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        crate::platform::own_group(&mut command);
-        let mut child = command
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| format!("could not be started ({:?})", error.kind()))?;
-        let group = crate::platform::Group::of(&child).ok_or("could not be started")?;
-        let stdin = child.stdin.take().ok_or("could not be started")?;
-        let stdout = child.stdout.take().ok_or("could not be started")?;
-        let stderr = StderrDrain::start(child.stderr.take().ok_or("missing stderr")?);
-        Ok(Self {
-            stderr,
-            child,
-            group,
-            stdin,
-            stdout: BufReader::new(stdout),
-        })
-    }
-
-    async fn send(&mut self, message: &str) -> Result<(), &'static str> {
-        let mut line = message.to_owned();
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|_| "closed its input")?;
-        self.stdin.flush().await.map_err(|_| "closed its input")
-    }
 }
 
 enum Connection {
