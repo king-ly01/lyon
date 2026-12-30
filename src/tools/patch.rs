@@ -543,16 +543,36 @@ fn tolerant_match(
     let (haystack, offsets, haystack_breaks) = fold_with_offsets(content);
     // A space that stands for a line break on one side must on the other too: a
     // single-line target never spans two lines, a multi-line one never collapses.
-    let mut hits = haystack.match_indices(&needle).filter(|(found, _)| {
+    let breaks_agree = |found: &usize, exact: bool| {
         haystack_breaks[*found..*found + needle.len()]
             .iter()
             .zip(&needle_breaks)
-            .all(|(h, n)| h == n)
-    });
-    let (found, _) = hits.next()?;
-    if unique && hits.next().is_some() {
-        return None;
-    }
+            .all(|(h, n)| {
+                if exact {
+                    *h == *n
+                } else {
+                    (*h > 0) == (*n > 0)
+                }
+            })
+    };
+    let mut hits = haystack
+        .match_indices(&needle)
+        .filter(|(found, _)| breaks_agree(found, true));
+    let (found, _) = match hits.next() {
+        Some(hit) if !(unique && hits.next().is_some()) => hit,
+        _ => {
+            // No match keeps every blank line exactly: a target that dropped or gained
+            // one is still accepted when it is the only match once blank lines are ignored.
+            let mut loose = haystack
+                .match_indices(&needle)
+                .filter(|(found, _)| breaks_agree(found, false));
+            let hit = loose.next()?;
+            if loose.next().is_some() {
+                return None;
+            }
+            hit
+        }
+    };
     let mut start = offsets[found] as usize;
     let mut end = offsets[found + needle.len() - 1] as usize + 1;
     // Indentation the target carries is the file's to keep: it joins the replaced range

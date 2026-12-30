@@ -300,7 +300,18 @@ fn private_dir(path: &Path) -> Result<(Dir, String)> {
     for part in parts.iter() {
         dir = match dir.child(part) {
             Ok(dir) => dir,
-            Err(error) if missing(error.as_ref()) => dir.create_private(part)?,
+            Err(error) if missing(error.as_ref()) => {
+                // Close only the directory this call creates; one another process
+                // created first keeps its own mode.
+                let created = match mkdirat(dir.file(), part, Mode::RWXU) {
+                    Ok(()) => true,
+                    Err(Errno::EXIST) => false,
+                    Err(error) => return Err(error.into()),
+                };
+                let next = dir.child(part)?;
+                if created { fchmod(next.file(), Mode::RWXU)?; }
+                next
+            }
             Err(error) => return Err(error),
         };
     }

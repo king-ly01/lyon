@@ -4095,7 +4095,8 @@ fn atomic_config_creates_private_directories_and_replaces_files_in_place() {
 
     std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
     atomic_config(&dir.join("mcp.json"), b"{}\n").unwrap();
-    assert_eq!(mode(&dir), 0o700);
+    // An existing directory keeps its mode: only directories Lyon creates are closed.
+    assert_eq!(mode(&dir), 0o755);
     assert_eq!(mode(&xdg), before);
     assert_eq!(mode(&dir.join("keys")), 0o700);
     std::fs::remove_dir_all(&xdg).unwrap();

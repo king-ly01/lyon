@@ -593,9 +593,9 @@ fn read_value(store: &Store, session: &str, args: &Value) -> Result<String> {
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches(['\r', '\n']);
-        // A line that already carries this number (a whole-file read is numbered `N: `)
-        // is shown as it is; it would otherwise read `L12: 12: ...`.
-        let prefix = if text.starts_with(&format!("{total}: ")) { String::new() } else { format!("L{total}: ") };
+        // Every page line carries its `L{n}: ` number, so a paged numbered read
+        // (`301: ...`) and a plain one are cited the same way.
+        let prefix = format!("L{total}: ");
         let room = PAGE_BYTES.saturating_sub(FOOTER_BYTES + out.len() + prefix.len() + 1);
         // A page that starts inside a line continues from that byte.
         let start = if total == offset && offset_byte > 0 {

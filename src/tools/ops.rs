@@ -809,7 +809,9 @@ impl Tools {
                 let whole = start.is_none()
                     && end.is_none()
                     && !args["full"].as_bool().unwrap_or(false);
-                let text = if whole { read_whole(file)? } else {
+                // Mid-turn the whole read is numbered like a range, so the spilled
+                // output can be paged with `read_tool_output`; elsewhere it is an outline.
+                let text = if whole && !self.spill_capture { read_whole(file)? } else {
                     numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX), self.spill_capture)?
                 };
                 Ok((text, Vec::new()))

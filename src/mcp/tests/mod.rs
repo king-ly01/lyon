@@ -992,10 +992,25 @@ async fn registry_handshakes_lists_and_calls_over_clean_stdio() {
         registry.call("mcp__fixture__echo", "").await.unwrap(),
         "ECHO:"
     );
-    assert_eq!(
-        registry.call("mcp__fixture__env", "{}").await.unwrap(),
-        "FAKE,PATH"
+    let env: Vec<String> = registry
+        .call("mcp__fixture__env", "{}")
+        .await
+        .unwrap()
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    // Unix servers keep the baseline HOME/LANG/PATH/USER keys plus TMPDIR when the host
+    // sets it; every other host variable, secrets included, is stripped.
+    assert!(
+        env.iter().all(|key| matches!(
+            key.as_str(),
+            "FAKE" | "HOME" | "LANG" | "PATH" | "TMPDIR" | "USER"
+        )),
+        "{env:?}"
     );
+    for key in ["FAKE", "PATH"] {
+        assert!(env.iter().any(|value| value == key), "{env:?}");
+    }
     assert_eq!(
         registry
             .call(&tool_name("fixture", "a.b"), "{}")
@@ -1469,6 +1484,12 @@ fn add_and_remove_follow_the_loader_rules_and_keep_every_other_entry() {
     .to_string();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, &original).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        path.parent().unwrap(),
+        PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
 

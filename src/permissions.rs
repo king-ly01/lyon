@@ -626,6 +626,13 @@ mod tests {
     #[test]
     fn write_then_read_returns_every_field_and_a_partial_file_only_its_own() {
         let dir = Dir::new("round-trip");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // An existing directory is not Lyon's to close: start it open so the test
+            // proves it keeps the mode it already had.
+            std::fs::set_permissions(&dir.0, PermissionsExt::from_mode(0o755)).unwrap();
+        }
         let path = dir.0.join(FILE);
         let full = Permissions {
             autosafe: false,
@@ -648,13 +655,15 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+            // The parent already existed before the write: only a directory Lyon
+            // creates itself is closed.
             assert_eq!(
                 std::fs::metadata(path.parent().unwrap())
                     .unwrap()
                     .permissions()
                     .mode()
                     & 0o777,
-                0o700
+                0o755
             );
         }
         let change = Change {
