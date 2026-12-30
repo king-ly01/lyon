@@ -667,11 +667,11 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             }
             Event::Key(key) if !state.snapshot && !state.has_modal_or_menu()
                 && key.kind == KeyEventKind::Press
-                && matches!(key.code, KeyCode::Char('l' | 'L'))
-                && key.modifiers.contains(KeyModifiers::ALT) => Action::Preview("/voice live".into()),
+                && voice_live_shortcut(&key) => Action::Preview("/voice live".into()),
             Event::Key(key)
                 if voice_record_shortcut(&key)
                     && key.kind == KeyEventKind::Press
+                    && !state.has_modal_or_menu()
                     && voice_rec.is_none()
                     && voice_stt.is_none()
                     && !state.snapshot =>

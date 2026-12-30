@@ -661,7 +661,10 @@ pub(crate) fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<(
                 ("end_line", Kind::Line),
             ],
         ),
-        "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
+        "shell" => (
+            &["command"],
+            &[("timeout_secs", Kind::Timeout), ("shell_type", Kind::Text)],
+        ),
         "desktop_windows" => (&[], &[]),
         "desktop_observe" => (&[], &[("include_image", Kind::Flag)]),
         "desktop_act" => (&["action"], &[("target", Kind::Text)]),

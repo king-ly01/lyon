@@ -265,14 +265,50 @@ pub(crate) fn voice_capture_ready_with(
     }
 }
 
-pub(crate) fn voice_record_shortcut(key: &KeyEvent) -> bool {
+/// Whether `LYON_DARWIN_GLYPH_SHORTCUTS` turns the macOS glyph matches off.
+pub(crate) fn darwin_glyph_opt_out(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+/// macOS sends `√` for `Option+V` and `¬` for `Option+L` when the keyboard layout keeps
+/// its own characters, so the glyph counts as the shortcut unless it is turned off.
+pub(crate) fn darwin_glyph_shortcuts() -> bool {
+    cfg!(target_os = "macos")
+        && !darwin_glyph_opt_out(std::env::var("LYON_DARWIN_GLYPH_SHORTCUTS").ok().as_deref())
+}
+
+pub(crate) fn voice_record_shortcut_with(key: &KeyEvent, darwin_glyphs: bool) -> bool {
     key.code == KeyCode::F(8)
         || (matches!(key.code, KeyCode::Char('v' | 'V'))
             && key.modifiers.contains(KeyModifiers::ALT))
+        || (darwin_glyphs
+            && key.code == KeyCode::Char('√')
+            && !key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+pub(crate) fn voice_record_shortcut(key: &KeyEvent) -> bool {
+    voice_record_shortcut_with(key, darwin_glyph_shortcuts())
+}
+
+pub(crate) fn voice_live_shortcut_with(key: &KeyEvent, darwin_glyphs: bool) -> bool {
+    (matches!(key.code, KeyCode::Char('l' | 'L')) && key.modifiers.contains(KeyModifiers::ALT))
+        || (darwin_glyphs
+            && key.code == KeyCode::Char('¬')
+            && !key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+pub(crate) fn voice_live_shortcut(key: &KeyEvent) -> bool {
+    voice_live_shortcut_with(key, darwin_glyph_shortcuts())
 }
 
 pub(crate) fn voice_usage() -> &'static str {
-    "用法：/voice 打开语音配置（内置 SenseVoice-Small 离线模型，自动安装）· Alt+V / F8 录音（Enter 结束 · Esc 取消）· Alt+L 或 /voice live（免提连续对话）· /voice setup | lang | speak | reflex | subtitles | daemon | autosend | polish | vad | glossary | config | help · /voice <音频路径>"
+    if cfg!(target_os = "macos") {
+        "用法：/voice 打开语音配置（内置 SenseVoice-Small 离线模型，自动安装）· Option+V / F8 录音（Enter 结束 · Esc 取消；字形 √ 同效）· Option+L 或 /voice live（免提连续对话；字形 ¬ 同效）· LYON_DARWIN_GLYPH_SHORTCUTS=off 只认 Option 组合键 · /voice setup | lang | speak | reflex | subtitles | daemon | autosend | polish | vad | glossary | config | help · /voice <音频路径>"
+    } else {
+        "用法：/voice 打开语音配置（内置 SenseVoice-Small 离线模型，自动安装）· Alt+V / F8 录音（Enter 结束 · Esc 取消）· Alt+L 或 /voice live（免提连续对话）· /voice setup | lang | speak | reflex | subtitles | daemon | autosend | polish | vad | glossary | config | help · /voice <音频路径>"
+    }
 }
 
 pub(crate) fn insert_voice_completion_text(state: &mut State, text: &str) {

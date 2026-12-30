@@ -168,7 +168,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/forget"), "/forget", "删除记忆：/forget 关键词"),
     (Command::Local("/skills"), "/skills", "列出可用技能"),
     (Command::Local("/skills"), "/skill", "列出可用技能（/skills 别名）"),
-    (Command::Local("/voice"), "/voice", "语音配置与录音（Alt+V / F8 按已就绪配置录音，Alt+L 连续对话）：/voice [live|model|lang|speak|reflex|daemon|音频路径]"),
+    (Command::Local("/voice"), "/voice", if cfg!(target_os = "macos") { "语音配置与录音（Option+V / F8 按已就绪配置录音，Option+L 连续对话；Option 被键盘布局占用时按字形 √ / ¬，LYON_DARWIN_GLYPH_SHORTCUTS=off 关闭字形匹配）：/voice [live|model|lang|speak|reflex|daemon|音频路径]" } else { "语音配置与录音（Alt+V / F8 按已就绪配置录音，Alt+L 连续对话）：/voice [live|model|lang|speak|reflex|daemon|音频路径]" }),
     (Command::Local("/desktop"), "/desktop", "Lyonfall 原生桌面反射与屏幕感知：/desktop [windows|observe|reflex <指令>|note <内容>]"),
     (Command::Local("/live"), "/live", "启动 Lyon Live 面板（4 层 fail-closed 校验通过才执行）：/live [--mode auto_act|copilot_guide] [--hide-mode minimize|withdraw|none] [--sidecar 路径] [--pubkey HEX] [-- 面板参数]"),
     (Command::Local("/mcps"), "/mcps", "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除"),
@@ -363,8 +363,8 @@ pub(crate) enum Action {
 /// Shortcut cheat sheet printed by `?` on an empty draft: key, description.
 const CHEAT_SHEET: &[(&str, &str)] = &[
     ("Shift+Tab", "切换执行模式 auto → accept-edits → plan"),
-    ("Alt+V / F8", "按已就绪的语音配置开始录音（Enter 结束 · Esc 取消；未就绪时提示配置）"),
-    ("Alt+L", "开启/关闭免提连续实时语音对话（/voice live）"),
+    (if cfg!(target_os = "macos") { "Option+V / F8" } else { "Alt+V / F8" }, "按已就绪的语音配置开始录音（Enter 结束 · Esc 取消；未就绪时提示配置）"),
+    (if cfg!(target_os = "macos") { "Option+L" } else { "Alt+L" }, "开启/关闭免提连续实时语音对话（/voice live）"),
     ("Ctrl+R", "搜索历史输入"),
     ("F6", "复制最近回复（/copy N 复制倒数第 N 条）"),
     ("Tab", "补全命令或 @ 文件引用"),
@@ -425,7 +425,7 @@ const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
         ("reload", "重新加载本地 Hooks / Agents / 扩展"),
     ]),
     ("/voice", &[
-        ("live", "开启/关闭免提连续实时语音对话（Alt+L）"),
+        ("live", if cfg!(target_os = "macos") { "开启/关闭免提连续实时语音对话（Option+L；LYON_DARWIN_GLYPH_SHORTCUTS=off 关闭字形匹配）" } else { "开启/关闭免提连续实时语音对话（Alt+L）" }),
         ("model", "切换本地原生小模型或 /connect 外部语音模型"),
         ("lang", "设置语音识别语种（auto/zh/en/ja/ko/...）"),
         ("speak", "开关回复精简语音播报（on|off|stop）"),

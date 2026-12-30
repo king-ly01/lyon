@@ -344,7 +344,7 @@ impl Tools {
             specs.push((
                 "shell",
                 &shell_description,
-                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"background":{"type":"boolean","default":false,"description":"Start the command as a managed background task (same as background_run)."}}),
+                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"background":{"type":"boolean","default":false,"description":"Start the command as a managed background task (same as background_run)."},"shell_type":{"type":"string","enum":["auto","cmd","pwsh","powershell","git_bash"],"default":"auto","description":"Windows only: which shell runs the command. auto and cmd use cmd.exe, pwsh PowerShell 7, powershell Windows PowerShell, git_bash Git for Windows' bash. A command spanning several lines runs from a temporary script instead of being joined with `&`. Ignored on Unix."}}),
                 json!(["command"]),
             ));
             specs.push((
@@ -474,12 +474,10 @@ impl Tools {
         }
         if name == "shell" {
             let _permit = SHELL_SLOTS.acquire().await?;
-            let timeout = shell_timeout_for(args["command"].as_str().unwrap_or(""), args["timeout_secs"].as_u64());
-            return Ok((
-                self.run_shell(args["command"].as_str().unwrap(), timeout)
-                    .await?,
-                Vec::new(),
-            ));
+            let command = args["command"].as_str().unwrap_or("");
+            let shell_type = platform::ShellType::parse(args["shell_type"].as_str().unwrap_or(""))?;
+            let timeout = shell_timeout_for(command, args["timeout_secs"].as_u64());
+            return Ok((self.run_shell_with(command, timeout, shell_type).await?, Vec::new()));
         }
         let permit = FILE_SLOTS.acquire().await?;
         let is_edit = matches!(name, "write_file" | "edit_file" | "apply_patch");
@@ -1253,11 +1251,23 @@ impl Tools {
     }
 
     pub(crate) fn shell_command(&self, command: &str) -> crate::Result<tokio::process::Command> {
-        Ok(self.shell_std(command)?.into())
+        self.shell_command_typed(command, platform::ShellType::Auto)
+    }
+
+    pub(crate) fn shell_command_typed(
+        &self,
+        command: &str,
+        shell_type: platform::ShellType,
+    ) -> crate::Result<tokio::process::Command> {
+        Ok(self.shell_std(command, shell_type)?.into())
     }
 
     /// A sandbox-confined shell process for internal helpers that need direct stdio.
-    pub(crate) fn shell_std(&self, command: &str) -> crate::Result<std::process::Command> {
+    pub(crate) fn shell_std(
+        &self,
+        command: &str,
+        shell_type: platform::ShellType,
+    ) -> crate::Result<std::process::Command> {
         let configured = crate::profiles::extra_env();
         let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
         // Workspace-write under bubblewrap writes temporary files into a private
@@ -1277,6 +1287,7 @@ impl Tools {
                 .iter()
                 .map(|d| (d.path.as_path(), d.dir.as_ref()))
                 .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
+            shell_type,
         )?;
         cmd.env_clear();
         if custom.is_none() && !private_tmp && (self.sandbox == SandboxPolicy::WorkspaceWrite
@@ -1333,7 +1344,13 @@ impl Tools {
         Ok(cmd)
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
+        self.run_shell_with(command, timeout, platform::ShellType::Auto)
+            .await
+    }
+
+    pub(crate) async fn run_shell_with(&self, command: &str, timeout: Duration, shell_type: platform::ShellType) -> crate::Result<String> {
         // WIN-P0-10: the executor's own transcript. Every script that reaches a shell is
         // recorded before it runs, so a test can prove a refusal or a cancelled approval
         // left nothing at the executor at all, without trusting the absence of side effects.
@@ -1346,7 +1363,8 @@ impl Tools {
                 .await.map_err(|_| ShellTimeout)??;
             return self.shell_result(limit, out, err, Some(code));
         }
-        self.run_cold_shell(command, timeout, limit).await
+        self.run_cold_shell_with(command, timeout, limit, shell_type)
+            .await
     }
 
     /// Whether a command may run in the warm shell pool. A delegated child's shell runs
@@ -1363,7 +1381,13 @@ impl Tools {
         eligible
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_cold_shell(&self, command: &str, timeout: Duration, limit: usize) -> crate::Result<String> {
+        self.run_cold_shell_with(command, timeout, limit, platform::ShellType::Auto)
+            .await
+    }
+
+    pub(crate) async fn run_cold_shell_with(&self, command: &str, timeout: Duration, limit: usize, shell_type: platform::ShellType) -> crate::Result<String> {
         use std::process::Stdio;
         #[cfg(unix)]
         struct Cutoff<R> {
@@ -1397,7 +1421,7 @@ impl Tools {
                 tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut this.inner), cx, buf)
             }
         }
-        let mut command = self.shell_command(command)?;
+        let mut command = self.shell_command_typed(command, shell_type)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

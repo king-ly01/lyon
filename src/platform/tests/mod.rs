@@ -670,17 +670,17 @@ fn hook_cmd_line_preserves_the_whole_command_as_one_raw_argument() {
 fn cmd_line_keeps_quotes_and_selects_the_utf8_code_page() {
     assert_eq!(
         cmd_line("curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid"),
-        "/D /S /C \"chcp 65001 >nul & curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid\""
+        "/D /S /C \"chcp 65001 >nul 2>&1 & curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid\""
     );
     assert_eq!(
         cmd_line("dir 中文"),
-        "/D /S /C \"chcp 65001 >nul & dir 中文\""
+        "/D /S /C \"chcp 65001 >nul 2>&1 & dir 中文\""
     );
 }
 
 #[test]
 fn cmd_line_preserves_quoted_paths_and_empty_arguments_verbatim() {
-    let expected = |command: &str| format!("/D /S /C \"chcp 65001 >nul & {command}\"");
+    let expected = |command: &str| format!("/D /S /C \"chcp 65001 >nul 2>&1 & {command}\"");
     for command in [
         r#""C:\Program Files\Lyon\lyon.exe" --version"#,
         r#"helper.exe "" "two words" """#,
@@ -691,17 +691,15 @@ fn cmd_line_preserves_quoted_paths_and_empty_arguments_verbatim() {
     }
 }
 
+/// A command spanning several lines runs from a script instead: see
+/// `win_multiline_and_bare_bash_guard`.
 #[test]
-fn cmd_line_runs_each_line_and_drops_control_characters() {
-    assert_eq!(
-        cmd_line("cd \\tmp\r\n\r\ndir /b\n"),
-        "/D /S /C \"chcp 65001 >nul & cd \\tmp & dir /b\""
-    );
+fn cmd_line_drops_control_characters_and_blank_lines() {
     assert_eq!(
         cmd_line("echo a\0b\x07\tc\x7f"),
-        "/D /S /C \"chcp 65001 >nul & echo ab\tc\""
+        "/D /S /C \"chcp 65001 >nul 2>&1 & echo ab\tc\""
     );
-    assert_eq!(cmd_line(" \n\t\n"), "/D /S /C \"chcp 65001 >nul\"");
+    assert_eq!(cmd_line("  "), "/D /S /C \"chcp 65001 >nul 2>&1\"");
 }
 
 /// Under the former `(...)` wrapper cmd.exe answered `) was unexpected at this time.`
@@ -711,40 +709,11 @@ fn cmd_line_runs_each_line_and_drops_control_characters() {
 fn cmd_line_does_not_wrap_the_command_in_a_block() {
     assert_eq!(
         cmd_line("echo done)"),
-        "/D /S /C \"chcp 65001 >nul & echo done)\""
+        "/D /S /C \"chcp 65001 >nul 2>&1 & echo done)\""
     );
     assert_eq!(
         cmd_line("python -c \"print(\\\")\\\")\""),
-        "/D /S /C \"chcp 65001 >nul & python -c \"print(\\\")\\\")\"\""
-    );
-    assert_eq!(
-        cmd_line("echo Files copied (3 of 10)\r\necho done)"),
-        "/D /S /C \"chcp 65001 >nul & echo Files copied (3 of 10) & echo done)\""
-    );
-}
-
-/// Once the lines are joined, `rem note & echo after` is all one comment, so a
-/// comment line would hide every line after it; labels such as `:: note` swallow the
-/// line the same way.
-#[test]
-fn cmd_line_drops_comment_lines_and_keeps_look_alikes() {
-    assert_eq!(
-        cmd_line("rem check\r\n:: note\r\n@REM note\r\n:label\r\necho after\r\n"),
-        "/D /S /C \"chcp 65001 >nul & echo after\""
-    );
-    assert_eq!(
-        cmd_line("echo before\nrem tail\n"),
-        "/D /S /C \"chcp 65001 >nul & echo before\""
-    );
-    assert_eq!(
-        cmd_line("rem only\n:: note"),
-        "/D /S /C \"chcp 65001 >nul\""
-    );
-    assert_eq!(
-        cmd_line(
-            "@ echo on\nfor %f in (a) do rem %f\necho \"rem not a comment\"\nremarkable\nremote.exe\n"
-        ),
-        "/D /S /C \"chcp 65001 >nul & @ echo on & for %f in (a) do rem %f & echo \"rem not a comment\" & remarkable & remote.exe\""
+        "/D /S /C \"chcp 65001 >nul 2>&1 & python -c \"print(\\\")\\\")\"\""
     );
 }
 

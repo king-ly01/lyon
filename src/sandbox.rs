@@ -167,6 +167,7 @@ impl SandboxPolicy {
         text: &str,
         root: Root<'a>,
         extra: impl Iterator<Item = Root<'a>>,
+        shell_type: platform::ShellType,
     ) -> Result<Command> {
         let network = Self::network_policy();
         if network == "invalid" {
@@ -177,7 +178,7 @@ impl SandboxPolicy {
         if deny_network && self == Self::Off {
             return Err("LYON_SHELL_NETWORK=deny: network isolation unavailable".into());
         }
-        self.filesystem_shell(text, root, extra, deny_network)
+        self.filesystem_shell(text, root, extra, deny_network, shell_type)
     }
 
     /// Whether a workspace-write shell on this host writes temporary files into a private
@@ -186,7 +187,14 @@ impl SandboxPolicy {
         self == Self::WorkspaceWrite && self.backend() == "bwrap"
     }
 
-    fn filesystem_shell<'a>(self, text: &str, root: Root<'a>, extra: impl Iterator<Item = Root<'a>>, _deny_network: bool) -> Result<Command> {
+    fn filesystem_shell<'a>(
+        self,
+        text: &str,
+        root: Root<'a>,
+        extra: impl Iterator<Item = Root<'a>>,
+        _deny_network: bool,
+        shell_type: platform::ShellType,
+    ) -> Result<Command> {
         if self == Self::Off {
             #[cfg(target_os = "macos")]
             if _deny_network {
@@ -195,7 +203,7 @@ impl SandboxPolicy {
                 wrapped_shell(&mut command, text);
                 return Ok(command);
             }
-            let mut command = platform::shell_command(text);
+            let mut command = platform::shell_command_typed(text, shell_type)?;
             command.current_dir(root.0);
             #[cfg(target_os = "linux")]
             if _deny_network {
@@ -707,7 +715,7 @@ mod linux {
         fn backend_status_and_shell_agree_on_this_kernel() {
             for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::ReadOnly] {
                 let (path, dir) = temp_root("agree");
-                let result = policy.shell("exit 0", (&path, &dir), std::iter::empty());
+                let result = policy.shell("exit 0", (&path, &dir), std::iter::empty(), crate::platform::ShellType::Auto);
                 match policy.backend() {
                     "landlock" | "bwrap" => assert!(result.is_ok(), "{policy:?}: {result:?}"),
                     "unavailable" => {
@@ -739,7 +747,7 @@ mod linux {
             let (extra, extra_dir) = temp_root("ll-extra");
             let shell = |policy: SandboxPolicy, text: String| {
                 let mut command = policy
-                    .shell(&text, (&ws, &ws_dir), std::iter::empty())
+                    .shell(&text, (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                     .unwrap();
                 run(&mut command)
             };
@@ -779,6 +787,7 @@ mod linux {
                     ),
                     (&ws, &ws_dir),
                     Some((extra.as_path(), &extra_dir)).into_iter(),
+                    crate::platform::ShellType::Auto,
                 )
                 .unwrap();
             let (ok, output) = run(&mut command);
@@ -947,7 +956,7 @@ b.close()
             };
             let (ok, text) = run(
                 &mut SandboxPolicy::WorkspaceWrite
-                    .shell(&command("allow"), (&ws, &ws_dir), std::iter::empty())
+                    .shell(&command("allow"), (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                     .unwrap(),
             );
             assert!(ok, "allowed workspace cannot reach listeners: {text}");
@@ -963,7 +972,7 @@ b.close()
             assert_eq!(&byte, b"x");
             let (ok, text) = run(
                 &mut SandboxPolicy::ReadOnly
-                    .shell(&command("deny"), (&ws, &ws_dir), std::iter::empty())
+                    .shell(&command("deny"), (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                     .unwrap(),
             );
             assert!(ok, "read-only did not deny every network path: {text}");
@@ -1051,7 +1060,7 @@ b.close()
                 socket_path.display()
             );
             let mut command = SandboxPolicy::WorkspaceWrite
-                .shell(&text, (&ws, &ws_dir), std::iter::empty())
+                .shell(&text, (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                 .unwrap();
             let (ok, output) = run(&mut command);
             assert!(ok, "explicit deny did not deny every network path: {output}");
@@ -1078,7 +1087,7 @@ mod windows_tests {
         for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::ReadOnly] {
             assert_eq!(policy.backend(), "unavailable");
             let error = policy
-                .shell("echo ran> marker.txt", (&path, &root), std::iter::empty())
+                .shell("echo ran> marker.txt", (&path, &root), std::iter::empty(), crate::platform::ShellType::Auto)
                 .err()
                 .expect("refused");
             let error = error.to_string();
@@ -1089,7 +1098,7 @@ mod windows_tests {
             assert!(!path.join("marker.txt").exists(), "{policy:?} started a command");
         }
         let mut command = SandboxPolicy::Off
-            .shell("echo ran> marker.txt", (&path, &root), std::iter::empty())
+            .shell("echo ran> marker.txt", (&path, &root), std::iter::empty(), crate::platform::ShellType::Auto)
             .unwrap();
         let output = command.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

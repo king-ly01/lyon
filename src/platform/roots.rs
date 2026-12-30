@@ -1104,31 +1104,22 @@ pub fn shell_command(command: &str) -> std::process::Command {
     }
 }
 
-/// The argument line `shell_command` hands `cmd.exe` on Windows, passed raw so the quotes
-/// inside `command` reach the shell as written. AutoRun is off, the UTF-8 code page is
-/// selected first so `dir` and the like report in UTF-8, the lines of `command` run in
-/// order joined with `&`, and control characters that would cut the line short are dropped.
-///
-/// The lines are not wrapped in a `(...)` block: inside one, every `)` outside quotes
-/// closes the block, so `echo done)` or `python -c "print(\")\")"` died with
-/// `) was unexpected at this time.` under a wrapper. Comment lines are dropped because
-/// `rem` and labels swallow the rest of the line they are on, which would hide every
-/// line joined after them.
-#[cfg(any(windows, test))]
-fn cmd_line(command: &str) -> String {
-    let joined = command
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !is_comment_line(line))
-        .collect::<Vec<_>>()
-        .join(" & ");
-    let joined: String = joined
-        .chars()
-        .filter(|c| *c == '\t' || !c.is_control())
-        .collect();
-    if joined.is_empty() {
-        raw_cmd_line("chcp 65001 >nul")
-    } else {
-        raw_cmd_line(&format!("chcp 65001 >nul & {joined}"))
+/// The shell command for `command` run by `shell_type`. Unix has one POSIX shell and runs
+/// everything through it, so the request is ignored there; on Windows the plan picks the
+/// program and the argument line, and refuses a bare `bash` that would hit
+/// `System32\bash.exe`.
+pub fn shell_command_typed(
+    command: &str,
+    shell_type: ShellType,
+) -> crate::Result<std::process::Command> {
+    #[cfg(windows)]
+    {
+        win_command(win_plan(command, shell_type)?)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shell_type;
+        Ok(shell_command(command))
     }
 }
 
