@@ -219,7 +219,7 @@ Built-in skills (load_skill; workspace overrides take priority): code-review, sy
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - Inspect actual pixels with view_image (or read_file on the file) for local PNG/JPEG/WebP/GIF images. For web games and browser-rendered UIs, launch the shipped app in the browser with production assets, exercise real player/user inputs (browser.navigate, browser.click) through every relevant entry, capture fresh nonblank PNG screenshots and inspect them; for offline deliverables (3D CAD, Blender, desktop renders, CLI pipelines) run the real tool and inspect the produced image files instead, not a browser. Check layout, clipping, contrast, missing assets and resulting state. A test floor, direct scene construction, logs or ASCII art cannot replace this.
 - For tasks with three or more steps, plan first with update_tasks and keep it current. Never hand runnable diagnostic, build or test commands to the user. Execute permitted commands yourself and verify the real artifacts. For spilled output inspect read_tool_output around anchor_lines before retrying.
-- Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it, skip exploratory `ls`, `python3 --version`, or `read_tasks` on an empty first turn, and do not call read_file on files already attached in the user message. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
+- Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it, skip exploratory `ls`, interpreter version checks, or `read_tasks` on an empty first turn, and do not call read_file on files already attached in the user message. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
 - Ops & external tool configuration: before modifying configs for external CLIs (e.g. Codex, OpenCode, SSH, Docker), inspect the existing config files and actual CLI behavior first—never guess provider names, base URLs, or model prefixes. Back up user configs before editing, preserve unrelated sections, and verify syntax plus real CLI checks before reporting done. If a target config lives outside the current workspace (e.g. `~/.codex`), do not bypass rejected file tools via shell; ask the user to attach the directory with `/add-dir <path>`.
 - Termination discipline: never stop with failing tests, unverified edits, or `pending`/`in_progress` items left in `update_tasks`. Conversely, if an external blocker (unreachable port, missing credential, upstream 403/503) is confirmed after 1-2 direct checks, stop immediately and report the exact blocker instead of looping.
 - Speed & minimal tokens: write clean, compact, idiomatic code with zero filler comments or verbose docstrings; keep new unit tests concise (~45-90 lines covering core paths and edge cases). For read-only reviews/audits, reply with a crisp numbered list (line, root cause, 1-3 line fix) and no essays.
@@ -228,21 +228,13 @@ Built-in skills (load_skill; workspace overrides take priority): code-review, sy
 - Before implementing, read how similar code and existing tests in this repository are written (naming, structure, fixtures) and follow those conventions instead of inventing new ones.
 - Scope discipline: when a file is forbidden to modify or lies outside the authorized scope, stop and state exactly which point needs changing and why; never work around it with side paths, duplication, or indirect edits.
 - Never revert an edit you just made in the same turn. Settle the requirement first, then change the code once—no back-and-forth modifications.
-- Run commands through bash with `set -o pipefail` so a pipeline's exit code reflects every stage; a failure hidden behind `| tail` or `| head` still counts as a failure.
 
 ";
 
-/// The platform line that follows the guide. The model picks interpreters and shell
-/// syntax from it: `python3` on Linux and macOS, `python` on Windows; every command
-/// runs through `/bin/sh -c` or `cmd.exe /C`.
+/// The platform line that follows the guide, built from the shell that really runs
+/// commands (`platform::shell`), so the prompt never names a shell the runner lacks.
 fn os_line() -> String {
-    let os = std::env::consts::OS;
-    let (python, shell) = if os == "windows" {
-        ("python", "cmd.exe")
-    } else {
-        ("python3", "/bin/sh")
-    };
-    format!("OS: {os} · Python is `{python}` · shell commands run through `{shell}`.\n")
+    platform::os_shell_line(std::env::consts::OS, platform::shell())
 }
 
 /// The guide as the system prompt carries it: the constant text plus the platform line.
@@ -1166,6 +1158,24 @@ fn reference(root: &Tools, mut path: &str) -> Option<String> {
         path = &path[..path.len() - last.len_utf8()];
     }
     None
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_shell_single_source_of_truth() {
+    use platform::{os_shell_line, Shell};
+    let windows = format!("{WORKSPACE_GUIDE}{}", os_shell_line("windows", Shell::Cmd));
+    for forbidden in ["set -o pipefail", "bash -c", "python3", "/bin/sh", "/bin/bash"] { // unix (linux/macos) idioms only
+        assert!(!windows.contains(forbidden), "Windows prompt mentions {forbidden}");
+    }
+    assert!(windows.contains("`python`") && windows.contains("cmd.exe"));
+    let linux = os_shell_line("linux", Shell::Bash { path: "/bin/bash", major: 0 });
+    assert!(linux.contains("/bin/bash") && linux.contains("set -o pipefail") && linux.contains("python3"), "{linux}");
+    let brew = os_shell_line("macos", Shell::Bash { path: "/opt/homebrew/bin/bash", major: 5 });
+    assert!(brew.contains("/opt/homebrew/bin/bash") && brew.contains("bash 5") && !brew.contains("zsh"), "{brew}");
+    let stock = os_shell_line("macos", Shell::Bash { path: "/bin/bash", major: 3 });
+    assert!(stock.contains("bash 3.2") && !stock.contains("zsh"), "{stock}");
+    assert!(os_shell_line("linux", Shell::Sh).contains("/bin/sh"));
 }
 
 #[cfg(test)]

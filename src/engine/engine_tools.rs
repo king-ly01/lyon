@@ -1,5 +1,13 @@
 use super::*;
 
+/// The `tasks` items of `update_tasks` and `tasks`: one typed schema for every provider.
+pub(crate) fn task_item_schema() -> Value {
+    json!({"type":"array","maxItems":32,"items":{"type":"object","properties":{
+        "text":{"type":"string"},"id":{"type":"string"},"priority":{"type":"string","enum":["high","medium","low"]},
+        "status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]}},
+        "required":["text","status"],"additionalProperties":false}})
+}
+
 impl Engine {
     /// `session` is the stored conversation this run belongs to (a subagent has none, so it
     /// runs detached); `track` is the session whose `/open` list receives file tool activity,
@@ -101,9 +109,7 @@ impl Engine {
                 definitions.push(json!({"type":"function","function":{"name":"read_tasks","description":"Read the current session checklist.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}));
             }
             if !plan {
-                definitions.push(definition("update_tasks", "Replace the task checklist.", json!({"tasks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
-                    "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
-                    "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}}})));
+                definitions.push(definition("update_tasks", "Replace the task checklist.", json!({"tasks":task_item_schema()})));
             }
             {
                 let can_read = !plan || self.status.is_some() || self.tools.is_some();
@@ -123,11 +129,9 @@ impl Engine {
                     actions.push("subagents");
                 }
                 if can_read || can_manage || can_records {
-                    let mut tasks_schema = json!({"type":"array","maxItems":32,"items":{"type":"object","properties":{
-                        "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
-                        "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}});
+                    let mut tasks_schema = task_item_schema();
                     if plan {
-                        tasks_schema = json!({"type":"array","maxItems":0,"items":{}});
+                        tasks_schema = json!({"type":"array","maxItems":0,"items":{"type":"string"}});
                     }
                     definitions.push(json!({"type":"function","function":{
                         "name":"tasks",

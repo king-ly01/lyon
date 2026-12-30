@@ -172,7 +172,7 @@ pub(crate) fn schema(max: usize, write: bool) -> Value {
         "orchestrate",
         "Run independent agents in parallel/fanout, pass reports through a pipeline, or run a bounded review_loop with planner, executor and independent reviewer tasks. Tasks are read-only by default; set writable: true for an isolated worktree, and permissions (subject to parent policy and approval) to request a shell. Role: explore, audit, core, reviewer, or installed agent. Model: parent or configured route. Workspace: relative subdirectory.",
         json!({
-            "mode":{"enum":["parallel","fanout","pipeline","review_loop"]},"tasks":{"type":"array","minItems":1,"maxItems":max,"items":{"type":"object","additionalProperties":false,"required":["role","prompt"],"properties":properties}}
+            "mode":{"type":"string","enum":["parallel","fanout","pipeline","review_loop"]},"tasks":{"type":"array","minItems":1,"maxItems":max,"items":{"type":"object","additionalProperties":false,"required":["role","prompt"],"properties":properties}}
         }),
     );
     def["function"]["parameters"]["required"] = json!(["mode", "tasks"]);

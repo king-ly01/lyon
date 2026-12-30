@@ -305,7 +305,7 @@ pub(crate) fn schema() -> Value {
     size["anyOf"] = json!([{"required":["min_bytes"]},{"required":["max_bytes"]}]);
     let mut field = check(
         "json_field",
-        json!({"pointer":{"type":"string","description":"RFC 6901"},"exists":{"type":"boolean"},"equals":{}}),
+        json!({"pointer":{"type":"string","description":"RFC 6901"},"exists":{"type":"boolean"},"equals":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}}),
         &["pointer"],
     );
     field["anyOf"] = json!([{"required":["exists"]},{"required":["equals"]}]);

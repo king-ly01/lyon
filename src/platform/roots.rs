@@ -991,21 +991,95 @@ pub fn data_root() -> Result<PathBuf> {
     }
 }
 
-/// The shell every command runs through: `/bin/bash -c` with `pipefail` set first when
-/// bash is there, else `/bin/sh -c`, on Unix, under a `022` umask so new files are `0644`
-/// and directories `0755` whatever this program inherited; `cmd.exe /C` on Windows.
+/// The shell every command runs through and the one the prompt names: `cmd.exe` on
+/// Windows; `/bin/bash` on Unix when it is there, with a Homebrew `bash >= 4` preferred on
+/// macOS; else `/bin/sh`. Commands run under a `022` umask so new files are `0644` and
+/// directories `0755` whatever this program inherited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Each platform constructs its own variant; the others exist for the prompt tests.
+#[allow(dead_code)]
+pub enum Shell {
+    Cmd,
+    /// `path` is the bash binary; `major` is 0 when the version was not probed.
+    Bash { path: &'static str, major: u8 },
+    Sh,
+}
+
+static SHELL: std::sync::OnceLock<Shell> = std::sync::OnceLock::new();
+
+pub fn shell() -> Shell {
+    *SHELL.get_or_init(|| {
+        #[cfg(windows)]
+        { Shell::Cmd }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if shell_is_bash() { Shell::Bash { path: "/bin/bash", major: 0 } } else { Shell::Sh }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            homebrew_bash()
+                .map(|(path, major)| Shell::Bash { path, major })
+                .unwrap_or(if shell_is_bash() { Shell::Bash { path: "/bin/bash", major: 3 } } else { Shell::Sh })
+        }
+    })
+}
+
+/// Apple ships `bash` 3.2; a Homebrew `bash >= 4` is used when installed.
+#[cfg(target_os = "macos")]
+fn homebrew_bash() -> Option<(&'static str, u8)> {
+    for path in ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"] {
+        let Ok(output) = std::process::Command::new(path).arg("--version").output() else { continue };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let Some(rest) = text.split("version ").nth(1) else { continue };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(major) = digits.parse::<u8>()
+            && output.status.success()
+            && major >= 4
+        {
+            return Some((path, major));
+        }
+    }
+    None
+}
+
+/// The prompt's platform line, from the shell that really runs the commands.
+pub fn os_shell_line(os: &str, shell: Shell) -> String {
+    match shell {
+        Shell::Cmd => format!(
+            "OS: {os} · Python is `python` (the interpreter has no version suffix) · shell commands run through `cmd.exe /C`, never a Unix shell: no bash, no `pipefail`, no Unix list commands (`dir` lists a directory) and no Unix paths; use native cmd.exe syntax or `powershell -NoProfile -Command` for PowerShell. Stdin is closed.\n"
+        ),
+        Shell::Bash { path, major } => {
+            let version = match major {
+                0 => String::new(),
+                3 => " (bash 3.2)".to_owned(),
+                major => format!(" (bash {major})"),
+            };
+            format!(
+                "OS: {os} · Python is `python3` · shell commands run through `{path}`{version} with `set -o pipefail` set first, so a pipeline fails when any of its steps fails and `| tail` or `| head` never hides the exit status.\n"
+            )
+        }
+        Shell::Sh => format!(
+            "OS: {os} · Python is `python3` · shell commands run through `/bin/sh`: a pipeline's exit status is that of its last step, so check the exit status before piping the output.\n"
+        ),
+    }
+}
+
 pub fn shell_command(command: &str) -> std::process::Command {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let mut shell = if shell_is_bash() {
-            let mut bash = std::process::Command::new("/bin/bash");
-            bash.arg("-c").arg(format!("set -o pipefail; {command}"));
-            bash
-        } else {
-            let mut sh = std::process::Command::new("/bin/sh");
-            sh.args(["-c", command]);
-            sh
+        let mut shell = match shell() {
+            Shell::Bash { path, .. } => {
+                let mut bash = std::process::Command::new(path);
+                bash.arg("-c").arg(format!("set -o pipefail; {command}"));
+                bash
+            }
+            Shell::Sh => {
+                let mut sh = std::process::Command::new("/bin/sh");
+                sh.args(["-c", command]);
+                sh
+            }
+            Shell::Cmd => std::process::Command::new("cmd.exe"),
         };
         // SAFETY: `umask` is a system call; nothing between it and the return allocates
         // or takes a lock.
@@ -1109,7 +1183,7 @@ pub fn interactive_shell() -> PathBuf {
     }
 }
 
-/// Whether `/bin/bash` is there to run: the shell [`shell_command`] goes through when it is.
+/// Whether `/bin/bash` is there to run.
 #[cfg(unix)]
 pub fn shell_is_bash() -> bool {
     std::fs::metadata("/bin/bash").is_ok_and(|meta| {
@@ -1119,18 +1193,13 @@ pub fn shell_is_bash() -> bool {
 }
 
 /// The sentence the shell tool's description ends with, naming the shell that runs.
-pub fn shell_note() -> &'static str {
-    #[cfg(unix)]
-    {
-        if shell_is_bash() {
-            " Runs through /bin/bash with `set -o pipefail`: a pipeline fails when any of its steps fails, so `| tail` or `| head` never hides the exit status, and `$PIPESTATUS` is available."
-        } else {
-            " Runs through /bin/sh: a pipeline's exit status is that of its last step, so check the exit status before piping the output."
-        }
-    }
-    #[cfg(windows)]
-    {
+pub fn shell_note() -> String {
+    match shell() {
+        Shell::Bash { path, .. } => format!(" Runs through {path} with `set -o pipefail`: a pipeline fails when any of its steps fails, so `| tail` or `| head` never hides the exit status, and `$PIPESTATUS` is available."),
+        Shell::Sh => " Runs through /bin/sh: a pipeline's exit status is that of its last step, so check the exit status before piping the output.".to_owned(),
+        Shell::Cmd =>
         r#" Runs through cmd.exe. To leave a desktop app running, use shell with start "" "C:\path\app.exe" <NUL >NUL 2>&1. background_run kills descendants when its launcher exits. Windows PowerShell 5.1 reads a UTF-8 script without BOM in the legacy ANSI code page, so a .ps1 containing non-ASCII text fails with errors like `Missing closing '}'`; write_file adds the BOM to such scripts automatically, and `powershell -File script.ps1` then runs them as intended."#
+        .to_owned(),
     }
 }
 

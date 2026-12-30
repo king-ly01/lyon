@@ -79,7 +79,49 @@ const APPROVED_LOG_KEYS: &[&str] = &[
     "usage", "task_id", "status", "origin", "version", "reason_count", "input_tokens",
     "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens",
     "cost_usd", "duration_ms", "reason_code", "approval", "sandbox", "backend",
+    "host_os", "runtime", "provider", "error_kind",
 ];
+
+/// The class of a tool failure, from its message alone: never the message itself.
+pub fn error_kind(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    let hit = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    if hit(&["timed out", "timeout", "deadline"]) {
+        "timeout"
+    } else if hit(&["denied", "not permitted", "blocked", "forbidden", "approval", "403"]) {
+        "permission_denied"
+    } else if hit(&["not found", "no such file", "unknown mcp", "404"]) {
+        "not_found"
+    } else if hit(&["429", "rate limit", "503", "502", "overloaded"]) {
+        "provider_unavailable"
+    } else if hit(&["401", "unauthorized", "invalid api key", "invalid_api_key"]) {
+        "auth"
+    } else if hit(&["invalid", "requires", "takes no arguments", "unexpected", "cannot be"]) {
+        "invalid_arguments"
+    } else if hit(&["utf-8", "utf8", "is a directory", "too large", "exceeds"]) {
+        "io"
+    } else {
+        "other"
+    }
+}
+
+/// A failed tool call as metadata only: which host, runtime, provider, model and tool,
+/// and the class of failure. No message text is logged, and every string passes the
+/// same redaction as the rest of the log, so a key pasted into a name never lands.
+pub fn tool_failure(provider: &str, model: &str, tool: &str, kind: &str) {
+    record("warn", "tool_failure", tool_failure_fields(provider, model, tool, kind));
+}
+
+fn tool_failure_fields(provider: &str, model: &str, tool: &str, kind: &str) -> Value {
+    json!({
+        "host_os": std::env::consts::OS,
+        "runtime": "rust",
+        "provider": provider,
+        "model": model,
+        "tool": tool,
+        "error_kind": kind,
+    })
+}
 
 fn sanitize_string(text: &str) -> String {
     let mut clean = crate::store::redact_output(text);
@@ -241,5 +283,25 @@ mod tests {
         assert!(!raw.contains("private-document"));
         assert_eq!(extra["model"], "provider/model-x");
         assert_eq!(extra["reason_count"], 2);
+    }
+
+    #[test]
+    fn tool_failure_telemetry_is_redacted_metadata_only() {
+        let mut fields = tool_failure_fields("openai", "gpt-4o token=canary-secret", "read_file", "auth");
+        sanitize(&mut fields);
+        let raw = fields.to_string();
+        assert!(!raw.contains("canary-secret"), "{raw}");
+        assert!(fields.get("model").is_none(), "a model name carrying a secret is dropped");
+        assert_eq!(fields["host_os"], std::env::consts::OS);
+        assert_eq!(fields["runtime"], "rust");
+        assert_eq!(fields["provider"], "openai");
+        assert_eq!(fields["tool"], "read_file");
+        assert_eq!(fields["error_kind"], "auth");
+        let mut clean = tool_failure_fields("anthropic", "claude-sonnet-4", "edit_file", error_kind("HTTP 429 rate limit"));
+        sanitize(&mut clean);
+        assert_eq!(clean["model"], "claude-sonnet-4");
+        assert_eq!(clean["error_kind"], "provider_unavailable");
+        assert_eq!(error_kind("401 unauthorized"), "auth");
+        assert_eq!(error_kind("timed out after 30s"), "timeout");
     }
 }
