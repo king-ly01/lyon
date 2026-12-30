@@ -84,7 +84,7 @@ fn table(v: &Value) -> Result<Vec<&[Value]>> {
     }
     Ok(rows)
 }
-pub(super) fn create(v: &Value) -> Result<Vec<u8>> {
+pub(crate) fn create(v: &Value) -> Result<Vec<u8>> {
     let format = v["format"].as_str().ok_or("missing format")?;
     if !v["path"]
         .as_str()
@@ -219,7 +219,7 @@ fn word(p: &mut Package, v: &Value) -> Result<&'static str> {
     )?;
     Ok(main)
 }
-pub(super) fn col(mut n: usize) -> String {
+pub(crate) fn col(mut n: usize) -> String {
     let mut s = String::new();
     while n > 0 {
         n -= 1;

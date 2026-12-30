@@ -2,6 +2,7 @@
 //!
 //! - Trigger types: `Interval` (cron/interval seconds), `FileWatch` (workspace-confined SHA-256
 //!   change detection via `read_confined_file_bytes`), `DesktopEvent` (M2/M6 surface text match).
+//!   `Webhook` (local token event, used by event-driven Hidden Bots).
 //! - **Zero background CPU/RAM when no routines are active**: no scheduler task is spawned until
 //!   at least one enabled routine is explicitly started.
 //! - Pre-create workspace boundary validation (`ensure_path_outside_workspace_before_create`),
@@ -44,6 +45,7 @@ pub enum RoutineTrigger {
     Interval { interval_secs: u64 },
     FileWatch { rel_paths: Vec<String> },
     DesktopEvent { surface: String, contains_text: String },
+    Webhook { token: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,7 +74,7 @@ pub struct RoutineRunReceipt {
 }
 
 pub fn validate_routine_id(id: &str) -> io::Result<()> {
-    if !id.starts_with("rt_")
+    if !(id.starts_with("rt_") || id.starts_with("hb_"))
         || id.len() < 5
         || id.len() > 48
         || !id
@@ -81,7 +83,22 @@ pub fn validate_routine_id(id: &str) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid routine id `{id}` (must match rt_[a-z0-9_]{{2,45}})"),
+            format!("invalid routine id `{id}` (must match (rt_|hb_)[a-z0-9_]{{2,45}})"),
+        ));
+    }
+    Ok(())
+}
+
+/// Webhook tokens are local-only capability strings: 8..=64 chars, URL-safe alphabet.
+pub fn validate_webhook_token(token: &str) -> io::Result<()> {
+    if !(8..=64).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "webhook token must be 8..=64 chars of [A-Za-z0-9_-]",
         ));
     }
     Ok(())
@@ -177,6 +194,7 @@ pub fn validate_routine_spec(spec: &RoutineSpec) -> io::Result<()> {
                 ));
             }
         }
+        RoutineTrigger::Webhook { token } => validate_webhook_token(token)?,
     }
     Ok(())
 }
@@ -298,8 +316,7 @@ impl LocalRoutineStore {
             *existing = spec.clone();
         } else {
             if list.len() >= MAX_ROUTINES_PER_WORKSPACE {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!("routine cap ({MAX_ROUTINES_PER_WORKSPACE}) reached"),
                 ));
             }
@@ -347,6 +364,86 @@ impl LocalRoutineStore {
         }
         Ok(())
     }
+
+    fn results_path(&self) -> PathBuf {
+        self.root.join(format!("{}.routine_results.json", self.workspace_id))
+    }
+
+    fn load_results_locked(&self) -> io::Result<BTreeMap<String, RoutineRunReceipt>> {
+        let p = self.results_path();
+        if !p.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let raw = std::fs::read(&p)?;
+        serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Persists the latest dispatch result for a routine/hidden bot (bounded, atomic, locked).
+    pub fn save_last_result(&self, receipt: &RoutineRunReceipt) -> io::Result<()> {
+        validate_routine_id(&receipt.routine_id)?;
+        let _lock = self.lock()?;
+        let mut map = self.load_results_locked()?;
+        map.insert(receipt.routine_id.clone(), receipt.clone());
+        while map.len() > MAX_ROUTINES_PER_WORKSPACE {
+            let Some(victim) = map.keys().next().cloned() else { break };
+            map.remove(&victim);
+        }
+        let bytes = serde_json::to_vec_pretty(&map)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write_private(&self.root, &self.results_path(), &self.workspace_id, &bytes)
+    }
+
+    /// Reads the last persisted dispatch result for a single routine/hidden bot.
+    pub fn last_result(&self, id: &str) -> io::Result<Option<RoutineRunReceipt>> {
+        validate_routine_id(id)?;
+        let _lock = self.lock()?;
+        Ok(self.load_results_locked()?.remove(id))
+    }
+
+    /// Lists every persisted dispatch result (read-only: creates zero files).
+    pub fn list_results_read_only(store_root: &Path, workspace_root: &Path) -> io::Result<Vec<RoutineRunReceipt>> {
+        let canon_ws = ensure_path_outside_workspace_before_create(store_root, workspace_root)?;
+        let ws_id = workspace_id_for_root(&canon_ws)?;
+        let p = store_root.join(format!("{ws_id}.routine_results.json"));
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read(&p)?;
+        let map: BTreeMap<String, RoutineRunReceipt> =
+            serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(map.into_values().collect())
+    }
+}
+
+/// Atomic 0600 temp-write + fsync + rename + parent-dir fsync (shared by store files).
+pub(crate) fn atomic_write_private(
+    root: &Path,
+    dest: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    use std::io::Write;
+    let seq = ROUTINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!(".{prefix}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_dir(root)
 }
 
 /// Evaluates whether any watched file in `workspace_root` changed since `prev_hashes` using
@@ -447,6 +544,7 @@ pub struct LocalRoutineEngine {
     shutdown_rx: watch::Receiver<bool>,
     drain_wakeup: Arc<tokio::sync::Notify>,
     desktop_tx: tokio::sync::broadcast::Sender<(String, String)>,
+    webhook_tx: tokio::sync::broadcast::Sender<String>,
     policy: RiskPolicyEngine,
 }
 
@@ -455,14 +553,21 @@ impl LocalRoutineEngine {
         let cap = max_concurrency.max(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (desktop_tx, _) = tokio::sync::broadcast::channel(64);
-        let mut rp = RiskPolicy::default();
-        rp.readable_roots = vec![workspace_root.clone()];
-        if allow_write {
-            rp.max_tier = RiskTier::ReversibleWrite;
-            rp.writable_roots = vec![workspace_root.clone()];
-        } else {
-            rp.max_tier = RiskTier::ReadOnly;
-        }
+        let (webhook_tx, _) = tokio::sync::broadcast::channel(64);
+        let rp = RiskPolicy {
+            readable_roots: vec![workspace_root.clone()],
+            writable_roots: if allow_write {
+                vec![workspace_root.clone()]
+            } else {
+                Vec::new()
+            },
+            max_tier: if allow_write {
+                RiskTier::ReversibleWrite
+            } else {
+                RiskTier::ReadOnly
+            },
+            ..RiskPolicy::default()
+        };
         let policy = RiskPolicyEngine::new(rp);
         Self {
             workspace_root,
@@ -474,6 +579,7 @@ impl LocalRoutineEngine {
             shutdown_rx,
             drain_wakeup: Arc::new(tokio::sync::Notify::new()),
             desktop_tx,
+            webhook_tx,
             policy,
         }
     }
@@ -496,6 +602,11 @@ impl LocalRoutineEngine {
         self.desktop_tx
             .send((surface.to_owned(), observed_text.to_owned()))
             .unwrap_or(0)
+    }
+
+    /// Broadcasts a local webhook token event to any active `Webhook` trigger (Hidden Bots).
+    pub fn dispatch_webhook_event(&self, token: &str) -> usize {
+        self.webhook_tx.send(token.to_owned()).unwrap_or(0)
     }
 
     fn enforce_policy(&self, spec: &RoutineSpec, workspace_root: &Path, allow_write: bool) -> io::Result<()> {
@@ -658,6 +769,7 @@ impl LocalRoutineEngine {
         let ws = self.workspace_root.clone();
         let aw = self.allow_write;
         let mut desktop_rx = self.desktop_tx.subscribe();
+        let mut webhook_rx = self.webhook_tx.subscribe();
 
         let handle = tokio::spawn(async move {
             match spec.trigger.clone() {
@@ -679,12 +791,11 @@ impl LocalRoutineEngine {
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
                         ticker.tick().await;
-                        if let Ok(changed) = poll_file_watch_trigger(&ws, &rel_paths, &mut prev_hashes) {
-                            if !changed.is_empty() {
+                        if let Ok(changed) = poll_file_watch_trigger(&ws, &rel_paths, &mut prev_hashes)
+                            && !changed.is_empty() {
                                 let cb = Arc::clone(&on_fire);
                                 let _ = eng.run_once(&spec, &ws, aw, move |s| cb(s)).await;
                             }
-                        }
                     }
                 }
                 RoutineTrigger::DesktopEvent { .. } => {
@@ -701,6 +812,18 @@ impl LocalRoutineEngine {
                         }
                     }
                 }
+                RoutineTrigger::Webhook { token } => loop {
+                    match webhook_rx.recv().await {
+                        Ok(fired) => {
+                            if fired.eq_ignore_ascii_case(&token) {
+                                let cb = Arc::clone(&on_fire);
+                                let _ = eng.run_once(&spec, &ws, aw, move |s| cb(s)).await;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                },
             }
         });
         st.tasks.insert(id, handle);

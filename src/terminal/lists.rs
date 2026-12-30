@@ -3,12 +3,12 @@ use super::*;
 /// The rows a list prompt of `len` rows takes above the footer on a terminal of
 /// `rows` rows: the header and every row, or what fits above the footer and the
 /// two footer rows the scroll region keeps free.
-pub(super) fn list_height(len: usize, rows: u16) -> u16 {
+pub(crate) fn list_height(len: usize, rows: u16) -> u16 {
     (len as u16 + 1).min(rows.saturating_sub(FOOTER + 2))
 }
 
 /// Shared visible window `(height, start, shown)` for both Alternate and Inline list prompts.
-pub(super) fn list_window(len: usize, selected: usize, rows: u16) -> (u16, usize, usize) {
+pub(crate) fn list_window(len: usize, selected: usize, rows: u16) -> (u16, usize, usize) {
     let height = list_height(len, rows);
     if height == 0 {
         return (0, 0, 0);
@@ -39,7 +39,7 @@ fn single_line(text: &str) -> String {
     safe(text).replace(['\n', '\t'], " ")
 }
 
-pub(super) fn clip_tail(text: &str, width: usize) -> &str {
+pub(crate) fn clip_tail(text: &str, width: usize) -> &str {
     if text.width() <= width {
         return text;
     }
@@ -107,7 +107,7 @@ fn choice_row(label: &str, note: &str, selected: bool, color: bool, theme: Theme
     (line, row.width())
 }
 
-pub(super) fn list_rows(
+pub(crate) fn list_rows(
     out: &mut Screen<impl Write>,
     view: &ListView,
     items: &[(impl AsRef<str>, impl AsRef<str>)],
@@ -150,14 +150,14 @@ pub(super) fn list_rows(
     execute!(out, cursor::Hide)
 }
 
-pub(super) fn global_auto_sandbox_note() -> &'static str {
+pub(crate) fn global_auto_sandbox_note() -> &'static str {
     rule_book::local(
         "（全局自动批准保留可用沙箱，仍遵守 deny、ask、计划和网络限制）",
         " (Global auto keeps available sandboxes. Deny, ask, plan and network rules still apply.)",
     )
 }
 
-pub(super) fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> Cow<'static, str> {
+pub(crate) fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> Cow<'static, str> {
     let hint = match sandbox_choice {
         SandboxChoice::Required { allow_session: true } => rule_book::local(
             "↑↓ 选择 · Enter 确认 · 5 仅本次 · 6 本会话无沙箱 · Esc 拒绝",
@@ -178,7 +178,7 @@ pub(super) fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice:
     }
 }
 
-pub(super) fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<(&'static str, &'a str)> {
+pub(crate) fn approval_choices(mcp: bool, rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<(&'static str, &str)> {
     use crate::engine::Decision::*;
     approval_decisions(once_only, rule, sandbox_choice).into_iter().map(|decision| match decision {
         Once => (crate::t!("1. 允许一次"), crate::t!("本次放行该工具调用")),
@@ -211,7 +211,7 @@ pub(super) fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: 
     }).collect()
 }
 
-pub(super) fn approval_rows(
+pub(crate) fn approval_rows(
     out: &mut Screen<impl Write>,
     view: &ListView,
     color: bool,
@@ -225,7 +225,7 @@ pub(super) fn approval_rows(
 /// A list prompt in Inline mode: the same rows as Alternate mode written one after
 /// another, so the next redraw erases exactly them. Only SGR codes are emitted;
 /// nothing positions the cursor.
-pub(super) fn list_inline(
+pub(crate) fn list_inline(
     out: &mut Screen<impl Write>,
     view: &ListView,
     items: &[(impl AsRef<str>, impl AsRef<str>)],
@@ -261,7 +261,7 @@ pub(super) fn list_inline(
     out.flush()
 }
 
-pub(super) fn approval_inline(
+pub(crate) fn approval_inline(
     out: &mut Screen<impl Write>,
     view: &ListView,
     color: bool,
@@ -272,7 +272,7 @@ pub(super) fn approval_inline(
     list_inline(out, view, &view.actions, color, theme, rows, width)
 }
 
-pub(super) fn clip_ellipsis(text: &str, max_width: usize) -> String {
+pub(crate) fn clip_ellipsis(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
@@ -297,7 +297,7 @@ pub(super) fn clip_ellipsis(text: &str, max_width: usize) -> String {
     out
 }
 
-pub(super) fn profile_label_col(picker: &Picker, width: usize) -> usize {
+pub(crate) fn profile_label_col(picker: &Picker, width: usize) -> usize {
     let max_item = picker
         .items
         .iter()
@@ -310,7 +310,7 @@ pub(super) fn profile_label_col(picker: &Picker, width: usize) -> usize {
 
 /// Codex-style row for `/model`: fixed `› ` cursor, aligned model column, dim secondary metadata,
 /// and red highlight for unavailable entries. Returns `(styled_row, visible_width)`.
-pub(super) fn format_profile_row(
+pub(crate) fn format_profile_row(
     label: &str,
     description: &str,
     selected: bool,
@@ -362,7 +362,7 @@ pub(super) fn format_profile_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_profile_rows(
+pub(crate) fn draw_profile_rows(
     out: &mut impl Write,
     entries: &[(impl AsRef<str>, impl AsRef<str>)],
     top: u16,
@@ -389,7 +389,7 @@ pub(super) fn draw_profile_rows(
     Ok(())
 }
 
-pub(super) fn row_text(label: &str, description: &str) -> String {
+pub(crate) fn row_text(label: &str, description: &str) -> String {
     if description.is_empty() {
         return label.to_owned();
     }
@@ -398,7 +398,7 @@ pub(super) fn row_text(label: &str, description: &str) -> String {
     format!("{label}{}{description}", " ".repeat(padding))
 }
 
-pub(super) fn draw_rows(
+pub(crate) fn draw_rows(
     out: &mut impl Write,
     entries: &[(impl AsRef<str>, impl AsRef<str>)],
     top: u16,

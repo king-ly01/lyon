@@ -1,0 +1,8 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "hotkey": "CTRL+SHIFT+S",
+    "primitive": "hotkey"
+  },
+  "type": "ActionSpec"
+}

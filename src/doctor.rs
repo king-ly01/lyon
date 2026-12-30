@@ -348,7 +348,7 @@ fn permissions(
 /// One audit directory as the check found it, read with `symlink_metadata` only: what
 /// [`platform::strict_private_dir`] will demand when Lyon next writes there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
+pub(crate) enum State {
     /// Nothing by that name yet; the first write creates it `0700`.
     Missing,
     #[cfg(unix)]

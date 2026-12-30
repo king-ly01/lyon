@@ -1,0 +1,15 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "capabilities": [
+      "observe",
+      "act"
+    ],
+    "execution_mode": "auto_act",
+    "hide_mode": "tray",
+    "max_bridge_v": 3,
+    "min_bridge_v": 1,
+    "session_id": "ls1"
+  },
+  "type": "LiveDescriptor"
+}

@@ -1,0 +1,11 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "action_id": "act_3",
+    "session_id": "ls1",
+    "status": "blocked",
+    "summary": "policy blocked",
+    "timestamp_ms": 9
+  },
+  "type": "LiveRecordRequest"
+}

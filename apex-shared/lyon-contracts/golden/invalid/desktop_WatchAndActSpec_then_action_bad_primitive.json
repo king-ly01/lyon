@@ -1,0 +1,13 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_action_primitive",
+  "payload": {
+    "id": "w1",
+    "then_action": {
+      "primitive": "teleport",
+      "ref_id": "@s1:e10"
+    },
+    "timeout_ms": 500
+  },
+  "type": "WatchAndActSpec"
+}

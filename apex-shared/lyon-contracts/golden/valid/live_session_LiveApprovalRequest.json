@@ -1,0 +1,11 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "action_id": "act_1",
+    "approval_nonce": "0123456789abcdef",
+    "risk_level": "reversible_ui",
+    "session_id": "ls1",
+    "summary": "click pay"
+  },
+  "type": "LiveApprovalRequest"
+}

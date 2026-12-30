@@ -1,11 +1,11 @@
 use super::*;
 
-pub(super) const MCP_TITLE: &str = "MCP Servers";
-pub(super) const MCP_KEYS: &str = "↑/↓ Navigate  enter Actions  esc Exit";
-pub(super) const MCP_EMPTY: &str = "No MCP servers configured.";
+pub(crate) const MCP_TITLE: &str = "MCP Servers";
+pub(crate) const MCP_KEYS: &str = "↑/↓ Navigate  enter Actions  esc Exit";
+pub(crate) const MCP_EMPTY: &str = "No MCP servers configured.";
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum McpView {
+pub(crate) enum McpView {
     Loading,
     List,
     Actions {
@@ -19,18 +19,18 @@ pub(super) enum McpView {
 /// `/mcps` and `/mcp`: a transient list drawn in the menu area like the
 /// pickers. Rows arrive typed from `mcp::panel_rows` and are shown as they
 /// are; the panel lists tool names and switches servers but never calls a tool.
-pub(super) struct McpPanel {
-    pub(super) runtime: tokio::runtime::Handle,
-    pub(super) path: std::path::PathBuf,
+pub(crate) struct McpPanel {
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) path: std::path::PathBuf,
     /// Plan mode reads the configuration without starting servers or writing.
-    pub(super) plan: bool,
-    pub(super) rows: Vec<crate::mcp::McpRow>,
-    pub(super) task: Option<tokio::task::JoinHandle<crate::Result<Vec<crate::mcp::McpRow>>>>,
-    pub(super) started: std::time::Instant,
-    pub(super) view: McpView,
-    pub(super) query: String,
-    pub(super) focus: Option<String>,
-    pub(super) notice: Option<String>,
+    pub(crate) plan: bool,
+    pub(crate) rows: Vec<crate::mcp::McpRow>,
+    pub(crate) task: Option<tokio::task::JoinHandle<crate::Result<Vec<crate::mcp::McpRow>>>>,
+    pub(crate) started: std::time::Instant,
+    pub(crate) view: McpView,
+    pub(crate) query: String,
+    pub(crate) focus: Option<String>,
+    pub(crate) notice: Option<String>,
 }
 
 impl Drop for McpPanel {
@@ -42,7 +42,7 @@ impl Drop for McpPanel {
 }
 
 impl McpPanel {
-    pub(super) fn open(runtime: tokio::runtime::Handle, path: std::path::PathBuf, plan: bool) -> Self {
+    pub(crate) fn open(runtime: tokio::runtime::Handle, path: std::path::PathBuf, plan: bool) -> Self {
         let mut panel = Self {
             runtime,
             path,
@@ -59,7 +59,7 @@ impl McpPanel {
         panel
     }
 
-    pub(super) fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         if let Some(previous) = self.task.take() {
             previous.abort();
         }
@@ -73,11 +73,11 @@ impl McpPanel {
         self.view = McpView::Loading;
     }
 
-    pub(super) fn loading(&self) -> bool {
+    pub(crate) fn loading(&self) -> bool {
         self.view == McpView::Loading
     }
 
-    pub(super) fn matches(&self) -> Vec<usize> {
+    pub(crate) fn matches(&self) -> Vec<usize> {
         let query = self.query.to_lowercase();
         self.rows
             .iter()
@@ -94,7 +94,7 @@ impl McpPanel {
             .collect()
     }
 
-    pub(super) fn brief(row: &crate::mcp::McpRow) -> String {
+    pub(crate) fn brief(row: &crate::mcp::McpRow) -> String {
         if row.tools.is_empty() {
             row.status.clone()
         } else {
@@ -102,7 +102,7 @@ impl McpPanel {
         }
     }
 
-    pub(super) fn actions(&self, row: usize) -> (Vec<(String, String)>, Option<usize>) {
+    pub(crate) fn actions(&self, row: usize) -> (Vec<(String, String)>, Option<usize>) {
         let mut entries: Vec<(String, String)> = self.rows[row]
             .tools
             .iter()
@@ -130,7 +130,7 @@ impl McpPanel {
         (entries, switch)
     }
 
-    pub(super) fn entries(&self) -> Vec<(String, String)> {
+    pub(crate) fn entries(&self) -> Vec<(String, String)> {
         match &self.view {
             McpView::Loading | McpView::Failed(_) => Vec::new(),
             McpView::List if self.rows.is_empty() && self.query.is_empty() => {
@@ -148,7 +148,7 @@ impl McpPanel {
         }
     }
 
-    pub(super) fn insert(&mut self, text: &str) {
+    pub(crate) fn insert(&mut self, text: &str) {
         if self.view != McpView::List {
             return;
         }
@@ -167,7 +167,7 @@ impl McpPanel {
                 .any(|c| !c.is_control() && self.query.chars().count() < 64)
     }
 
-    pub(super) fn hint(
+    pub(crate) fn hint(
         &self,
         entries: &[(String, String)],
         start: usize,
@@ -230,7 +230,7 @@ impl McpPanel {
         }
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, selected: &mut usize) -> Outcome {
+    pub(crate) fn key(&mut self, key: KeyEvent, selected: &mut usize) -> Outcome {
         if key.kind == KeyEventKind::Release
             || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
         {
@@ -322,7 +322,7 @@ impl McpPanel {
         Outcome::Keep
     }
 
-    pub(super) fn back(&mut self, row: usize, selected: &mut usize) {
+    pub(crate) fn back(&mut self, row: usize, selected: &mut usize) {
         self.view = McpView::List;
         *selected = self
             .matches()
@@ -331,7 +331,7 @@ impl McpPanel {
             .unwrap_or(0);
     }
 
-    pub(super) fn switch(&mut self, row: usize, selected: &mut usize) {
+    pub(crate) fn switch(&mut self, row: usize, selected: &mut usize) {
         let Some(row) = self.rows.get(row) else {
             return;
         };
@@ -355,7 +355,7 @@ impl McpPanel {
         }
     }
 
-    pub(super) fn poll(&mut self, selected: &mut usize) -> bool {
+    pub(crate) fn poll(&mut self, selected: &mut usize) -> bool {
         if !self.loading() || !self.task.as_ref().is_some_and(|task| task.is_finished()) {
             return false;
         }

@@ -19,14 +19,14 @@ const MAX_NAME: usize = 128;
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Default)]
-pub(super) struct Record {
+pub(crate) struct Record {
     /// The next task number of the session; never one an entry already names.
     pub next: u64,
     pub tasks: Vec<Entry>,
 }
 
 #[derive(Clone)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub id: String,
     pub audit_pending: bool,
     pub status: Status,
@@ -38,7 +38,7 @@ pub(super) struct Entry {
 /// Where the record of `session` lives below `dir`; `None` when the name is not a plain
 /// session id (empty, too long, or with a separator, a dot or any other mark), in which
 /// case the session keeps its tasks in memory only.
-pub(super) fn path(dir: &Path, session: &str) -> Option<PathBuf> {
+pub(crate) fn path(dir: &Path, session: &str) -> Option<PathBuf> {
     plain(session).then(|| dir.join(format!("{session}.json")))
 }
 
@@ -50,7 +50,7 @@ fn plain(session: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub(super) struct Owner(std::fs::File);
+pub(crate) struct Owner(std::fs::File);
 
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -60,7 +60,7 @@ impl Drop for Owner {
 }
 
 // Lock a stable sibling, not the record inode replaced by atomic_config.
-pub(super) fn claim(dir: &Path, session: &str) -> crate::Result<Owner> {
+pub(crate) fn claim(dir: &Path, session: &str) -> crate::Result<Owner> {
     let root = crate::platform::open_absolute_dir(dir.parent().ok_or("missing task store")?)?;
     let name = format!(".lyon-background-{session}.lock");
     let file = match root.open_file(&name)? {
@@ -81,7 +81,7 @@ pub(super) fn claim(dir: &Path, session: &str) -> crate::Result<Owner> {
 }
 
 /// Persist interruptions before reporting them so a failed save cannot replay audits.
-pub(super) fn load(dir: &Path, session: &str, mut recovered: impl FnMut(&Entry, bool) -> bool) -> crate::Result<Record> {
+pub(crate) fn load(dir: &Path, session: &str, mut recovered: impl FnMut(&Entry, bool) -> bool) -> crate::Result<Record> {
     let path = path(dir, session).ok_or("invalid task session")?;
     let Some(file) = crate::platform::open_config(&path)? else { return Ok(Record::default()) };
     let mut bytes = Vec::new();
@@ -119,7 +119,7 @@ pub(super) fn load(dir: &Path, session: &str, mut recovered: impl FnMut(&Entry, 
 }
 
 /// Replaces the record of `session` in one rename, private to the user.
-pub(super) fn save(dir: &Path, session: &str, record: &Record) -> crate::Result<()> {
+pub(crate) fn save(dir: &Path, session: &str, record: &Record) -> crate::Result<()> {
     let path = path(dir, session).ok_or("background tasks: not a session id")?;
     let value = json!({
         "version": VERSION,
@@ -163,7 +163,7 @@ fn number(id: &str) -> Option<u64> {
 }
 
 impl Entry {
-    pub(super) fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         let mut data = json!({
             "id": self.id,
             "status": self.status.as_str(),

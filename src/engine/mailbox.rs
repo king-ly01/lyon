@@ -376,7 +376,7 @@ impl Mailbox {
             let cancelled = item["cancelled"].as_bool().ok_or("malformed wakeup cancellation state")?;
             if !valid_message_id(id) || !wake_ids.insert(id.to_owned()) || !valid_peer(peer)
                 || enabled && cancelled
-                || item["reason"].as_str().map_or(true, |r| r.len() > 512 || r.contains('\0'))
+                || item["reason"].as_str().is_none_or(|r| r.len() > 512 || r.contains('\0'))
             {
                 return Err("invalid stored wakeup".into());
             }
@@ -444,6 +444,7 @@ impl Store {
     }
 
     /// Opens (creating if needed) the session's mailbox directory.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open(store: &Path, session: &str) -> Result<Store> {
         let workspace = store
             .canonicalize()
@@ -556,6 +557,7 @@ impl Store {
     }
 
     /// A consistent read (the lock is taken so a writer is never read half-way).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read(&self) -> Result<Mailbox> {
         let _guard = self.dir.lock()?;
         self.load()
@@ -587,6 +589,7 @@ impl Store {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_closed(&self, peer: &str) -> Result<bool> {
         let _guard = self.dir.lock()?;
         Ok(self.load()?.closed.iter().any(|p| p == peer))
@@ -611,6 +614,7 @@ impl WakeupDispatcher {
     }
 
     /// Fires every wakeup due at `now_ms`, for all peers, one batch per peer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn poll(&self, now_ms: u64) -> Result<Vec<(String, Vec<Wakeup>)>> {
         if self.store.read()?.wakeups.iter().all(|wakeup| {
             !wakeup.enabled || wakeup.cancelled || wakeup.at_ms > now_ms
@@ -622,6 +626,7 @@ impl WakeupDispatcher {
 
     /// Revalidates a polled batch against the committed session/workspace, peer
     /// liveness, cancellation markers, and deadlines immediately before dispatch.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn revalidate(&self, fired: Vec<(String, Vec<Wakeup>)>, now_ms: u64) -> Result<Vec<(String, Vec<Wakeup>)>> {
         if fired.is_empty() {
             return Ok(fired);

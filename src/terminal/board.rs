@@ -1,6 +1,6 @@
 use super::*;
 #[derive(Default)]
-pub(super) struct Board {
+pub(crate) struct Board {
     pub rows: Vec<crate::engine::Snapshot>,
     pub open: bool,
     selected: usize,
@@ -20,7 +20,7 @@ impl Board {
         self.rows = rows;
         true
     }
-    pub(super) fn set_queued(&mut self, queued: usize) -> bool {
+    pub(crate) fn set_queued(&mut self, queued: usize) -> bool {
         std::mem::replace(&mut self.queued, queued) != queued
     }
     pub fn key(&mut self, k: KeyEvent) -> bool {
@@ -330,8 +330,7 @@ mod tests {
 
     #[test]
     fn board_header_counts_partial_as_failed() {
-        let mut b = Board::default();
-        b.open = true;
+        let mut b = Board { open: true, ..Default::default() };
         b.update(vec![crate::engine::Snapshot {
             id: 1,
             role: "qa".into(),

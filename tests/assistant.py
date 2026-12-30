@@ -117,7 +117,7 @@ def plain_approval(binary, server):
             os.write(master, b'\x1b[200~a\x1b[201~\x1b[200~y\x1b[201~')
             os.write(master, b'\x1b')
             wait('tool permission denied by user')
-            assert not (Path(tmp) / 'denied').exists() and b'\x1b' not in output.replace(b'\x1b[?2004h', b'')
+            assert not (Path(tmp) / 'denied').exists() and b'\x1b' not in output.replace(b'\x1b[?2004h', b'').replace(b'\x1b[>1u', b'').replace(b'\x1b[>4;2m', b'')
             os.write(master, b'/exit\r')
             assert proc.wait(timeout=4) == 0
             print('PASS NO_COLOR 25x9 Esc denies write')

@@ -83,6 +83,7 @@ fn config_dir() -> Option<PathBuf> {
     crate::platform::config_root().ok()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn generate_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     #[cfg(unix)]
@@ -127,6 +128,7 @@ fn generate_uuid_v4() -> String {
 }
 
 /// Shape check for a UUID (`8-4-4-4-12` hex digits); only well-formed ids are ever sent.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
@@ -166,6 +168,7 @@ fn read_record(path: &Path) -> crate::Result<Option<String>> {
     Ok(Some(raw))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load_or_create_install_id(dir: &Path) -> Option<String> {
     let path = dir.join("installation_id");
     let _guard = crate::platform::config_lock(&path).ok()?;

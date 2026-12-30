@@ -12,14 +12,14 @@ const MAX_CHECKS: usize = 16;
 const DIGEST_LIMIT: u64 = 64 * 1024 * 1024;
 const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 const REGEX_LIMIT: usize = 1 << 20;
-pub(super) static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+pub(crate) static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
 const MISSING: &str = "missing";
 const UNREADABLE: &str = "unreadable";
-pub(super) const DENIED: &str = "read denied: path outside workspace or unsafe link";
+pub(crate) const DENIED: &str = "read denied: path outside workspace or unsafe link";
 
 #[derive(Clone, Debug)]
-pub(super) enum Check {
+pub(crate) enum Check {
     Sha256 {
         path: String,
         expected: String,
@@ -61,7 +61,7 @@ pub(super) enum Check {
 }
 
 impl Check {
-    pub(super) fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Sha256 { .. } => "sha256",
             Self::JsonField { .. } => "json_field",
@@ -75,7 +75,7 @@ impl Check {
         }
     }
 
-    pub(super) fn path(&self) -> Option<&str> {
+    pub(crate) fn path(&self) -> Option<&str> {
         match self {
             Self::Sha256 { path, .. }
             | Self::JsonField { path, .. }
@@ -88,14 +88,14 @@ impl Check {
     }
 }
 
-pub(super) fn artifact(kind: &str) -> bool {
+pub(crate) fn artifact(kind: &str) -> bool {
     matches!(
         kind,
         "file_exists" | "file_size" | "non_empty" | "sha256" | "regex" | "json_field"
     )
 }
 
-pub(super) fn parse(value: &Value) -> Result<Vec<Check>> {
+pub(crate) fn parse(value: &Value) -> Result<Vec<Check>> {
     let items = value
         .as_array()
         .ok_or("verify must be an array of checks")?;
@@ -284,7 +284,7 @@ fn valid_pointer(pointer: &str) -> bool {
     true
 }
 
-pub(super) fn schema() -> Value {
+pub(crate) fn schema() -> Value {
     let check = |kind: &str, mut properties: Value, required: &[&str]| {
         properties["kind"] = json!({"type":"string","enum":[kind]});
         let mut fields = vec!["kind"];
@@ -321,7 +321,7 @@ pub(super) fn schema() -> Value {
     ]}})
 }
 
-pub(super) async fn evaluate(tools: &Tools, checks: &[Check], process: &Value) -> Result<Value> {
+pub(crate) async fn evaluate(tools: &Tools, checks: &[Check], process: &Value) -> Result<Value> {
     let status = process["status"].as_str();
     if status == Some("running") {
         return Err("task still running; wait before verification".into());
@@ -477,7 +477,7 @@ mod win {
         fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
     }
 
-    pub(super) fn process_running(name: &str) -> Option<bool> {
+    pub(crate) fn process_running(name: &str) -> Option<bool> {
         const TH32CS_SNAPPROCESS: u32 = 2;
         let name = name.to_lowercase();
         // SAFETY: the successful snapshot is owned once; the initialized entry has the Win32 layout and size.
@@ -539,7 +539,7 @@ mod win {
         }
     }
 
-    pub(super) fn window_title(pattern: &regex::Regex) -> Option<bool> {
+    pub(crate) fn window_title(pattern: &regex::Regex) -> Option<bool> {
         let mut search = Search {
             pattern,
             found: false,

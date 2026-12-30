@@ -1,6 +1,6 @@
 use super::{Result, SAMPLE_RATE, frame_rms};
 
-pub(super) const SPEECH_RMS: f32 = 0.015;
+pub(crate) const SPEECH_RMS: f32 = 0.015;
 const FRAME: usize = SAMPLE_RATE as usize / 50;
 
 /// How often the rolling tail preview is re-transcribed while the user speaks.
@@ -14,7 +14,7 @@ pub const MAX_CLAUSE_MS: u32 = 9_000;
 /// sample that is not yet frozen into the committed transcript; everything
 /// before it is never decoded again.
 #[derive(Default, Clone)]
-pub(super) struct ClauseCommitter {
+pub(crate) struct ClauseCommitter {
     cursor: usize,
     /// Frames of speech in the current clause; 0 before the first voiced frame.
     speech_frames: u32,
@@ -29,7 +29,7 @@ pub(super) struct ClauseCommitter {
 /// What the capture loop should do after feeding `ClauseCommitter::tick`.
 /// `start..start+samples` is always relative to the buffer that was fed in.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Tick {
+pub(crate) enum Tick {
     /// Nothing new to decode.
     Idle,
     /// Decode the uncommitted tail for a live preview; it may still change.
@@ -40,7 +40,7 @@ pub(super) enum Tick {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) enum CommitReason {
+pub(crate) enum CommitReason {
     Pause,
     MaxClause,
 }
@@ -48,7 +48,7 @@ pub(super) enum CommitReason {
 impl ClauseCommitter {
     /// Feeds the whole capture buffer (it grows as the mic delivers) and returns
     /// the next action. Only frames at or after the committed cursor are read.
-    pub(super) fn tick(&mut self, pcm: &[i16]) -> Tick {
+    pub(crate) fn tick(&mut self, pcm: &[i16]) -> Tick {
         let end = pcm.len() / FRAME * FRAME;
         if end < self.cursor {
             // A new recording reuses the buffer: start over.
@@ -101,7 +101,7 @@ impl ClauseCommitter {
 
     /// The still-uncommitted tail for the final decode on stop: from the clause
     /// start to the last voiced frame, or `None` when nothing is pending.
-    pub(super) fn final_tail(&self) -> Option<(usize, usize)> {
+    pub(crate) fn final_tail(&self) -> Option<(usize, usize)> {
         if self.speech_frames == 0 {
             return None;
         }
@@ -131,7 +131,7 @@ fn split_point(pcm: &[i16], rate: usize) -> usize {
     cut
 }
 
-pub(super) async fn transcribe<'a, F, Fut>(
+pub(crate) async fn transcribe<'a, F, Fut>(
     mut pcm: &'a [i16], rate: u32, mut decode: F,
 ) -> Result<(String, String, String)>
 where

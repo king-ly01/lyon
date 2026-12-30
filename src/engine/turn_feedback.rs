@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::outputs::{KEEP_BYTES, KEEP_LINES, PAGE_BYTES, PAGE_DEFAULT, PAGE_LINES};
 
-pub(super) fn read_output_definition() -> Value {
+pub(crate) fn read_output_definition() -> Value {
     json!({"type":"function","function":{"name":"read_tool_output",
                     "description":format!("Read numbered lines (N: content) from a spilled tool output in this session. offset_line is 1-based (default 1); limit_lines defaults to {PAGE_DEFAULT} with an effective maximum of {PAGE_LINES} lines per call (values above {PAGE_LINES} are clamped to {PAGE_LINES}, not rejected). Each call returns at most {} KiB including the bracketed footer line, which says whether more lines follow and gives the next cursor. A line longer than the page budget is cut at the limit and the footer names offset_byte to continue inside it; later lines never are.", PAGE_BYTES / 1024),
                     "parameters":{"type":"object","properties":{
@@ -12,7 +12,7 @@ pub(super) fn read_output_definition() -> Value {
                         "required":["output_id"],"additionalProperties":false}}})
 }
 
-pub(super) fn command_handoff(text: &str) -> bool {
+pub(crate) fn command_handoff(text: &str) -> bool {
     static HANDOFF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?im)(?:```(?:bash|sh|shell|zsh|powershell|cmd)\b[ \t]*\r?\n\s*[^`\s]|(?:请运行|\brun:)\s*\S)").unwrap()
     });
@@ -20,13 +20,13 @@ pub(super) fn command_handoff(text: &str) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct FailureStreak {
+pub(crate) struct FailureStreak {
     last: Option<(String, String, String)>,
     count: usize,
 }
 
 impl FailureStreak {
-    pub(super) fn observe(&mut self, name: &str, args: &str, ok: bool, output: &str) -> bool {
+    pub(crate) fn observe(&mut self, name: &str, args: &str, ok: bool, output: &str) -> bool {
         if ok || name == "manage_task" {
             *self = Self::default();
             return false;
@@ -51,7 +51,7 @@ impl FailureStreak {
     }
 }
 
-pub(super) fn summarize_result(store: &Store, session: &str, name: &str, raw: &str) -> String {
+pub(crate) fn summarize_result(store: &Store, session: &str, name: &str, raw: &str) -> String {
     if name == "shell"
         && let Ok(value) = serde_json::from_str::<Value>(raw)
     {
@@ -92,10 +92,10 @@ pub(super) fn summarize_result(store: &Store, session: &str, name: &str, raw: &s
 /// The headers [`fallback_sections`] opens its sections with. A reader groups by these
 /// alone: anything else that starts with `[` is an item, such as a path that begins with
 /// a bracketed identifier, and is not mistaken for a header that opens a group.
-pub(super) const FALLBACK_HEADERS: [&str; 4] =
+pub(crate) const FALLBACK_HEADERS: [&str; 4] =
     ["[open_tasks]", "[modified_files]", "[last_error]", "[spilled_outputs]"];
 
-pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
+pub(crate) fn fallback_sections(messages: &[Value]) -> Vec<String> {
     let mut lines = vec![FALLBACK_HEADERS[0].to_owned()];
     if let Some(tasks) = latest_tasks(messages)
         && let Some(items) = tasks.as_array()

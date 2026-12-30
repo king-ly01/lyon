@@ -1180,7 +1180,7 @@ pub mod desktop {
     use serde::{Deserialize, Serialize};
 
     pub const DOMAIN: &str = "desktop";
-    pub const TYPES: &[&str] = &["Rect", "Point", "SurfaceInfo", "UiNode", "UiSnapshot", "DeltaFrame", "AxDiffEntry", "ActionSpec", "MacroSpec", "VerifyRule", "ActionReceipt", "PromptInjectionGuard", "OverlayConfig", "UiaAccessStatus", "RelayFrame", "DuplexFrame"];
+    pub const TYPES: &[&str] = &["Rect", "Point", "SurfaceInfo", "UiNode", "UiSnapshot", "DeltaFrame", "AxDiffEntry", "ActionSpec", "WatchAndActSpec", "MacroSpec", "VerifyRule", "ActionReceipt", "PromptInjectionGuard", "OverlayConfig", "UiaAccessStatus", "RelayFrame", "DuplexFrame"];
 
     /// `StealthTier` (string enum). Default: `S1_semantic`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1410,6 +1410,182 @@ pub mod desktop {
         }
     }
 
+    /// `DesktopErrorCode` (string enum). Default: `STALE_REF`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum DesktopErrorCode {
+        /// Wire: `STALE_REF`.
+        StaleRef,
+        /// Wire: `STALE_FRAME`.
+        StaleFrame,
+        /// Wire: `SAFETY_BLOCKED`.
+        SafetyBlocked,
+        /// Wire: `APPROVAL_REQUIRED`.
+        ApprovalRequired,
+        /// Wire: `HUMAN_TAKEOVER`.
+        HumanTakeover,
+        /// Wire: `VERIFY_MISMATCH`.
+        VerifyMismatch,
+        /// Wire: `S2_UNAVAILABLE`.
+        S2Unavailable,
+        /// Wire: `UIPI_BLOCKED`.
+        UipiBlocked,
+        /// Wire: `OVERLAY_UNSAFE`.
+        OverlayUnsafe,
+        /// Wire: `LEASE_EXPIRED`.
+        LeaseExpired,
+        /// Wire: `MODIFIER_CONFLICT`.
+        ModifierConflict,
+        /// Wire: `COPILOT_MODE_READONLY`.
+        CopilotModeReadonly,
+        /// Wire: `TARGET_OCCLUDED`.
+        TargetOccluded,
+        /// Wire: `DESKTOP_LOCKED_OR_UAC`.
+        DesktopLockedOrUac,
+    }
+    impl DesktopErrorCode {
+        /// Canonical wire token.
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                DesktopErrorCode::StaleRef => "STALE_REF",
+                DesktopErrorCode::StaleFrame => "STALE_FRAME",
+                DesktopErrorCode::SafetyBlocked => "SAFETY_BLOCKED",
+                DesktopErrorCode::ApprovalRequired => "APPROVAL_REQUIRED",
+                DesktopErrorCode::HumanTakeover => "HUMAN_TAKEOVER",
+                DesktopErrorCode::VerifyMismatch => "VERIFY_MISMATCH",
+                DesktopErrorCode::S2Unavailable => "S2_UNAVAILABLE",
+                DesktopErrorCode::UipiBlocked => "UIPI_BLOCKED",
+                DesktopErrorCode::OverlayUnsafe => "OVERLAY_UNSAFE",
+                DesktopErrorCode::LeaseExpired => "LEASE_EXPIRED",
+                DesktopErrorCode::ModifierConflict => "MODIFIER_CONFLICT",
+                DesktopErrorCode::CopilotModeReadonly => "COPILOT_MODE_READONLY",
+                DesktopErrorCode::TargetOccluded => "TARGET_OCCLUDED",
+                DesktopErrorCode::DesktopLockedOrUac => "DESKTOP_LOCKED_OR_UAC",
+            }
+        }
+        /// JSON wire value (integer for int enums, string for string enums).
+        pub fn wire(&self) -> serde_json::Value {
+            serde_json::Value::String(self.as_str().to_string())
+        }
+    }
+    impl Default for DesktopErrorCode {
+        fn default() -> Self { DesktopErrorCode::StaleRef }
+    }
+    impl Serialize for DesktopErrorCode {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(self.as_str())
+        }
+    }
+    impl<'de> Deserialize<'de> for DesktopErrorCode {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let s = String::deserialize(d)?;
+            match s.as_str() {
+                "STALE_REF" => Ok(DesktopErrorCode::StaleRef),
+                "STALE_FRAME" => Ok(DesktopErrorCode::StaleFrame),
+                "SAFETY_BLOCKED" => Ok(DesktopErrorCode::SafetyBlocked),
+                "APPROVAL_REQUIRED" => Ok(DesktopErrorCode::ApprovalRequired),
+                "HUMAN_TAKEOVER" => Ok(DesktopErrorCode::HumanTakeover),
+                "VERIFY_MISMATCH" => Ok(DesktopErrorCode::VerifyMismatch),
+                "S2_UNAVAILABLE" => Ok(DesktopErrorCode::S2Unavailable),
+                "UIPI_BLOCKED" => Ok(DesktopErrorCode::UipiBlocked),
+                "OVERLAY_UNSAFE" => Ok(DesktopErrorCode::OverlayUnsafe),
+                "LEASE_EXPIRED" => Ok(DesktopErrorCode::LeaseExpired),
+                "MODIFIER_CONFLICT" => Ok(DesktopErrorCode::ModifierConflict),
+                "COPILOT_MODE_READONLY" => Ok(DesktopErrorCode::CopilotModeReadonly),
+                "TARGET_OCCLUDED" => Ok(DesktopErrorCode::TargetOccluded),
+                "DESKTOP_LOCKED_OR_UAC" => Ok(DesktopErrorCode::DesktopLockedOrUac),
+                other => Err(serde::de::Error::custom(format!("invalid DesktopErrorCode: {other}"))),
+            }
+        }
+    }
+
+    /// `ExecutionMode` (string enum). Default: `copilot_guide`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ExecutionMode {
+        /// Wire: `copilot_guide`.
+        CopilotGuide,
+        /// Wire: `auto_act`.
+        AutoAct,
+    }
+    impl ExecutionMode {
+        /// Canonical wire token.
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                ExecutionMode::CopilotGuide => "copilot_guide",
+                ExecutionMode::AutoAct => "auto_act",
+            }
+        }
+        /// JSON wire value (integer for int enums, string for string enums).
+        pub fn wire(&self) -> serde_json::Value {
+            serde_json::Value::String(self.as_str().to_string())
+        }
+    }
+    impl Default for ExecutionMode {
+        fn default() -> Self { ExecutionMode::CopilotGuide }
+    }
+    impl Serialize for ExecutionMode {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(self.as_str())
+        }
+    }
+    impl<'de> Deserialize<'de> for ExecutionMode {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let s = String::deserialize(d)?;
+            match s.as_str() {
+                "copilot_guide" => Ok(ExecutionMode::CopilotGuide),
+                "auto_act" => Ok(ExecutionMode::AutoAct),
+                other => Err(serde::de::Error::custom(format!("invalid ExecutionMode: {other}"))),
+            }
+        }
+    }
+
+    /// `ActionProvenance` (string enum). Default: `user_text`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ActionProvenance {
+        /// Wire: `user_voice`.
+        UserVoice,
+        /// Wire: `user_text`.
+        UserText,
+        /// Wire: `model_proposed`.
+        ModelProposed,
+        /// Wire: `screen_untrusted`.
+        ScreenUntrusted,
+    }
+    impl ActionProvenance {
+        /// Canonical wire token.
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                ActionProvenance::UserVoice => "user_voice",
+                ActionProvenance::UserText => "user_text",
+                ActionProvenance::ModelProposed => "model_proposed",
+                ActionProvenance::ScreenUntrusted => "screen_untrusted",
+            }
+        }
+        /// JSON wire value (integer for int enums, string for string enums).
+        pub fn wire(&self) -> serde_json::Value {
+            serde_json::Value::String(self.as_str().to_string())
+        }
+    }
+    impl Default for ActionProvenance {
+        fn default() -> Self { ActionProvenance::UserText }
+    }
+    impl Serialize for ActionProvenance {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(self.as_str())
+        }
+    }
+    impl<'de> Deserialize<'de> for ActionProvenance {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let s = String::deserialize(d)?;
+            match s.as_str() {
+                "user_voice" => Ok(ActionProvenance::UserVoice),
+                "user_text" => Ok(ActionProvenance::UserText),
+                "model_proposed" => Ok(ActionProvenance::ModelProposed),
+                "screen_untrusted" => Ok(ActionProvenance::ScreenUntrusted),
+                other => Err(serde::de::Error::custom(format!("invalid ActionProvenance: {other}"))),
+            }
+        }
+    }
+
     /// Physical + logical (DPI) rectangle.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct Rect {
@@ -1445,11 +1621,11 @@ pub mod desktop {
         }
     }
 
-    /// Screen point in logical pixels with optional mouse button.
+    /// Screen point in logical pixels with optional mouse button. x/y are signed i32 in [-32768, 32768].
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct Point {
-    pub x: f64,
-    pub y: f64,
+    pub x: i32,
+    pub y: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub button: Option<String>,
     }
@@ -1458,8 +1634,8 @@ pub mod desktop {
         #[allow(clippy::derivable_impls)]
         pub fn empty() -> Self {
             Self {
-                x: 0.0,
-                y: 0.0,
+                x: 0,
+                y: 0,
                 button: None,
             }
         }
@@ -1625,7 +1801,7 @@ pub mod desktop {
         }
     }
 
-    /// One of the 12 desktop-probe primitives.
+    /// One desktop action/op: 22 ops with signed i32 coordinates.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct ActionSpec {
     pub primitive: String,
@@ -1634,7 +1810,19 @@ pub mod desktop {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dx: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dy: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1642,13 +1830,25 @@ pub mod desktop {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
     #[serde(default)]
     pub path: Option<Vec<Point>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ActionProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stealth_tier: Option<StealthTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1662,16 +1862,60 @@ pub mod desktop {
                 primitive: String::new(),
                 ref_id: None,
                 snapshot_id: None,
+                surface: None,
+                monitor_id: None,
                 point: None,
+                x: None,
+                y: None,
+                dx: None,
+                dy: None,
                 text: None,
                 value: None,
                 hotkey: None,
+                button: None,
                 duration_ms: None,
+                timeout_ms: None,
                 path: None,
                 file_path: None,
                 watch: None,
+                execution_mode: None,
+                provenance: None,
+                approval_nonce: None,
+                expected_target_hash: None,
                 stealth_tier: None,
                 surface_id: None,
+            }
+        }
+    }
+
+    /// Watch a surface until an expectation holds, then run then_action.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct WatchAndActSpec {
+    pub id: String,
+    pub timeout_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_action: Option<ActionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    }
+    impl WatchAndActSpec {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                id: String::new(),
+                timeout_ms: 0,
+                surface: None,
+                expect_text: None,
+                expect_role: None,
+                then_action: None,
+                provenance: None,
             }
         }
     }
@@ -1751,6 +1995,8 @@ pub mod desktop {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<DesktopErrorCode>,
     }
     impl ActionReceipt {
         /// Every field at its default value; required fields must be overwritten.
@@ -1769,6 +2015,7 @@ pub mod desktop {
                 ok: false,
                 error: None,
                 post_snapshot_id: None,
+                error_code: None,
             }
         }
     }
@@ -2832,6 +3079,198 @@ pub mod msghub_reme {
                 suspended_at_ms: None,
                 resumed_at_ms: None,
                 inject_text: None,
+            }
+        }
+    }
+
+}
+
+pub mod live_session {
+    use serde::{Deserialize, Serialize};
+
+    pub const DOMAIN: &str = "live_session";
+    pub const TYPES: &[&str] = &["LiveDescriptor", "BridgeHandshakeResponse", "SessionContextResponse", "LiveRecordRequest", "LiveApprovalRequest", "LiveEventEnvelope", "WindowRestoreRequest", "DesktopLeaseClaim"];
+
+    /// Advertised live-session capabilities and limits of a bridge.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LiveDescriptor {
+    pub session_id: String,
+    pub min_bridge_v: u32,
+    pub max_bridge_v: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub execution_mode: super::desktop::ExecutionMode,
+    pub hide_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_relay_url: Option<String>,
+    }
+    impl LiveDescriptor {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                session_id: String::new(),
+                min_bridge_v: 0,
+                max_bridge_v: 0,
+                capabilities: Vec::new(),
+                execution_mode: super::desktop::ExecutionMode::default(),
+                hide_mode: String::new(),
+                remote_relay_url: None,
+            }
+        }
+    }
+
+    /// Result of the live bridge version negotiation.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct BridgeHandshakeResponse {
+    pub negotiated_v: u32,
+    pub host_version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub accepted: bool,
+    }
+    impl BridgeHandshakeResponse {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                negotiated_v: 0,
+                host_version: String::new(),
+                capabilities: Vec::new(),
+                accepted: false,
+            }
+        }
+    }
+
+    /// Current session context for the live UI.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct SessionContextResponse {
+    pub session_id: String,
+    pub workspace: String,
+    pub active_model: String,
+    pub execution_mode: super::desktop::ExecutionMode,
+    pub turn_active: bool,
+    }
+    impl SessionContextResponse {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                session_id: String::new(),
+                workspace: String::new(),
+                active_model: String::new(),
+                execution_mode: super::desktop::ExecutionMode::default(),
+                turn_active: false,
+            }
+        }
+    }
+
+    /// Record the outcome of one action in the live session log.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LiveRecordRequest {
+    pub session_id: String,
+    pub action_id: String,
+    pub status: String,
+    pub summary: String,
+    pub timestamp_ms: u64,
+    }
+    impl LiveRecordRequest {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                session_id: String::new(),
+                action_id: String::new(),
+                status: String::new(),
+                summary: String::new(),
+                timestamp_ms: 0,
+            }
+        }
+    }
+
+    /// Ask the human to approve a risky action.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LiveApprovalRequest {
+    pub session_id: String,
+    pub action_id: String,
+    pub risk_level: super::desktop::RiskLevel,
+    pub approval_nonce: String,
+    pub summary: String,
+    }
+    impl LiveApprovalRequest {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                session_id: String::new(),
+                action_id: String::new(),
+                risk_level: super::desktop::RiskLevel::default(),
+                approval_nonce: String::new(),
+                summary: String::new(),
+            }
+        }
+    }
+
+    /// Ordered live event pushed to the UI.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LiveEventEnvelope {
+    pub seq: u64,
+    pub session_id: String,
+    pub event_type: String,
+    pub payload_json: String,
+    }
+    impl LiveEventEnvelope {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                seq: 0,
+                session_id: String::new(),
+                event_type: String::new(),
+                payload_json: String::new(),
+            }
+        }
+    }
+
+    /// Ask to restore a hidden desktop window.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct WindowRestoreRequest {
+    pub session_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+    }
+    impl WindowRestoreRequest {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                session_id: String::new(),
+                reason: String::new(),
+                force: None,
+            }
+        }
+    }
+
+    /// Exclusive desktop input lease with fencing token.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DesktopLeaseClaim {
+    pub lease_id: String,
+    pub session_id: String,
+    pub holder_pid: u32,
+    pub fencing_token: u64,
+    pub ttl_ms: u32,
+    }
+    impl DesktopLeaseClaim {
+        /// Every field at its default value; required fields must be overwritten.
+        #[allow(clippy::derivable_impls)]
+        pub fn empty() -> Self {
+            Self {
+                lease_id: String::new(),
+                session_id: String::new(),
+                holder_pid: 0,
+                fencing_token: 0,
+                ttl_ms: 0,
             }
         }
     }

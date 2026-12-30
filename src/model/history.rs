@@ -161,7 +161,7 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
                 let Some(at) = pending else {
                     return Err("tool result without a tool call".into());
                 };
-                let Group::Assistant { calls, results, updates: _, .. } = &mut groups[at] else {
+                let Group::Assistant { calls, results, .. } = &mut groups[at] else {
                     return Err("tool result without a tool call".into());
                 };
                 let Some(call) = calls.iter().position(|c| c.id == id) else {

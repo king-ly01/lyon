@@ -146,8 +146,7 @@ pub async fn post_edit_diagnostics_note(
                 deadline,
             )
             .await
-        {
-            if let Some(diags) = resp.diagnostics {
+            && let Some(diags) = resp.diagnostics {
                 for d in diags.into_iter().take(12) {
                     let sev = if d.severity == 1 { "error" } else { "warning" };
                     lines.push(format!(
@@ -160,7 +159,6 @@ pub async fn post_edit_diagnostics_note(
                     ));
                 }
             }
-        }
     }
 
     if lines.is_empty() {
@@ -242,16 +240,13 @@ pub async fn run_codeintel_tool(
                 expected_text: args["expected_text"].as_str().map(str::to_owned),
             };
             let (mut res, updated) = apply_ast_edit(workspace_root, &spec)?;
-            if let Some(pool) = get_initialized_lsp_pool() {
-                if let Ok(diag_resp) = pool
+            if let Some(pool) = get_initialized_lsp_pool()
+                && let Ok(diag_resp) = pool
                     .post_edit_diagnostics(workspace_root, &abs, &updated, MAX_DIAGNOSTICS_BUDGET_MS)
                     .await
-                {
-                    if let Some(ds) = diag_resp.diagnostics {
+                    && let Some(ds) = diag_resp.diagnostics {
                         res.diagnostics = ds;
                     }
-                }
-            }
             let rel = abs
                 .strip_prefix(std::fs::canonicalize(workspace_root)?)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))

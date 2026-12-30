@@ -1,15 +1,15 @@
 use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Choice {
-    pub(super) key: String,
-    pub(super) label: String,
-    pub(super) note: String,
-    pub(super) search: String,
+pub(crate) struct Choice {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) note: String,
+    pub(crate) search: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Pick {
+pub(crate) enum Pick {
     Session,
     Profile,
     Skill,
@@ -26,7 +26,7 @@ pub(super) enum Pick {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) enum HelpTab {
+pub(crate) enum HelpTab {
     #[default]
     General,
     Commands,
@@ -36,7 +36,7 @@ pub(super) enum HelpTab {
 impl HelpTab {
     const ALL: [Self; 3] = [Self::General, Self::Commands, Self::Shortcuts];
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::General => "general",
             Self::Commands => "commands",
@@ -44,19 +44,19 @@ impl HelpTab {
         }
     }
 
-    pub(super) fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
     }
 
     /// The next tab in display order; `forward` is Right/Tab, otherwise Left.
-    pub(super) fn step(self, forward: bool) -> Self {
+    pub(crate) fn step(self, forward: bool) -> Self {
         let length = Self::ALL.len();
         let offset = if forward { 1 } else { length - 1 };
         Self::ALL[(self.index() + offset) % length]
     }
 
     /// The tab bar with the open tab in brackets: `[general] commands shortcuts`.
-    pub(super) fn strip(self) -> String {
+    pub(crate) fn strip(self) -> String {
         Self::ALL
             .iter()
             .map(|tab| {
@@ -72,18 +72,18 @@ impl HelpTab {
 }
 
 /// What `/pin` puts before a session's title in the picker and the listing.
-pub(super) const PIN: &str = "\u{1f4cc} ";
+pub(crate) const PIN: &str = "\u{1f4cc} ";
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Picker {
-    pub(super) kind: Pick,
-    pub(super) query: String,
-    pub(super) subtitle: String,
-    pub(super) items: Vec<Choice>,
+pub(crate) struct Picker {
+    pub(crate) kind: Pick,
+    pub(crate) query: String,
+    pub(crate) subtitle: String,
+    pub(crate) items: Vec<Choice>,
 }
 
 impl Picker {
-    pub(super) fn text(lines: impl IntoIterator<Item = String>) -> Vec<Choice> {
+    pub(crate) fn text(lines: impl IntoIterator<Item = String>) -> Vec<Choice> {
         lines
             .into_iter()
             .map(|line| Choice {
@@ -95,7 +95,7 @@ impl Picker {
             .collect()
     }
 
-    pub(super) fn setting(command: &'static str, title: &'static str, values: &[&str], current: &str) -> Self {
+    pub(crate) fn setting(command: &'static str, title: &'static str, values: &[&str], current: &str) -> Self {
         Self {
             kind: Pick::Setting(command, title),
             query: String::new(),
@@ -116,7 +116,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn view(title: &'static str, text: String) -> Self {
+    pub(crate) fn view(title: &'static str, text: String) -> Self {
         Self {
             kind: Pick::View(title),
             query: String::new(),
@@ -126,7 +126,7 @@ impl Picker {
     }
 
     /// `/help`: the general, commands and shortcuts pages, opened on `tab`.
-    pub(super) fn help(
+    pub(crate) fn help(
         tab: HelpTab,
         general: Vec<String>,
         commands: Vec<String>,
@@ -146,7 +146,7 @@ impl Picker {
     }
 
     /// Shows one help tab from its first row.
-    pub(super) fn show_tab(&mut self, tab: HelpTab) {
+    pub(crate) fn show_tab(&mut self, tab: HelpTab) {
         if let Pick::Help { tab: at, tabs, .. } = &mut self.kind {
             *at = tab;
             self.items = Self::text(tabs[tab.index()].iter().cloned());
@@ -156,7 +156,7 @@ impl Picker {
     /// The sessions in the store's order: a pinned one carries a pin before its title,
     /// the current one says so after it.
     #[cfg(test)]
-    pub(super) fn sessions(
+    pub(crate) fn sessions(
         list: Vec<(String, String)>,
         current: Option<&str>,
         pinned: &std::collections::BTreeSet<String>,
@@ -165,7 +165,7 @@ impl Picker {
     }
 
     #[cfg(test)]
-    pub(super) fn sessions_with_running(
+    pub(crate) fn sessions_with_running(
         list: Vec<(String, String)>,
         current: Option<&str>,
         pinned: &std::collections::BTreeSet<String>,
@@ -204,7 +204,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn sessions_with_counts(
+    pub(crate) fn sessions_with_counts(
         list: Vec<(String, String, usize)>,
         current: Option<&str>,
         pinned: &std::collections::BTreeSet<String>,
@@ -249,7 +249,7 @@ impl Picker {
     }
 
     #[cfg(test)]
-    pub(super) fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
+    pub(crate) fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
         let items = choices
             .into_iter()
             .map(|(name, detail)| {
@@ -280,7 +280,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn plugins_hub(items: Vec<Choice>) -> Self {
+    pub(crate) fn plugins_hub(items: Vec<Choice>) -> Self {
         Self {
             kind: Pick::Plugins,
             items,
@@ -289,7 +289,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn voice_languages(current: &str) -> Self {
+    pub(crate) fn voice_languages(current: &str) -> Self {
         let cur = crate::voice::normalize_language(current);
         Self {
             kind: Pick::Setting("/voice lang", "语音识别语言"),
@@ -327,7 +327,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn skills(list: Vec<crate::context::Skill>, query: String) -> Self {
+    pub(crate) fn skills(list: Vec<crate::context::Skill>, query: String) -> Self {
         let items = list
             .into_iter()
             .map(|skill| {
@@ -352,7 +352,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn models(list: &[String]) -> Self {
+    pub(crate) fn models(list: &[String]) -> Self {
         Self {
             kind: Pick::Profile,
             query: String::new(),
@@ -369,7 +369,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn providers() -> Self {
+    pub(crate) fn providers() -> Self {
         Self {
             kind: Pick::Profile,
             query: String::new(),
@@ -397,7 +397,7 @@ impl Picker {
     }
 
     /// The 12 interface languages in menu order; the current one is noted.
-    pub(super) fn languages(current: crate::i18n::Lang) -> Self {
+    pub(crate) fn languages(current: crate::i18n::Lang) -> Self {
         Self {
             kind: Pick::Language,
             query: String::new(),
@@ -418,7 +418,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn matches(&self) -> Vec<usize> {
+    pub(crate) fn matches(&self) -> Vec<usize> {
         let query = self.query.to_lowercase();
         if self.kind == Pick::Session
             && let Some(title) = query.strip_prefix("title:")
@@ -466,13 +466,13 @@ impl Picker {
         exact
     }
 
-    pub(super) fn chosen(&self, selected: usize) -> Option<&Choice> {
+    pub(crate) fn chosen(&self, selected: usize) -> Option<&Choice> {
         self.matches()
             .get(selected)
             .map(|&index| &self.items[index])
     }
 
-    pub(super) fn entries(&self) -> Vec<(String, String)> {
+    pub(crate) fn entries(&self) -> Vec<(String, String)> {
         let matches = self.matches();
         if matches!(self.kind, Pick::View(_) | Pick::Help { .. }) {
             let width = usize::from(terminal::size().map_or(80, |(cols, _)| cols));
@@ -500,11 +500,11 @@ impl Picker {
 
     /// Whether typing edits the filter. The help panel takes no typing, as in
     /// agy: characters, Backspace and Ctrl+U leave its rows and cursor alone.
-    pub(super) fn filters_typing(&self) -> bool {
+    pub(crate) fn filters_typing(&self) -> bool {
         !matches!(self.kind, Pick::Help { .. })
     }
 
-    pub(super) fn insert(&mut self, text: &str) {
+    pub(crate) fn insert(&mut self, text: &str) {
         self.query.extend(
             text.chars()
                 .filter(|c| !c.is_control())
@@ -512,7 +512,7 @@ impl Picker {
         );
     }
 
-    pub(super) fn command(&self, key: &str) -> String {
+    pub(crate) fn command(&self, key: &str) -> String {
         match self.kind {
             Pick::Session => format!("/resume {key}"),
             Pick::Profile => format!("/models {key}"),
@@ -524,7 +524,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn hint(
+    pub(crate) fn hint(
         &self,
         rows: &[(String, String)],
         start: usize,
@@ -712,7 +712,8 @@ fn localized_pickers_preserve_raw_titles_and_keys() {
         let langs = Picker::voice_languages("auto");
         assert_eq!(langs.items[0].key, "auto");
         if !matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw) {
-            for menu in [langs] {
+            {
+                let menu = langs;
                 let Pick::Setting(_, title) = menu.kind else { panic!() };
                 assert_ne!(crate::i18n::text(title), title);
                 assert!(!menu.subtitle.contains("自动"));

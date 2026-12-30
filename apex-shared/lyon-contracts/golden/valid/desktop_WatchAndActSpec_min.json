@@ -1,0 +1,8 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "id": "w1",
+    "timeout_ms": 50
+  },
+  "type": "WatchAndActSpec"
+}

@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_monitor_id",
+  "payload": {
+    "monitor_id": 0,
+    "primitive": "click",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

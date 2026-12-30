@@ -14,7 +14,7 @@ pub(crate) struct Snapshot {
 }
 
 impl AgentActivity {
-    pub(super) fn snapshot(&self, id: u64) -> Snapshot {
+    pub(crate) fn snapshot(&self, id: u64) -> Snapshot {
         let tool = self.tools.values().next().cloned();
         Snapshot {
             id,
@@ -43,7 +43,7 @@ impl RunningAgent<'_> {
     /// cancellation requested during Git reporting or worktree finalization cannot lose to
     /// a success published a moment later. Returns `false` when cancellation won and the
     /// published state was rewritten to `cancelled`.
-    pub(super) fn finish(&self, status: &'static str, tail: &str) -> bool {
+    pub(crate) fn finish(&self, status: &'static str, tail: &str) -> bool {
         let mut state = self.registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(a) = state.titles.get_mut(&self.id) else {
             return true;
@@ -58,10 +58,10 @@ impl RunningAgent<'_> {
         true
     }
     /// Sticky targeted cancellation; survives after `Notify` waiters were woken.
-    pub(super) fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
-    pub(super) async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         loop {
             let notified = self.stop.notified();
             if self.is_cancelled() {
@@ -103,7 +103,7 @@ impl Engine {
         }
         false
     }
-    pub(super) fn agent_delta(&self, delta: &str) {
+    pub(crate) fn agent_delta(&self, delta: &str) {
         let (Some(registry), Some(id)) = (&self.running_agents, self.running_id) else {
             return;
         };
@@ -160,7 +160,7 @@ fn role_model(
     Ok(routed)
 }
 
-pub(super) fn schema(max: usize, write: bool) -> Value {
+pub(crate) fn schema(max: usize, write: bool) -> Value {
     let mut properties = json!({
         "role":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},"workspace":{"type":"string"},
         "permissions":delegation::delegate_properties()["permissions"]
@@ -207,7 +207,7 @@ fn pipeline_prompt(prompt: &str, previous: &str) -> Option<String> {
 }
 
 impl Engine {
-    pub(super) async fn orchestrate(
+    pub(crate) async fn orchestrate(
         &self,
         args: &str,
         tx: &Events,
@@ -643,11 +643,10 @@ mod tests {
         let error = engine
             .delegate("not-json", &tx, None, MAX_TOOL_CALLS, false, &mut HashMap::new(), &mut Vec::new())
             .await
-            .err()
-            .expect("nested delegate refused");
+            .expect_err("nested delegate refused");
         assert_eq!(error.to_string(), "invalid orchestration size or nested delegation");
         let args = json!({"mode":"parallel","tasks":[{"role":"explore","prompt":"x"}]}).to_string();
-        let error = engine.orchestrate(&args, &tx, None, MAX_TOOL_CALLS, false).await.err().expect("nested orchestrate refused");
+        let error = engine.orchestrate(&args, &tx, None, MAX_TOOL_CALLS, false).await.expect_err("nested orchestrate refused");
         assert_eq!(error.to_string(), "invalid orchestration size or nested delegation");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

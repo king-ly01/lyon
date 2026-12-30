@@ -8,10 +8,10 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Child};
 
-pub(super) type Pool = Arc<Mutex<Option<Worker>>>;
+pub(crate) type Pool = Arc<Mutex<Option<Worker>>>;
 
 #[derive(Debug)]
-pub(super) struct Worker {
+pub(crate) struct Worker {
     _group: platform::Group,
     child: Child,
     env: Vec<(OsString, Option<OsString>)>,
@@ -21,7 +21,7 @@ pub(super) struct Worker {
 
 // Background jobs, PID-sensitive scripts, multiline input and detached GUIs need
 // the original process lifetime. Never reuse across a network-policy change.
-pub(super) fn eligible(script: &str) -> bool {
+pub(crate) fn eligible(script: &str) -> bool {
     matches!(SandboxPolicy::network_policy(), "default" | "allow")
         && !script.contains(['\0', '\n', '`'])
         && !script.contains("$$")
@@ -214,7 +214,7 @@ fn create_fifos(
     Err(last.unwrap_or_else(|| "no usable temporary directory for shell pool".into()))
 }
 
-pub(super) async fn run(tools: &Tools, script: &str, limit: usize) -> crate::Result<(PipeCapture, PipeCapture, i32)> {
+pub(crate) async fn run(tools: &Tools, script: &str, limit: usize) -> crate::Result<(PipeCapture, PipeCapture, i32)> {
     // The pool's worker outlives the command; only the session's own shell may use it.
     debug_assert!(!tools.linked_agent, "a delegated shell must run cold");
     // Build through the same environment, umask and cwd policy as cold dispatch.
@@ -289,7 +289,7 @@ pub(super) async fn run(tools: &Tools, script: &str, limit: usize) -> crate::Res
     Ok((stdout, stderr, out.code))
 }
 
-pub(super) struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     marker: &'a [u8],
     partial: Vec<u8>,
     code: i32,
@@ -305,7 +305,7 @@ impl<'a> Frame<'a> {
     }
 
     // Preserve binary output, including incomplete marker prefixes at read boundaries.
-    pub(super) async fn read(
+    pub(crate) async fn read(
         &mut self,
         reader: &mut (impl tokio::io::AsyncRead + Unpin),
         buf: &mut [u8],

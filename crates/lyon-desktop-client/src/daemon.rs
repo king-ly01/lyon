@@ -102,7 +102,7 @@ pub(crate) fn is_valid_windows_pe(path: &Path) -> bool {
         return false;
     }
     let off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
-    if off < 64 || off > 16 * 1024 * 1024 || f.seek(SeekFrom::Start(off)).is_err() {
+    if !(64..=16 * 1024 * 1024).contains(&off) || f.seek(SeekFrom::Start(off)).is_err() {
         return false;
     }
     let mut sig = [0u8; 4];
@@ -428,36 +428,64 @@ pub fn resolve_desktopd_binary(explicit: Option<&Path>) -> io::Result<PathBuf> {
         return validate_desktopd_binary(p);
     }
     let mut candidates = Vec::<PathBuf>::new();
-    let bin_name = if cfg!(windows) {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
+            candidates.push(dir.join(desktopd_bin_name()));
+        }
+    candidates.extend(well_known_desktopd_paths());
+    candidates
+        .into_iter()
+        .find_map(|cand| validate_desktopd_binary(&cand).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "lyon-desktopd binary not found (set LYON_DESKTOPD_BIN or install next to lyon)",
+            )
+        })
+}
+
+/// Portable discovery for tests and tooling: `LYON_DESKTOPD_BIN`, the sibling of `current_exe()`,
+/// every absolute `PATH` entry, then the well-known install paths. Every candidate still passes
+/// `validate_desktopd_binary`; a missing daemon answers `None` instead of an error.
+pub fn discover_desktopd_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Some(env) = std::env::var_os("LYON_DESKTOPD_BIN").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
+            candidates.push(dir.join(desktopd_bin_name()));
+        }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(desktopd_bin_name())),
+        );
+    }
+    candidates.extend(well_known_desktopd_paths());
+    candidates.into_iter().find_map(|cand| validate_desktopd_binary(&cand).ok())
+}
+
+fn desktopd_bin_name() -> &'static str {
+    if cfg!(windows) {
         "lyon-desktopd.exe"
     } else {
         "lyon-desktopd"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(bin_name));
-        }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            candidates.push(PathBuf::from(&home).join(".local/bin").join(bin_name));
+}
+
+fn well_known_desktopd_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty() {
+            out.push(PathBuf::from(&home).join(".local/bin").join(desktopd_bin_name()));
         }
-    }
     #[cfg(unix)]
     {
-        candidates.push(PathBuf::from("/usr/local/bin").join(bin_name));
+        out.push(PathBuf::from("/usr/local/bin").join(desktopd_bin_name()));
     }
-    for cand in candidates {
-        if cand.exists() {
-            if let Ok(valid) = validate_desktopd_binary(&cand) {
-                return Ok(valid);
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "lyon-desktopd binary not found (set LYON_DESKTOPD_BIN or install next to lyon)",
-    ))
+    out
 }
 
 #[cfg(unix)]
@@ -963,7 +991,7 @@ impl ManagedDesktopClient {
             Ok(())
         } else {
             state.cleanup_pending = true;
-            Err(io::Error::new(io::ErrorKind::Other, errors.join("; ")))
+            Err(io::Error::other(errors.join("; ")))
         }
     }
 
@@ -1120,15 +1148,14 @@ impl ManagedDesktopClient {
         let mut last_err =
             io::Error::new(io::ErrorKind::TimedOut, "lyon-desktopd did not become ready");
         while Instant::now() < deadline {
-            if let Some(ch) = state.child.as_mut() {
-                if let Ok(Some(st)) = ch.try_wait() {
+            if let Some(ch) = state.child.as_mut()
+                && let Ok(Some(st)) = ch.try_wait() {
                     last_err = io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         format!("lyon-desktopd exited prematurely ({st})"),
                     );
                     break;
                 }
-            }
             match DesktopIpcClient::connect(&self.config.socket_path).await {
                 Ok(client) => {
                     let req = DesktopRpcRequest::new(
@@ -1155,8 +1182,7 @@ impl ManagedDesktopClient {
                             return Ok(arc);
                         }
                         Ok(resp) => {
-                            last_err = io::Error::new(
-                                io::ErrorKind::Other,
+                            last_err = io::Error::other(
                                 format!("lyon-desktopd health check rejected: {:?}", resp.error),
                             );
                         }
@@ -1235,11 +1261,10 @@ impl Drop for ManagedDesktopClient {
                 let _ = signal_pgid(pg, libc::SIGKILL);
             }
         }
-        if let Ok(mut guard) = self.lifecycle.try_lock() {
-            if let Some(child) = guard.child.as_mut() {
+        if let Ok(mut guard) = self.lifecycle.try_lock()
+            && let Some(child) = guard.child.as_mut() {
                 let _ = child.start_kill();
             }
-        }
         #[cfg(unix)]
         {
             let owned = self
@@ -1303,9 +1328,11 @@ mod r3_hardening_tests {
             .expect("positive socket ownership");
         drop(listener);
 
-        let mut cfg = DesktopClientConfig::default();
-        cfg.socket_path = sock.clone();
-        cfg.auto_spawn = false;
+        let cfg = DesktopClientConfig {
+            socket_path: sock.clone(),
+            auto_spawn: false,
+            ..DesktopClientConfig::default()
+        };
         let client = ManagedDesktopClient::new(cfg);
         *client
             .owned_socket
@@ -1359,9 +1386,11 @@ mod r3_hardening_tests {
 
     #[tokio::test]
     async fn armed_pgid_blocks_reconnect_and_respawn() {
-        let mut cfg = DesktopClientConfig::default();
-        cfg.socket_path = std::env::temp_dir().join("lyon_p2_nonexistent_r3.sock");
-        cfg.auto_spawn = false;
+        let cfg = DesktopClientConfig {
+            socket_path: std::env::temp_dir().join("lyon_p2_nonexistent_r3.sock"),
+            auto_spawn: false,
+            ..DesktopClientConfig::default()
+        };
         let client = ManagedDesktopClient::new(cfg);
         client.pgid.store(999_999, Ordering::Release);
         let err = client
@@ -1391,9 +1420,11 @@ mod r3_hardening_tests {
         // Replace path with a foreign regular file (different inode & file type).
         std::fs::write(&sock, b"foreign").unwrap();
 
-        let mut cfg = DesktopClientConfig::default();
-        cfg.socket_path = sock.clone();
-        cfg.auto_spawn = false;
+        let cfg = DesktopClientConfig {
+            socket_path: sock.clone(),
+            auto_spawn: false,
+            ..DesktopClientConfig::default()
+        };
         let client = ManagedDesktopClient::new(cfg);
         *client
             .owned_socket

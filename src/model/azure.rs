@@ -9,9 +9,8 @@ use serde_json::json;
 /// The body as the Azure codecs send it: Chat addresses the deployment in the URL
 /// and refuses a `model`, Responses names the deployment as `model`.
 pub(super) fn body(api: Api, mut body: Value) -> Value {
-    if api == Api::Azure {
-        if let Some(object) = body.as_object_mut() { object.remove("model"); }
-    }
+    if api == Api::Azure
+        && let Some(object) = body.as_object_mut() { object.remove("model"); }
     body
 }
 

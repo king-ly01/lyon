@@ -21,7 +21,7 @@ const MAX_TIMEOUT: u64 = crate::agents::MAX_TIMEOUT_SECS;
 const NOT_A_SESSION: &str = "subagent records: not a session id";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Status {
+pub(crate) enum Status {
     Running,
     Completed,
     Verified,
@@ -62,7 +62,7 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SubagentEntry {
+pub(crate) struct SubagentEntry {
     pub id: String,
     pub task_hash: String,
     pub agent: Option<String>,
@@ -77,7 +77,7 @@ pub(super) struct SubagentEntry {
     pub verify_rounds: u8,
 }
 
-pub(super) struct Run {
+pub(crate) struct Run {
     pub id: String,
     dir: PathBuf,
     session: String,
@@ -92,6 +92,7 @@ struct Record {
     entries: Vec<SubagentEntry>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn default_workspace() -> String {
     std::env::current_dir()
         .ok()
@@ -100,7 +101,8 @@ fn default_workspace() -> String {
         .unwrap_or_else(|| ".".to_owned())
 }
 
-pub(super) fn begin_run(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn begin_run(
     dir: &Path,
     session: &str,
     task_hash: &str,
@@ -111,7 +113,8 @@ pub(super) fn begin_run(
     begin_run_in(dir, session, &default_workspace(), task_hash, agent, cap, timeout_secs, worktree)
 }
 
-pub(super) fn begin_run_in(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn begin_run_in(
     dir: &Path,
     session: &str,
     workspace: &str,
@@ -178,7 +181,7 @@ pub(super) fn begin_run_in(
     })
 }
 
-pub(super) fn finish_run(
+pub(crate) fn finish_run(
     run: &Run,
     status: &str,
     retained: Option<(&Path, &str)>,
@@ -214,20 +217,22 @@ pub(super) fn finish_run(
         save(&path, &record)?;
     }
     if let Ok(root) = platform::open_absolute_dir(&run.dir) {
-        let _ = root.remove(&run_lock(&run.session, &run.id));
+        let _ = root.remove(run_lock(&run.session, &run.id));
     }
     Ok(())
 }
 
-pub(super) fn list(dir: &Path, session: &str) -> Result<Vec<SubagentEntry>> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn list(dir: &Path, session: &str) -> Result<Vec<SubagentEntry>> {
     list_in(dir, session, &default_workspace())
 }
 
-pub(super) fn list_in(dir: &Path, session: &str, workspace: &str) -> Result<Vec<SubagentEntry>> {
+pub(crate) fn list_in(dir: &Path, session: &str, workspace: &str) -> Result<Vec<SubagentEntry>> {
     Ok(load(&path(dir, session)?, session, workspace)?.entries)
 }
 
-pub(super) fn recover(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn recover(
     dir: &Path,
     session: &str,
     on_interrupted: impl FnMut(&SubagentEntry),
@@ -235,7 +240,7 @@ pub(super) fn recover(
     recover_in(dir, session, &default_workspace(), on_interrupted)
 }
 
-pub(super) fn recover_in(
+pub(crate) fn recover_in(
     dir: &Path,
     session: &str,
     workspace: &str,
@@ -251,7 +256,7 @@ pub(super) fn recover_in(
                 && let Some(held) = try_lock(dir, &run_lock(session, &entry.id))?
             {
                 if let Ok(root) = platform::open_absolute_dir(dir) {
-                    let _ = root.remove(&run_lock(session, &entry.id));
+                    let _ = root.remove(run_lock(session, &entry.id));
                 }
                 drop(held);
                 entry.status = Status::Interrupted;
@@ -412,7 +417,7 @@ fn load(path: &Path, session: &str, workspace: &str) -> Result<Record> {
     }
     let value: Value = serde_json::from_slice(&bytes)?;
     let record = parse(&value)
-        .ok_or_else(|| "unsupported subagent record; refusing to reset run IDs")?;
+        .ok_or("unsupported subagent record; refusing to reset run IDs")?;
     if record.session != session || record.workspace != workspace {
         return Err("subagent record belongs to another session or workspace".into());
     }
@@ -494,7 +499,7 @@ fn number(id: &str) -> Option<u64> {
 }
 
 impl SubagentEntry {
-    pub(super) fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({
             "id": self.id,
             "task_hash": self.task_hash,

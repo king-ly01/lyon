@@ -22,6 +22,7 @@ mod apply;
 mod boundary;
 #[cfg(any(windows, test))]
 pub(crate) use boundary::is_short_segment;
+#[cfg(any(windows, test))]
 mod approval;
 
 /// Expand and normalize a path supplied to an ordinary tool permission check, using the
@@ -710,7 +711,7 @@ mod linux {
                 match policy.backend() {
                     "landlock" | "bwrap" => assert!(result.is_ok(), "{policy:?}: {result:?}"),
                     "unavailable" => {
-                        let error = result.err().expect("refused without a backend");
+                        let error = result.expect_err("refused without a backend");
                         assert!(error.to_string().contains("/doctor"), "{error}");
                     }
                     other => panic!("unexpected backend {other}"),

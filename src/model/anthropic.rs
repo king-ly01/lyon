@@ -207,7 +207,7 @@ impl<'a> State<'a> {
             return Err("model stream event mismatch".into());
         }
         match kind {
-            "error" => return Err(self.error(value)),
+            "error" => Err(self.error(value)),
             "ping" => Ok(None),
             "message_start" => {
                 if self.started || self.stopped { return Err("invalid model stream sequence".into()); }
@@ -456,7 +456,7 @@ impl<'a> State<'a> {
         let kinds: Vec<&str> = parts.iter().filter_map(|p| p["kind"].as_str()).collect();
         let signed = kinds.iter().any(|k| matches!(*k, "thinking" | "redacted_thinking"));
         let interleaved =
-            kinds.iter().any(|k| *k == "text") && kinds.iter().any(|k| *k == "call");
+            kinds.contains(&"text") && kinds.contains(&"call");
         Ok((text, calls, if signed || interleaved { parts } else { Vec::new() }))
     }
 

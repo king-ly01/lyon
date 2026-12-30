@@ -513,22 +513,22 @@ mod tests {
             payload,
         );
         refuse(
-            [bytes(&routing("messageStart")), bytes(b"\x01x\x0a\x00".to_vec())].concat(),
+            [bytes(routing("messageStart")), bytes(b"\x01x\x0a\x00")].concat(),
             payload,
         );
         // A string header whose length runs past the block.
         refuse(
-            [bytes(&routing("messageStart")), bytes(b"\x01x\x07\x00\x10ab".to_vec())].concat(),
+            [bytes(routing("messageStart")), bytes(b"\x01x\x07\x00\x10ab")].concat(),
             payload,
         );
         // A long header with only three of its eight bytes.
         refuse(
-            [bytes(&routing("messageStart")), bytes(b"\x01y\x05\x00\x00\x00".to_vec())].concat(),
+            [bytes(routing("messageStart")), bytes(b"\x01y\x05\x00\x00\x00")].concat(),
             payload,
         );
         // The routing headers must be strings, once, and known.
         refuse(
-            [bytes(string(":message-type", "event")), bytes(b"\x0b:event-type\x04\x00\x00\x00\x01".to_vec())].concat(),
+            [bytes(string(":message-type", "event")), bytes(b"\x0b:event-type\x04\x00\x00\x00\x01")].concat(),
             payload,
         );
         refuse(
@@ -559,14 +559,14 @@ mod tests {
             [bytes(string(":message-type", "event")), bytes(string(":event-type", ""))].concat(),
             payload,
         );
-        refuse(&routing("messageStart"), b"{not json");
+        refuse(routing("messageStart"), b"{not json");
         // Invalid UTF-8 in a name or a string value.
         refuse(
-            [bytes(&routing("messageStart")), bytes(b"\x01x\x07\x00\x02\xff\xfe".to_vec())].concat(),
+            [bytes(routing("messageStart")), bytes(b"\x01x\x07\x00\x02\xff\xfe")].concat(),
             payload,
         );
         refuse(
-            [bytes(&routing("messageStart")), bytes(b"\x02:\xff\x07\x00\x01x".to_vec())].concat(),
+            [bytes(routing("messageStart")), bytes(b"\x02:\xff\x07\x00\x01x")].concat(),
             payload,
         );
         // Exceptions need their type; errors may carry only codes.

@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_watch_timeout",
+  "payload": {
+    "id": "w1",
+    "timeout_ms": 500.5
+  },
+  "type": "WatchAndActSpec"
+}

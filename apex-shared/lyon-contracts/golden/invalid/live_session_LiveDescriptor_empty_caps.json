@@ -1,0 +1,13 @@
+{
+  "contract": "live_session",
+  "expected_error": "live_session_capabilities",
+  "payload": {
+    "capabilities": [],
+    "execution_mode": "auto_act",
+    "hide_mode": "tray",
+    "max_bridge_v": 2,
+    "min_bridge_v": 1,
+    "session_id": "ls1"
+  },
+  "type": "LiveDescriptor"
+}

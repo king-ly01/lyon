@@ -10,6 +10,18 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+pub mod capability;
+pub mod linux;
+pub mod macos;
+pub mod windows;
+pub mod wsl2;
+
+pub use capability::CapabilityReport;
+pub use linux::{BoundaryError, LandlockRuleset, WorkspaceBoundary};
+pub use macos::{SeatbeltProfile, SbplReport};
+pub use windows::AppContainerPolicy;
+pub use wsl2::{WslGeneration, WslInfo, WslPathBoundary};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskTier {
@@ -83,11 +95,10 @@ pub fn resolve_trusted_executable(raw: &str) -> Option<PathBuf> {
         ];
         for dir in dirs {
             let candidate = Path::new(dir).join(trimmed);
-            if let Ok(canon) = std::fs::canonicalize(&candidate) {
-                if canon.parent().is_some_and(is_trusted_system_bin_dir) && check_regular_exec(&canon) {
+            if let Ok(canon) = std::fs::canonicalize(&candidate)
+                && canon.parent().is_some_and(is_trusted_system_bin_dir) && check_regular_exec(&canon) {
                     return Some(canon);
                 }
-            }
         }
         return None;
     }
@@ -362,7 +373,7 @@ impl RiskPolicyEngine {
             break;
         }
         let sub = argv.get(idx).map(String::as_str);
-        let rest = if idx + 1 <= argv.len() { &argv[idx + 1..] } else { &[] };
+        let rest = if idx < argv.len() { &argv[idx + 1..] } else { &[] };
         match sub {
             Some("status" | "log" | "diff" | "show" | "rev-parse" | "ls-files") => {
                 if rest.iter().any(|a| a.starts_with("--output")) {

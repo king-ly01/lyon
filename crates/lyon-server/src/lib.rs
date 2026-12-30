@@ -386,12 +386,11 @@ impl<H: SessionHandler> AcpServer<H> {
                 } => {
                     match maybe_ev {
                         Some((event_name, data)) => {
-                            if let Some(notif) = self.emit_dynamic(&event_name, data) {
-                                if let Ok(bytes) = encode_ndjson_line(&notif) {
+                            if let Some(notif) = self.emit_dynamic(&event_name, data)
+                                && let Ok(bytes) = encode_ndjson_line(&notif) {
                                     writer.write_all(&bytes).await?;
                                     writer.flush().await?;
                                 }
-                            }
                         }
                         None => {
                             self.event_rx = None;
@@ -445,11 +444,10 @@ impl<H: SessionHandler> AcpServer<H> {
                 self.handler.shutdown();
                 if let Some(mut rx) = self.event_rx.take() {
                     while let Ok((event_name, data)) = rx.try_recv() {
-                        if let Some(notif) = self.emit_dynamic(&event_name, data) {
-                            if let Ok(bytes) = encode_ndjson_line(&notif) {
+                        if let Some(notif) = self.emit_dynamic(&event_name, data)
+                            && let Ok(bytes) = encode_ndjson_line(&notif) {
                                 writer.write_all(&bytes).await?;
                             }
-                        }
                     }
                     writer.flush().await?;
                 }

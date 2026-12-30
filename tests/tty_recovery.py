@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as home:
     env = dict(HOME=home, PATH='/usr/bin:/bin', TERM='xterm-256color', LYON_RUST_NO_UPDATE_CHECK='1')
     args = ['alternate']
     if case == 'panic':
-        args = ['--exact', 'terminal::tty::abort_restores_pty', '--nocapture']
+        args = ['abort_restores_pty', '--nocapture']
         env['LYON_TEST_ABORT_RESTORE_CHILD'] = '1'
     elif case == 'live':
         env.update(LYON_RUST_MODEL='offline', LYON_RUST_BASE_URL='http://127.0.0.1:1/v1')

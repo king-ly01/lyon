@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_approval_nonce",
+  "payload": {
+    "approval_nonce": "0123456789abcde",
+    "primitive": "click",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

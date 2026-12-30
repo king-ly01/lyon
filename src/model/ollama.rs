@@ -199,6 +199,7 @@ impl<'a> State<'a> {
             Some(_) => return Err("invalid tool call arguments".into()),
         };
         self.out.secrets.reject(&args)?;
+        let arguments = Value::String(args.to_string());
         self.out.end_thought(tx).await?;
         self.out.emitted = true;
         if self.calls.len() >= CALL_LIMIT { return Err("too many tool calls".into()); }
@@ -210,7 +211,8 @@ impl<'a> State<'a> {
                 if let Some(seen) = self.calls.get(&index) {
                     // The final snapshot repeats a call exactly; a conflict is a
                     // partial argument we refuse.
-                    let same = seen["function"]["name"] == name && seen["function"]["arguments"] == args.to_string();
+                    let same =
+                        seen["function"]["name"] == name && seen["function"]["arguments"] == arguments;
                     return if same { Ok(()) } else { Err("invalid tool call arguments".into()) };
                 }
                 (index, call.get("id").and_then(Value::as_str))
@@ -223,7 +225,7 @@ impl<'a> State<'a> {
         if self.calls.values().any(|seen| seen["id"] == id) {
             return Err("invalid tool call".into());
         }
-        self.calls.insert(ordinal, json!({"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}));
+        self.calls.insert(ordinal, json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}));
         Ok(())
     }
 

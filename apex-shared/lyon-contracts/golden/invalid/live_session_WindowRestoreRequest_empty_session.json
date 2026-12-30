@@ -1,0 +1,9 @@
+{
+  "contract": "live_session",
+  "expected_error": "live_session_required_field",
+  "payload": {
+    "reason": "hidden",
+    "session_id": ""
+  },
+  "type": "WindowRestoreRequest"
+}

@@ -25,6 +25,21 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMAS = ROOT / "schemas"
 GOLDEN = ROOT / "golden"
 SCALARS = {"string", "bool", "uint32", "uint64", "int32", "double", "object", "bytes"}
+# Gate G-01: 9 contract domains, live_session included.
+EXPECTED_DOMAINS = 9
+W01_REQUIRED_FIXTURES = [
+    ("desktop", "WatchAndActSpec"),
+    ("desktop", "ActionSpec"),
+    ("desktop", "ActionReceipt"),
+    ("live_session", "LiveDescriptor"),
+    ("live_session", "BridgeHandshakeResponse"),
+    ("live_session", "SessionContextResponse"),
+    ("live_session", "LiveRecordRequest"),
+    ("live_session", "LiveApprovalRequest"),
+    ("live_session", "LiveEventEnvelope"),
+    ("live_session", "WindowRestoreRequest"),
+    ("live_session", "DesktopLeaseClaim"),
+]
 CARGO_TARGET = "/home/linyang/lyon-local/run/target_apex_shared"
 
 results: list[tuple[str, bool, str]] = []
@@ -342,12 +357,14 @@ def check_golden_python(manifest: dict) -> None:
     go_src = (ROOT / "go" / "validate.go").read_text()
     shared = manifest.get("shared_scalars", {})
     domains = [d["name"] for d in manifest["domains"]]
+    if len(domains) != EXPECTED_DOMAINS:
+        errors.append(f"expected {EXPECTED_DOMAINS} domains, manifest has {len(domains)}: {domains}")
     types_by_domain = {
         d["name"]: set(d.get("types", {})) | set(d.get("enums", {}))
         for d in manifest["domains"]
     }
     counts: dict[str, int] = {}
-    for sub, want_min in (("valid", 24), ("invalid", 16)):
+    for sub, want_min in (("valid", 130), ("invalid", 120)):
         folder = GOLDEN / sub
         files = sorted(folder.glob("*.json"))
         counts[sub] = len(files)
@@ -392,6 +409,14 @@ def check_golden_python(manifest: dict) -> None:
         missing = [d for d in domains if d not in seen_domains]
         if missing:
             errors.append(f"{sub}: domains without fixtures: {missing}")
+        # W0-1 coverage floor: every live_session type plus the desktop W0-1
+        # types must appear in both directions.
+        for contract, tname in W01_REQUIRED_FIXTURES:
+            if not any(
+                p.name.startswith(f"{contract}_{tname}")
+                for p in files
+            ):
+                errors.append(f"{sub}: missing fixture for {contract}_{tname}")
     # plugin permission vocabulary must match the shared scalar enum
     allowed = set(shared.get("PluginPermission", {}).get("enum", []))
     for path in sorted((GOLDEN / "valid").glob("plugins_*.json")):
@@ -404,7 +429,7 @@ def check_golden_python(manifest: dict) -> None:
     record(
         "golden_python",
         not errors,
-        "; ".join(errors[:6]) or f"valid={counts['valid']} invalid={counts['invalid']} across 8 domains, expected_error codes verified in Rust and Go",
+        "; ".join(errors[:6]) or f"valid={counts['valid']} invalid={counts['invalid']} across {len(domains)} domains, expected_error codes verified in Rust and Go",
     )
 
 

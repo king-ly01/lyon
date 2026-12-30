@@ -1,0 +1,16 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "action_id": "act_1",
+    "error": "click failed",
+    "error_code": "OVERLAY_UNSAFE",
+    "latency_ms": 12.5,
+    "micro_verify_ms": 3.0,
+    "ok": false,
+    "primitive": "click",
+    "stale_ref": false,
+    "stealth_tier": "S1_semantic",
+    "verified": false
+  },
+  "type": "ActionReceipt"
+}

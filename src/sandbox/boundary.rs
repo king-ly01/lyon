@@ -191,7 +191,7 @@ fn guard_with(expand: impl Fn(&Path) -> Result<PathBuf>, path: &Path) -> Result<
 /// `\\?\C:\...` spelling, which is accepted here and only here. A device or UNC root is
 /// still refused; an untrusted worker-supplied path goes through [`guard`] instead.
 pub(crate) fn trusted(path: &Path) -> Result<PathBuf> {
-    let plain = strip_verbatim_disk(path).map_or_else(|| path.to_path_buf(), |plain| plain);
+    let plain = strip_verbatim_disk(path).unwrap_or_else(|| path.to_path_buf());
     guard(&plain)
 }
 

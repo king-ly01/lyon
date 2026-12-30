@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, rows: u16) -> io::Result<()> {
+pub(crate) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, rows: u16) -> io::Result<()> {
     // Reserve the rightmost cell even for a selected menu row or a full hint:
     // ConPTY can wrap as soon as that cell is written.
     let width = usize::from(columns.saturating_sub(1));
@@ -259,16 +259,16 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     draw_result
 }
 
-pub(super) struct WrappedPrompt {
-    pub(super) lines: Vec<String>,
-    pub(super) widths: Vec<usize>,
-    pub(super) cursor_row: usize,
-    pub(super) cursor_col: usize,
+pub(crate) struct WrappedPrompt {
+    pub(crate) lines: Vec<String>,
+    pub(crate) widths: Vec<usize>,
+    pub(crate) cursor_row: usize,
+    pub(crate) cursor_col: usize,
 }
 
 /// Soft-wraps the prompt draft across multiple terminal rows instead of scrolling
 /// horizontally on a single line. Row 0 begins with `› `, continuation rows with `  `.
-pub(super) fn wrap_prompt_lines(
+pub(crate) fn wrap_prompt_lines(
     text: &str,
     cursor: usize,
     width: usize,
@@ -391,12 +391,12 @@ mod tri11_tests {
 
 // Hard row boundaries belong outside DECAWM-off. In particular, never leave
 // autowrap disabled while returning to the streaming transcript.
-pub(super) fn inline_line(out: &mut impl Write, text: &str, newline: bool) -> io::Result<()> {
+pub(crate) fn inline_line(out: &mut impl Write, text: &str, newline: bool) -> io::Result<()> {
     write!(out, "\r\x1b[?7l{text}\x1b[?7h")?;
     if newline { write!(out, "\r\n") } else { queue!(out, Clear(ClearType::UntilNewLine)) }
 }
 
-pub(super) fn inline_clip(text: &str, mut budget: usize) -> &str {
+pub(crate) fn inline_clip(text: &str, mut budget: usize) -> &str {
     for (i, cluster) in text.grapheme_indices(true) {
         let cells = cluster.width_cjk().max(cluster.width());
         if cells > budget { return text[..i].trim_end(); }
@@ -407,11 +407,11 @@ pub(super) fn inline_clip(text: &str, mut budget: usize) -> &str {
 
 // Keep the rule short even on a wide display: a terminal can reflow old
 // cells on resize independently of its autowrap setting at write time.
-pub(super) fn inline_rule_width(width: usize) -> usize {
+pub(crate) fn inline_rule_width(width: usize) -> usize {
     width.min(40) / "─".width_cjk()
 }
 
-pub(super) fn inline_hint_text(label: &str, right: &str, width: usize) -> String {
+pub(crate) fn inline_hint_text(label: &str, right: &str, width: usize) -> String {
     let label = safe(label).replace(['\n', '\t'], " ");
     let right = safe(right).replace(['\n', '\t'], " ");
     let right = inline_clip(&right, width);
@@ -422,7 +422,7 @@ pub(super) fn inline_hint_text(label: &str, right: &str, width: usize) -> String
     if left.is_empty() { right.to_owned() } else { format!("{left}{SEP}{right}") }
 }
 
-pub(super) fn build_inline_plain_footer(
+pub(crate) fn build_inline_plain_footer(
     state: &State,
     color: bool,
     width: usize,
@@ -476,7 +476,7 @@ pub(super) fn build_inline_plain_footer(
     )
 }
 
-pub(super) fn try_draw_inline_footer_inplace(
+pub(crate) fn try_draw_inline_footer_inplace(
     out: &mut Screen<impl Write>,
     state: &mut State,
     columns: u16,
@@ -572,7 +572,7 @@ pub(super) fn try_draw_inline_footer_inplace(
     Ok(true)
 }
 
-pub(super) fn draw_input_row_inline(
+pub(crate) fn draw_input_row_inline(
     out: &mut Screen<impl Write>, state: &mut State, width: usize, rows: u16,
 ) -> io::Result<()> {
     let color = out.color;

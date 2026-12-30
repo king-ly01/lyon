@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_target_hash",
+  "payload": {
+    "expected_target_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "primitive": "click",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

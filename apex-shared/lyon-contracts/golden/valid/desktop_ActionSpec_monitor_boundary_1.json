@@ -1,0 +1,10 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "monitor_id": 1,
+    "primitive": "move",
+    "x": 0,
+    "y": 0
+  },
+  "type": "ActionSpec"
+}

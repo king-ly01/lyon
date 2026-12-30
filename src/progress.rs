@@ -26,7 +26,7 @@ fn estimate_token_counts(ascii: usize, cjk: usize) -> usize {
     if ascii + cjk == 0 {
         return 0;
     }
-    ((cjk * 2 + 2) / 3 + (ascii + 3) / 4).max(1)
+    ((cjk * 2).div_ceil(3) + ascii.div_ceil(4)).max(1)
 }
 
 #[derive(Default)]
@@ -240,6 +240,7 @@ pub(crate) fn task_key(prompt: &str, turn: Option<u64>) -> String {
 impl Envelope {
     /// Starts a new turn. `task_id` defaults to a process-unique id when the caller
     /// has none, so headless and interactive runs both carry a stable replay key.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin(&mut self, task_id: Option<String>) -> Stamp {
         self.counter += 1;
         self.task_id = Some(task_id.unwrap_or_else(|| format!("t{}-{}", std::process::id(), self.counter)));
@@ -453,16 +454,19 @@ impl StatusGate {
     }
 
     /// A new turn: nothing announced yet, pending facts are dropped.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reset(&mut self) {
         self.last = None;
         self.announced = None;
         self.pending = None;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn last_announced(&self) -> Option<Instant> {
         self.last
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn announcements(&self) -> u64 {
         self.seq
     }
@@ -489,7 +493,8 @@ impl Event {
     }
 
     fn payload(&self) -> Value {
-        let value = match self {
+        
+        match self {
             Self::TasksUpdated { tasks, done } => json!({"type":"tasks_updated","tasks":tasks,"done":done,"total":tasks.len()}),
             Self::PollWarning => json!({"type":"progress","phase":"poll_warning","source":"system","text":poll_label()}),
             Self::Checking => json!({"type":"progress","phase":"checking","source":"system","text":checking_label()}),
@@ -538,8 +543,7 @@ impl Event {
                 "mode": mode,
                 "skipped_tools": skipped_tools,
             }),
-        };
-        value
+        }
     }
 
     /// Projects `Event::Steered` into its canonical `lyon-contracts` `SteeredEvent` JSON payload.
@@ -1112,7 +1116,7 @@ mod tests {
         let mut shown: Option<usize> = None;
         let mut released: Vec<Option<u64>> = vec![None; timeline.len()];
         let mut worst_gap = Duration::ZERO;
-        for secs in 0..=(720u64) {
+        for secs in 0..=720u64 {
             let now = t0 + Duration::from_secs(secs);
             let i = current(secs);
             // The label carries the live timer, as the status line does.

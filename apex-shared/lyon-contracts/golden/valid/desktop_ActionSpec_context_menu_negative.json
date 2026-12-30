@@ -1,0 +1,11 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "point": {
+      "x": -2500,
+      "y": -100
+    },
+    "primitive": "context_menu"
+  },
+  "type": "ActionSpec"
+}

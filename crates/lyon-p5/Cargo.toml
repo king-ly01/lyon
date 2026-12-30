@@ -7,7 +7,8 @@ description = "Lyon Personal Phase 5: M6 desktop-duplex Voice & Meeting mode and
 
 [dependencies]
 lyon-contracts = { path = "../../apex-shared/lyon-contracts/rust" }
-lyon-codeintel = { path = "../lyon-codeintel" }
+# URI/confined-path helpers only: no grammar tables, so the root binary stays below 12 MiB.
+lyon-codeintel = { path = "../lyon-codeintel", default-features = false }
 lyon-desktop-client = { path = "../lyon-desktop-client" }
 lyon-memory = { path = "../lyon-memory" }
 lyon-sandbox = { path = "../lyon-sandbox" }

@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "expected_error": "desktop_action_primitive",
+  "payload": {
+    "primitive": "teleport",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "expect_role": "button",
+    "expect_text": "Saved",
+    "id": "w2",
+    "provenance": "user_voice",
+    "surface": "@s1",
+    "timeout_ms": 15000
+  },
+  "type": "WatchAndActSpec"
+}

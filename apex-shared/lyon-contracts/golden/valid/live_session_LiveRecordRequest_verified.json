@@ -1,0 +1,11 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "action_id": "act_1",
+    "session_id": "ls1",
+    "status": "verified",
+    "summary": "clicked",
+    "timestamp_ms": 1700000000000
+  },
+  "type": "LiveRecordRequest"
+}

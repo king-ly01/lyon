@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use lyon_contracts::desktop::{DuplexChannel, DuplexFrame, Rect};
 use lyon_contracts::{validate, validate_envelope, ContractEnvelope};
-use lyon_desktop_client::{DesktopClientConfig, ManagedDesktopClient};
+use lyon_desktop_client::{
+    discover_desktopd_binary, DesktopClientConfig, ManagedDesktopClient,
+};
 use lyon_p5::{
     decode_provider_wire, encode_provider_wire, matches_desktop_event, poll_file_watch_trigger,
     validate_duplex_frame, AdaptiveVisualStream, DuplexProvider, LocalRoutineEngine,
@@ -106,10 +108,10 @@ fn p5_duplex_golden_conformance_three_providers_and_system1_reflex_under_15ms() 
         logical_w: None,
         logical_h: None,
     };
-    let f1 = vis.try_emit("ses_1", 1, &[rect.clone()], 1000).unwrap();
+    let f1 = vis.try_emit("ses_1", 1, std::slice::from_ref(&rect), 1000).unwrap();
     assert!(f1.is_some());
     // Within 250ms interval at 4 FPS -> rate limited & dropped
-    assert!(vis.try_emit("ses_1", 2, &[rect.clone()], 1100).unwrap().is_none());
+    assert!(vis.try_emit("ses_1", 2, std::slice::from_ref(&rect), 1100).unwrap().is_none());
     assert_eq!(vis.dropped_frames(), 1);
     // After 250ms -> emitted
     assert!(vis.try_emit("ses_1", 3, &[rect], 1260).unwrap().is_some());
@@ -144,9 +146,9 @@ async fn p5_personal_meeting_mode_barge_in_under_200ms_and_confined_export() {
     assert!(meeting.brake().is_tripped());
     assert!(barge_ms < 200, "barge-in took {barge_ms}ms");
 
-    // Also test live `lyon-desktopd` M6 UDS duplex barge-in if release binary is present!
-    let desktopd_bin = Path::new("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd");
-    if desktopd_bin.exists() {
+    // Also test live `lyon-desktopd` M6 UDS duplex barge-in when a portable discovery
+    // (LYON_DESKTOPD_BIN, sibling, PATH, well-known install paths) finds the daemon!
+    if let Some(desktopd_bin) = discover_desktopd_binary() {
         let sock_dir = base.join("sock");
         std::fs::create_dir_all(&sock_dir).unwrap();
         #[cfg(unix)]
@@ -156,7 +158,7 @@ async fn p5_personal_meeting_mode_barge_in_under_200ms_and_confined_export() {
         }
         let ipc_path = sock_dir.join("p5_m6.sock");
         let cfg = DesktopClientConfig {
-            binary_path: Some(desktopd_bin.to_path_buf()),
+            binary_path: Some(desktopd_bin),
             socket_path: ipc_path,
             simulated: true,
             ..DesktopClientConfig::default()

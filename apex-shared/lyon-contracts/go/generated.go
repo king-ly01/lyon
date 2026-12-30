@@ -48,10 +48,11 @@ func init() {
 	registry["acp_jsonrpc"] = Types{Names: []string{"Request", "Response", "Notification", "Error", "StreamEvent", "SubmitCommand", "SteerCommand", "FollowUpCommand", "ApproveCommand", "AnswerCommand", "CancelCommand", "RewindCommand"}, Validate: validateAcpJsonrpc}
 	registry["tool_router"] = Types{Names: []string{"ToolDescriptor", "ToolRouteRequest", "ToolRouteResponse", "ProfileManifest", "EffectRegistration", "EventSourcingEnvelope"}, Validate: validateToolRouter}
 	registry["plugins"] = Types{Names: []string{"PluginManifest", "PluginCapability", "PluginLockEntry", "PluginLockfile", "PluginRpcHandshake", "PluginToolInvoke"}, Validate: validatePlugins}
-	registry["desktop"] = Types{Names: []string{"Rect", "Point", "SurfaceInfo", "UiNode", "UiSnapshot", "DeltaFrame", "AxDiffEntry", "ActionSpec", "MacroSpec", "VerifyRule", "ActionReceipt", "PromptInjectionGuard", "OverlayConfig", "UiaAccessStatus", "RelayFrame", "DuplexFrame"}, Validate: validateDesktop}
+	registry["desktop"] = Types{Names: []string{"Rect", "Point", "SurfaceInfo", "UiNode", "UiSnapshot", "DeltaFrame", "AxDiffEntry", "ActionSpec", "WatchAndActSpec", "MacroSpec", "VerifyRule", "ActionReceipt", "PromptInjectionGuard", "OverlayConfig", "UiaAccessStatus", "RelayFrame", "DuplexFrame"}, Validate: validateDesktop}
 	registry["codeintel"] = Types{Names: []string{"LspPosition", "LspRange", "LspLocation", "LspDiagnostic", "SymbolInfo", "CodeIntelRequest", "CodeIntelResponse", "RepoMapRequest", "RepoMapResponse", "AstEditSpec"}, Validate: validateCodeintel}
 	registry["memory_dag"] = Types{Names: []string{"DagNode", "BranchSpec", "MergeBranchRequest", "CasSnapshot", "CasFile", "RewindRequest", "RewindReceipt", "MemoryEntry"}, Validate: validateMemoryDag}
 	registry["msghub_reme"] = Types{Names: []string{"RemeRecord", "CompiledSkill", "SkillStep", "MicroVerify", "ActorIdentity", "MsgHubEnvelope", "InterruptRequest", "InterruptResume"}, Validate: validateMsghubReme}
+	registry["live_session"] = Types{Names: []string{"LiveDescriptor", "BridgeHandshakeResponse", "SessionContextResponse", "LiveRecordRequest", "LiveApprovalRequest", "LiveEventEnvelope", "WindowRestoreRequest", "DesktopLeaseClaim"}, Validate: validateLiveSession}
 }
 
 // DeliveryMode is a string enum. Default: one-at-a-time.
@@ -1744,6 +1745,104 @@ func (e *DuplexChannel) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DesktopErrorCode is a string enum. Default: STALE_REF.
+type DesktopErrorCode string
+
+const (
+	DesktopErrorCodeStaleRef DesktopErrorCode = "STALE_REF"
+	DesktopErrorCodeStaleFrame DesktopErrorCode = "STALE_FRAME"
+	DesktopErrorCodeSafetyBlocked DesktopErrorCode = "SAFETY_BLOCKED"
+	DesktopErrorCodeApprovalRequired DesktopErrorCode = "APPROVAL_REQUIRED"
+	DesktopErrorCodeHumanTakeover DesktopErrorCode = "HUMAN_TAKEOVER"
+	DesktopErrorCodeVerifyMismatch DesktopErrorCode = "VERIFY_MISMATCH"
+	DesktopErrorCodeS2Unavailable DesktopErrorCode = "S2_UNAVAILABLE"
+	DesktopErrorCodeUipiBlocked DesktopErrorCode = "UIPI_BLOCKED"
+	DesktopErrorCodeOverlayUnsafe DesktopErrorCode = "OVERLAY_UNSAFE"
+	DesktopErrorCodeLeaseExpired DesktopErrorCode = "LEASE_EXPIRED"
+	DesktopErrorCodeModifierConflict DesktopErrorCode = "MODIFIER_CONFLICT"
+	DesktopErrorCodeCopilotModeReadonly DesktopErrorCode = "COPILOT_MODE_READONLY"
+	DesktopErrorCodeTargetOccluded DesktopErrorCode = "TARGET_OCCLUDED"
+	DesktopErrorCodeDesktopLockedOrUac DesktopErrorCode = "DESKTOP_LOCKED_OR_UAC"
+)
+
+// ValidDesktopErrorCode reports whether v is a defined DesktopErrorCode wire value.
+func ValidDesktopErrorCode(v DesktopErrorCode) bool {
+	switch v {
+	case DesktopErrorCodeStaleRef, DesktopErrorCodeStaleFrame, DesktopErrorCodeSafetyBlocked, DesktopErrorCodeApprovalRequired, DesktopErrorCodeHumanTakeover, DesktopErrorCodeVerifyMismatch, DesktopErrorCodeS2Unavailable, DesktopErrorCodeUipiBlocked, DesktopErrorCodeOverlayUnsafe, DesktopErrorCodeLeaseExpired, DesktopErrorCodeModifierConflict, DesktopErrorCodeCopilotModeReadonly, DesktopErrorCodeTargetOccluded, DesktopErrorCodeDesktopLockedOrUac:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON enforces strict wire membership for DesktopErrorCode (matching Rust serde).
+func (e *DesktopErrorCode) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("null is not a valid DesktopErrorCode") }
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil { return fmt.Errorf("invalid DesktopErrorCode: %w", err) }
+	v := DesktopErrorCode(raw)
+	if !ValidDesktopErrorCode(v) { return fmt.Errorf("invalid DesktopErrorCode: %v", raw) }
+	*e = v
+	return nil
+}
+
+// ExecutionMode is a string enum. Default: copilot_guide.
+type ExecutionMode string
+
+const (
+	ExecutionModeCopilotGuide ExecutionMode = "copilot_guide"
+	ExecutionModeAutoAct ExecutionMode = "auto_act"
+)
+
+// ValidExecutionMode reports whether v is a defined ExecutionMode wire value.
+func ValidExecutionMode(v ExecutionMode) bool {
+	switch v {
+	case ExecutionModeCopilotGuide, ExecutionModeAutoAct:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON enforces strict wire membership for ExecutionMode (matching Rust serde).
+func (e *ExecutionMode) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("null is not a valid ExecutionMode") }
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil { return fmt.Errorf("invalid ExecutionMode: %w", err) }
+	v := ExecutionMode(raw)
+	if !ValidExecutionMode(v) { return fmt.Errorf("invalid ExecutionMode: %v", raw) }
+	*e = v
+	return nil
+}
+
+// ActionProvenance is a string enum. Default: user_text.
+type ActionProvenance string
+
+const (
+	ActionProvenanceUserVoice ActionProvenance = "user_voice"
+	ActionProvenanceUserText ActionProvenance = "user_text"
+	ActionProvenanceModelProposed ActionProvenance = "model_proposed"
+	ActionProvenanceScreenUntrusted ActionProvenance = "screen_untrusted"
+)
+
+// ValidActionProvenance reports whether v is a defined ActionProvenance wire value.
+func ValidActionProvenance(v ActionProvenance) bool {
+	switch v {
+	case ActionProvenanceUserVoice, ActionProvenanceUserText, ActionProvenanceModelProposed, ActionProvenanceScreenUntrusted:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON enforces strict wire membership for ActionProvenance (matching Rust serde).
+func (e *ActionProvenance) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("null is not a valid ActionProvenance") }
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil { return fmt.Errorf("invalid ActionProvenance: %w", err) }
+	v := ActionProvenance(raw)
+	if !ValidActionProvenance(v) { return fmt.Errorf("invalid ActionProvenance: %v", raw) }
+	*e = v
+	return nil
+}
+
 // Rect -- Physical + logical (DPI) rectangle.
 type Rect struct {
 	X float64 `json:"x"`
@@ -1814,10 +1913,10 @@ func (x *Rect) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Point -- Screen point in logical pixels with optional mouse button.
+// Point -- Screen point in logical pixels with optional mouse button. x/y are signed i32 in [-32768, 32768].
 type Point struct {
-	X float64 `json:"x"`
-	Y float64 `json:"y"`
+	X int32 `json:"x"`
+	Y int32 `json:"y"`
 	Button *string `json:"button,omitempty"`
 }
 
@@ -2150,19 +2249,31 @@ func (x *AxDiffEntry) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ActionSpec -- One of the 12 desktop-probe primitives.
+// ActionSpec -- One desktop action/op: 22 ops with signed i32 coordinates.
 type ActionSpec struct {
 	Primitive string `json:"primitive"`
 	RefId *string `json:"ref_id,omitempty"`
 	SnapshotId *string `json:"snapshot_id,omitempty"`
+	Surface *string `json:"surface,omitempty"`
+	MonitorId *uint32 `json:"monitor_id,omitempty"`
 	Point *Point `json:"point,omitempty"`
+	X *int32 `json:"x,omitempty"`
+	Y *int32 `json:"y,omitempty"`
+	Dx *int32 `json:"dx,omitempty"`
+	Dy *int32 `json:"dy,omitempty"`
 	Text *string `json:"text,omitempty"`
 	Value any `json:"value,omitempty"`
 	Hotkey *string `json:"hotkey,omitempty"`
+	Button *string `json:"button,omitempty"`
 	DurationMs *uint32 `json:"duration_ms,omitempty"`
+	TimeoutMs *uint32 `json:"timeout_ms,omitempty"`
 	Path []Point `json:"path,omitempty"`
 	FilePath *string `json:"file_path,omitempty"`
 	Watch any `json:"watch,omitempty"`
+	ExecutionMode *ExecutionMode `json:"execution_mode,omitempty"`
+	Provenance *ActionProvenance `json:"provenance,omitempty"`
+	ApprovalNonce *string `json:"approval_nonce,omitempty"`
+	ExpectedTargetHash *string `json:"expected_target_hash,omitempty"`
 	StealthTier *StealthTier `json:"stealth_tier,omitempty"`
 	SurfaceId *string `json:"surface_id,omitempty"`
 }
@@ -2186,8 +2297,26 @@ func (x *ActionSpec) UnmarshalJSON(data []byte) error {
 	if v, ok := raw["snapshot_id"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.SnapshotId); err != nil { return fmt.Errorf("ActionSpec.snapshot_id: %w", err) }
 	}
+	if v, ok := raw["surface"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Surface); err != nil { return fmt.Errorf("ActionSpec.surface: %w", err) }
+	}
+	if v, ok := raw["monitor_id"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.MonitorId); err != nil { return fmt.Errorf("ActionSpec.monitor_id: %w", err) }
+	}
 	if v, ok := raw["point"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.Point); err != nil { return fmt.Errorf("ActionSpec.point: %w", err) }
+	}
+	if v, ok := raw["x"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.X); err != nil { return fmt.Errorf("ActionSpec.x: %w", err) }
+	}
+	if v, ok := raw["y"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Y); err != nil { return fmt.Errorf("ActionSpec.y: %w", err) }
+	}
+	if v, ok := raw["dx"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Dx); err != nil { return fmt.Errorf("ActionSpec.dx: %w", err) }
+	}
+	if v, ok := raw["dy"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Dy); err != nil { return fmt.Errorf("ActionSpec.dy: %w", err) }
 	}
 	if v, ok := raw["text"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.Text); err != nil { return fmt.Errorf("ActionSpec.text: %w", err) }
@@ -2198,8 +2327,14 @@ func (x *ActionSpec) UnmarshalJSON(data []byte) error {
 	if v, ok := raw["hotkey"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.Hotkey); err != nil { return fmt.Errorf("ActionSpec.hotkey: %w", err) }
 	}
+	if v, ok := raw["button"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Button); err != nil { return fmt.Errorf("ActionSpec.button: %w", err) }
+	}
 	if v, ok := raw["duration_ms"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.DurationMs); err != nil { return fmt.Errorf("ActionSpec.duration_ms: %w", err) }
+	}
+	if v, ok := raw["timeout_ms"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.TimeoutMs); err != nil { return fmt.Errorf("ActionSpec.timeout_ms: %w", err) }
 	}
 	if v, ok := raw["path"]; ok {
 		if isJSONNull(v) { return fmt.Errorf("ActionSpec: field %q cannot be null", "path") }
@@ -2211,11 +2346,73 @@ func (x *ActionSpec) UnmarshalJSON(data []byte) error {
 	if v, ok := raw["watch"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.Watch); err != nil { return fmt.Errorf("ActionSpec.watch: %w", err) }
 	}
+	if v, ok := raw["execution_mode"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ExecutionMode); err != nil { return fmt.Errorf("ActionSpec.execution_mode: %w", err) }
+	}
+	if v, ok := raw["provenance"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Provenance); err != nil { return fmt.Errorf("ActionSpec.provenance: %w", err) }
+	}
+	if v, ok := raw["approval_nonce"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ApprovalNonce); err != nil { return fmt.Errorf("ActionSpec.approval_nonce: %w", err) }
+	}
+	if v, ok := raw["expected_target_hash"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ExpectedTargetHash); err != nil { return fmt.Errorf("ActionSpec.expected_target_hash: %w", err) }
+	}
 	if v, ok := raw["stealth_tier"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.StealthTier); err != nil { return fmt.Errorf("ActionSpec.stealth_tier: %w", err) }
 	}
 	if v, ok := raw["surface_id"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.SurfaceId); err != nil { return fmt.Errorf("ActionSpec.surface_id: %w", err) }
+	}
+	*x = out
+	return nil
+}
+
+// WatchAndActSpec -- Watch a surface until an expectation holds, then run then_action.
+type WatchAndActSpec struct {
+	Id string `json:"id"`
+	TimeoutMs uint32 `json:"timeout_ms"`
+	Surface *string `json:"surface,omitempty"`
+	ExpectText *string `json:"expect_text,omitempty"`
+	ExpectRole *string `json:"expect_role,omitempty"`
+	ThenAction *ActionSpec `json:"then_action,omitempty"`
+	Provenance *string `json:"provenance,omitempty"`
+}
+
+// UnmarshalJSON decodes WatchAndActSpec using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *WatchAndActSpec) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("WatchAndActSpec: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out WatchAndActSpec
+	if v, ok := raw["id"]; !ok {
+		return fmt.Errorf("WatchAndActSpec: missing required field %q", "id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("WatchAndActSpec: required field %q cannot be null", "id")
+	} else if err := json.Unmarshal(v, &out.Id); err != nil {
+		return fmt.Errorf("WatchAndActSpec.id: %w", err)
+	}
+	if v, ok := raw["timeout_ms"]; !ok {
+		return fmt.Errorf("WatchAndActSpec: missing required field %q", "timeout_ms")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("WatchAndActSpec: required field %q cannot be null", "timeout_ms")
+	} else if err := json.Unmarshal(v, &out.TimeoutMs); err != nil {
+		return fmt.Errorf("WatchAndActSpec.timeout_ms: %w", err)
+	}
+	if v, ok := raw["surface"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Surface); err != nil { return fmt.Errorf("WatchAndActSpec.surface: %w", err) }
+	}
+	if v, ok := raw["expect_text"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ExpectText); err != nil { return fmt.Errorf("WatchAndActSpec.expect_text: %w", err) }
+	}
+	if v, ok := raw["expect_role"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ExpectRole); err != nil { return fmt.Errorf("WatchAndActSpec.expect_role: %w", err) }
+	}
+	if v, ok := raw["then_action"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ThenAction); err != nil { return fmt.Errorf("WatchAndActSpec.then_action: %w", err) }
+	}
+	if v, ok := raw["provenance"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Provenance); err != nil { return fmt.Errorf("WatchAndActSpec.provenance: %w", err) }
 	}
 	*x = out
 	return nil
@@ -2320,6 +2517,7 @@ type ActionReceipt struct {
 	Ok bool `json:"ok"`
 	Error *string `json:"error,omitempty"`
 	PostSnapshotId *string `json:"post_snapshot_id,omitempty"`
+	ErrorCode *DesktopErrorCode `json:"error_code,omitempty"`
 }
 
 // UnmarshalJSON decodes ActionReceipt using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
@@ -2395,6 +2593,9 @@ func (x *ActionReceipt) UnmarshalJSON(data []byte) error {
 	}
 	if v, ok := raw["post_snapshot_id"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.PostSnapshotId); err != nil { return fmt.Errorf("ActionReceipt.post_snapshot_id: %w", err) }
+	}
+	if v, ok := raw["error_code"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.ErrorCode); err != nil { return fmt.Errorf("ActionReceipt.error_code: %w", err) }
 	}
 	*x = out
 	return nil
@@ -4214,6 +4415,408 @@ func (x *InterruptResume) UnmarshalJSON(data []byte) error {
 	}
 	if v, ok := raw["inject_text"]; ok && !isJSONNull(v) {
 		if err := json.Unmarshal(v, &out.InjectText); err != nil { return fmt.Errorf("InterruptResume.inject_text: %w", err) }
+	}
+	*x = out
+	return nil
+}
+
+// LiveDescriptor -- Advertised live-session capabilities and limits of a bridge.
+type LiveDescriptor struct {
+	SessionId string `json:"session_id"`
+	MinBridgeV uint32 `json:"min_bridge_v"`
+	MaxBridgeV uint32 `json:"max_bridge_v"`
+	Capabilities []string `json:"capabilities"`
+	ExecutionMode ExecutionMode `json:"execution_mode"`
+	HideMode string `json:"hide_mode"`
+	RemoteRelayUrl *string `json:"remote_relay_url,omitempty"`
+}
+
+// UnmarshalJSON decodes LiveDescriptor using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *LiveDescriptor) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("LiveDescriptor: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out LiveDescriptor
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("LiveDescriptor: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveDescriptor: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("LiveDescriptor.session_id: %w", err)
+	}
+	if v, ok := raw["min_bridge_v"]; !ok {
+		return fmt.Errorf("LiveDescriptor: missing required field %q", "min_bridge_v")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveDescriptor: required field %q cannot be null", "min_bridge_v")
+	} else if err := json.Unmarshal(v, &out.MinBridgeV); err != nil {
+		return fmt.Errorf("LiveDescriptor.min_bridge_v: %w", err)
+	}
+	if v, ok := raw["max_bridge_v"]; !ok {
+		return fmt.Errorf("LiveDescriptor: missing required field %q", "max_bridge_v")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveDescriptor: required field %q cannot be null", "max_bridge_v")
+	} else if err := json.Unmarshal(v, &out.MaxBridgeV); err != nil {
+		return fmt.Errorf("LiveDescriptor.max_bridge_v: %w", err)
+	}
+	if v, ok := raw["capabilities"]; ok {
+		if isJSONNull(v) { return fmt.Errorf("LiveDescriptor: field %q cannot be null", "capabilities") }
+		if err := json.Unmarshal(v, &out.Capabilities); err != nil { return fmt.Errorf("LiveDescriptor.capabilities: %w", err) }
+	}
+	if v, ok := raw["execution_mode"]; !ok {
+		return fmt.Errorf("LiveDescriptor: missing required field %q", "execution_mode")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveDescriptor: required field %q cannot be null", "execution_mode")
+	} else if err := json.Unmarshal(v, &out.ExecutionMode); err != nil {
+		return fmt.Errorf("LiveDescriptor.execution_mode: %w", err)
+	}
+	if v, ok := raw["hide_mode"]; !ok {
+		return fmt.Errorf("LiveDescriptor: missing required field %q", "hide_mode")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveDescriptor: required field %q cannot be null", "hide_mode")
+	} else if err := json.Unmarshal(v, &out.HideMode); err != nil {
+		return fmt.Errorf("LiveDescriptor.hide_mode: %w", err)
+	}
+	if v, ok := raw["remote_relay_url"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.RemoteRelayUrl); err != nil { return fmt.Errorf("LiveDescriptor.remote_relay_url: %w", err) }
+	}
+	*x = out
+	return nil
+}
+
+// BridgeHandshakeResponse -- Result of the live bridge version negotiation.
+type BridgeHandshakeResponse struct {
+	NegotiatedV uint32 `json:"negotiated_v"`
+	HostVersion string `json:"host_version"`
+	Capabilities []string `json:"capabilities"`
+	Accepted bool `json:"accepted"`
+}
+
+// UnmarshalJSON decodes BridgeHandshakeResponse using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *BridgeHandshakeResponse) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("BridgeHandshakeResponse: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out BridgeHandshakeResponse
+	if v, ok := raw["negotiated_v"]; !ok {
+		return fmt.Errorf("BridgeHandshakeResponse: missing required field %q", "negotiated_v")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("BridgeHandshakeResponse: required field %q cannot be null", "negotiated_v")
+	} else if err := json.Unmarshal(v, &out.NegotiatedV); err != nil {
+		return fmt.Errorf("BridgeHandshakeResponse.negotiated_v: %w", err)
+	}
+	if v, ok := raw["host_version"]; !ok {
+		return fmt.Errorf("BridgeHandshakeResponse: missing required field %q", "host_version")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("BridgeHandshakeResponse: required field %q cannot be null", "host_version")
+	} else if err := json.Unmarshal(v, &out.HostVersion); err != nil {
+		return fmt.Errorf("BridgeHandshakeResponse.host_version: %w", err)
+	}
+	if v, ok := raw["capabilities"]; ok {
+		if isJSONNull(v) { return fmt.Errorf("BridgeHandshakeResponse: field %q cannot be null", "capabilities") }
+		if err := json.Unmarshal(v, &out.Capabilities); err != nil { return fmt.Errorf("BridgeHandshakeResponse.capabilities: %w", err) }
+	}
+	if v, ok := raw["accepted"]; !ok {
+		return fmt.Errorf("BridgeHandshakeResponse: missing required field %q", "accepted")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("BridgeHandshakeResponse: required field %q cannot be null", "accepted")
+	} else if err := json.Unmarshal(v, &out.Accepted); err != nil {
+		return fmt.Errorf("BridgeHandshakeResponse.accepted: %w", err)
+	}
+	*x = out
+	return nil
+}
+
+// SessionContextResponse -- Current session context for the live UI.
+type SessionContextResponse struct {
+	SessionId string `json:"session_id"`
+	Workspace string `json:"workspace"`
+	ActiveModel string `json:"active_model"`
+	ExecutionMode ExecutionMode `json:"execution_mode"`
+	TurnActive bool `json:"turn_active"`
+}
+
+// UnmarshalJSON decodes SessionContextResponse using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *SessionContextResponse) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("SessionContextResponse: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out SessionContextResponse
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("SessionContextResponse: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("SessionContextResponse: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("SessionContextResponse.session_id: %w", err)
+	}
+	if v, ok := raw["workspace"]; !ok {
+		return fmt.Errorf("SessionContextResponse: missing required field %q", "workspace")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("SessionContextResponse: required field %q cannot be null", "workspace")
+	} else if err := json.Unmarshal(v, &out.Workspace); err != nil {
+		return fmt.Errorf("SessionContextResponse.workspace: %w", err)
+	}
+	if v, ok := raw["active_model"]; !ok {
+		return fmt.Errorf("SessionContextResponse: missing required field %q", "active_model")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("SessionContextResponse: required field %q cannot be null", "active_model")
+	} else if err := json.Unmarshal(v, &out.ActiveModel); err != nil {
+		return fmt.Errorf("SessionContextResponse.active_model: %w", err)
+	}
+	if v, ok := raw["execution_mode"]; !ok {
+		return fmt.Errorf("SessionContextResponse: missing required field %q", "execution_mode")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("SessionContextResponse: required field %q cannot be null", "execution_mode")
+	} else if err := json.Unmarshal(v, &out.ExecutionMode); err != nil {
+		return fmt.Errorf("SessionContextResponse.execution_mode: %w", err)
+	}
+	if v, ok := raw["turn_active"]; !ok {
+		return fmt.Errorf("SessionContextResponse: missing required field %q", "turn_active")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("SessionContextResponse: required field %q cannot be null", "turn_active")
+	} else if err := json.Unmarshal(v, &out.TurnActive); err != nil {
+		return fmt.Errorf("SessionContextResponse.turn_active: %w", err)
+	}
+	*x = out
+	return nil
+}
+
+// LiveRecordRequest -- Record the outcome of one action in the live session log.
+type LiveRecordRequest struct {
+	SessionId string `json:"session_id"`
+	ActionId string `json:"action_id"`
+	Status string `json:"status"`
+	Summary string `json:"summary"`
+	TimestampMs uint64 `json:"timestamp_ms"`
+}
+
+// UnmarshalJSON decodes LiveRecordRequest using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *LiveRecordRequest) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("LiveRecordRequest: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out LiveRecordRequest
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("LiveRecordRequest: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveRecordRequest: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("LiveRecordRequest.session_id: %w", err)
+	}
+	if v, ok := raw["action_id"]; !ok {
+		return fmt.Errorf("LiveRecordRequest: missing required field %q", "action_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveRecordRequest: required field %q cannot be null", "action_id")
+	} else if err := json.Unmarshal(v, &out.ActionId); err != nil {
+		return fmt.Errorf("LiveRecordRequest.action_id: %w", err)
+	}
+	if v, ok := raw["status"]; !ok {
+		return fmt.Errorf("LiveRecordRequest: missing required field %q", "status")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveRecordRequest: required field %q cannot be null", "status")
+	} else if err := json.Unmarshal(v, &out.Status); err != nil {
+		return fmt.Errorf("LiveRecordRequest.status: %w", err)
+	}
+	if v, ok := raw["summary"]; !ok {
+		return fmt.Errorf("LiveRecordRequest: missing required field %q", "summary")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveRecordRequest: required field %q cannot be null", "summary")
+	} else if err := json.Unmarshal(v, &out.Summary); err != nil {
+		return fmt.Errorf("LiveRecordRequest.summary: %w", err)
+	}
+	if v, ok := raw["timestamp_ms"]; !ok {
+		return fmt.Errorf("LiveRecordRequest: missing required field %q", "timestamp_ms")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveRecordRequest: required field %q cannot be null", "timestamp_ms")
+	} else if err := json.Unmarshal(v, &out.TimestampMs); err != nil {
+		return fmt.Errorf("LiveRecordRequest.timestamp_ms: %w", err)
+	}
+	*x = out
+	return nil
+}
+
+// LiveApprovalRequest -- Ask the human to approve a risky action.
+type LiveApprovalRequest struct {
+	SessionId string `json:"session_id"`
+	ActionId string `json:"action_id"`
+	RiskLevel RiskLevel `json:"risk_level"`
+	ApprovalNonce string `json:"approval_nonce"`
+	Summary string `json:"summary"`
+}
+
+// UnmarshalJSON decodes LiveApprovalRequest using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *LiveApprovalRequest) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("LiveApprovalRequest: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out LiveApprovalRequest
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("LiveApprovalRequest: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveApprovalRequest: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("LiveApprovalRequest.session_id: %w", err)
+	}
+	if v, ok := raw["action_id"]; !ok {
+		return fmt.Errorf("LiveApprovalRequest: missing required field %q", "action_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveApprovalRequest: required field %q cannot be null", "action_id")
+	} else if err := json.Unmarshal(v, &out.ActionId); err != nil {
+		return fmt.Errorf("LiveApprovalRequest.action_id: %w", err)
+	}
+	if v, ok := raw["risk_level"]; !ok {
+		return fmt.Errorf("LiveApprovalRequest: missing required field %q", "risk_level")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveApprovalRequest: required field %q cannot be null", "risk_level")
+	} else if err := json.Unmarshal(v, &out.RiskLevel); err != nil {
+		return fmt.Errorf("LiveApprovalRequest.risk_level: %w", err)
+	}
+	if v, ok := raw["approval_nonce"]; !ok {
+		return fmt.Errorf("LiveApprovalRequest: missing required field %q", "approval_nonce")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveApprovalRequest: required field %q cannot be null", "approval_nonce")
+	} else if err := json.Unmarshal(v, &out.ApprovalNonce); err != nil {
+		return fmt.Errorf("LiveApprovalRequest.approval_nonce: %w", err)
+	}
+	if v, ok := raw["summary"]; !ok {
+		return fmt.Errorf("LiveApprovalRequest: missing required field %q", "summary")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveApprovalRequest: required field %q cannot be null", "summary")
+	} else if err := json.Unmarshal(v, &out.Summary); err != nil {
+		return fmt.Errorf("LiveApprovalRequest.summary: %w", err)
+	}
+	*x = out
+	return nil
+}
+
+// LiveEventEnvelope -- Ordered live event pushed to the UI.
+type LiveEventEnvelope struct {
+	Seq uint64 `json:"seq"`
+	SessionId string `json:"session_id"`
+	EventType string `json:"event_type"`
+	PayloadJson string `json:"payload_json"`
+}
+
+// UnmarshalJSON decodes LiveEventEnvelope using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *LiveEventEnvelope) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("LiveEventEnvelope: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out LiveEventEnvelope
+	if v, ok := raw["seq"]; !ok {
+		return fmt.Errorf("LiveEventEnvelope: missing required field %q", "seq")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveEventEnvelope: required field %q cannot be null", "seq")
+	} else if err := json.Unmarshal(v, &out.Seq); err != nil {
+		return fmt.Errorf("LiveEventEnvelope.seq: %w", err)
+	}
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("LiveEventEnvelope: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveEventEnvelope: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("LiveEventEnvelope.session_id: %w", err)
+	}
+	if v, ok := raw["event_type"]; !ok {
+		return fmt.Errorf("LiveEventEnvelope: missing required field %q", "event_type")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveEventEnvelope: required field %q cannot be null", "event_type")
+	} else if err := json.Unmarshal(v, &out.EventType); err != nil {
+		return fmt.Errorf("LiveEventEnvelope.event_type: %w", err)
+	}
+	if v, ok := raw["payload_json"]; !ok {
+		return fmt.Errorf("LiveEventEnvelope: missing required field %q", "payload_json")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("LiveEventEnvelope: required field %q cannot be null", "payload_json")
+	} else if err := json.Unmarshal(v, &out.PayloadJson); err != nil {
+		return fmt.Errorf("LiveEventEnvelope.payload_json: %w", err)
+	}
+	*x = out
+	return nil
+}
+
+// WindowRestoreRequest -- Ask to restore a hidden desktop window.
+type WindowRestoreRequest struct {
+	SessionId string `json:"session_id"`
+	Reason string `json:"reason"`
+	Force *bool `json:"force,omitempty"`
+}
+
+// UnmarshalJSON decodes WindowRestoreRequest using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *WindowRestoreRequest) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("WindowRestoreRequest: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out WindowRestoreRequest
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("WindowRestoreRequest: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("WindowRestoreRequest: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("WindowRestoreRequest.session_id: %w", err)
+	}
+	if v, ok := raw["reason"]; !ok {
+		return fmt.Errorf("WindowRestoreRequest: missing required field %q", "reason")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("WindowRestoreRequest: required field %q cannot be null", "reason")
+	} else if err := json.Unmarshal(v, &out.Reason); err != nil {
+		return fmt.Errorf("WindowRestoreRequest.reason: %w", err)
+	}
+	if v, ok := raw["force"]; ok && !isJSONNull(v) {
+		if err := json.Unmarshal(v, &out.Force); err != nil { return fmt.Errorf("WindowRestoreRequest.force: %w", err) }
+	}
+	*x = out
+	return nil
+}
+
+// DesktopLeaseClaim -- Exclusive desktop input lease with fencing token.
+type DesktopLeaseClaim struct {
+	LeaseId string `json:"lease_id"`
+	SessionId string `json:"session_id"`
+	HolderPid uint32 `json:"holder_pid"`
+	FencingToken uint64 `json:"fencing_token"`
+	TtlMs uint32 `json:"ttl_ms"`
+}
+
+// UnmarshalJSON decodes DesktopLeaseClaim using exact case-sensitive wire keys, required-field checks, and non-null invariants (matching Rust serde).
+func (x *DesktopLeaseClaim) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) { return fmt.Errorf("DesktopLeaseClaim: null object") }
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil { return err }
+	var out DesktopLeaseClaim
+	if v, ok := raw["lease_id"]; !ok {
+		return fmt.Errorf("DesktopLeaseClaim: missing required field %q", "lease_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("DesktopLeaseClaim: required field %q cannot be null", "lease_id")
+	} else if err := json.Unmarshal(v, &out.LeaseId); err != nil {
+		return fmt.Errorf("DesktopLeaseClaim.lease_id: %w", err)
+	}
+	if v, ok := raw["session_id"]; !ok {
+		return fmt.Errorf("DesktopLeaseClaim: missing required field %q", "session_id")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("DesktopLeaseClaim: required field %q cannot be null", "session_id")
+	} else if err := json.Unmarshal(v, &out.SessionId); err != nil {
+		return fmt.Errorf("DesktopLeaseClaim.session_id: %w", err)
+	}
+	if v, ok := raw["holder_pid"]; !ok {
+		return fmt.Errorf("DesktopLeaseClaim: missing required field %q", "holder_pid")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("DesktopLeaseClaim: required field %q cannot be null", "holder_pid")
+	} else if err := json.Unmarshal(v, &out.HolderPid); err != nil {
+		return fmt.Errorf("DesktopLeaseClaim.holder_pid: %w", err)
+	}
+	if v, ok := raw["fencing_token"]; !ok {
+		return fmt.Errorf("DesktopLeaseClaim: missing required field %q", "fencing_token")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("DesktopLeaseClaim: required field %q cannot be null", "fencing_token")
+	} else if err := json.Unmarshal(v, &out.FencingToken); err != nil {
+		return fmt.Errorf("DesktopLeaseClaim.fencing_token: %w", err)
+	}
+	if v, ok := raw["ttl_ms"]; !ok {
+		return fmt.Errorf("DesktopLeaseClaim: missing required field %q", "ttl_ms")
+	} else if isJSONNull(v) {
+		return fmt.Errorf("DesktopLeaseClaim: required field %q cannot be null", "ttl_ms")
+	} else if err := json.Unmarshal(v, &out.TtlMs); err != nil {
+		return fmt.Errorf("DesktopLeaseClaim.ttl_ms: %w", err)
 	}
 	*x = out
 	return nil

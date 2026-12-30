@@ -2,14 +2,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use lyon_compiler::{compile_skill, LocalSkillStore, RecordedToolCall, TrajectoryTrace};
-use lyon_contracts::memory_dag::{MergeBranchRequest, RewindRequest};
+use lyon_compiler::{
+    compile_skill, run_skill_with_heal, run_skill_with_ui_heal, LocalSkillStore, RecordedToolCall,
+    SelectorRepair, StepExecutor, TrajectoryTrace,
+};
+use lyon_contracts::memory_dag::{MemoryEntry, MemoryTier, MergeBranchRequest, RewindRequest};
+use lyon_contracts::msghub_reme::{CompiledSkill, SkillStep};
 use lyon_memory::{
     ensure_path_outside_workspace_before_create, workspace_id_for_root, CasStore, DagSessionStore,
-    LocalActorPool,
+    LocalActorPool, LocalMemoryStore, MemoryScope,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
+#[allow(clippy::type_complexity)]
 static ACTOR_POOL: OnceLock<Mutex<Option<(String, Arc<LocalActorPool>)>>> = OnceLock::new();
 
 /// Computes the canonical per-workspace external state path strictly OUTSIDE `cwd`
@@ -261,6 +266,476 @@ fn extract_session_trajectories(session_id: &str, messages: &[Value]) -> Vec<Tra
         });
     }
     traces
+}
+
+/// Deterministic 0-Token step executor: replays a compiled skill's recorded tool call against
+/// the local filesystem, confined strictly inside the workspace root.
+struct LocalToolReplayExecutor<'a> {
+    cwd: &'a Path,
+    allow_write: bool,
+}
+
+impl LocalToolReplayExecutor<'_> {
+    fn confined(&self, raw: &str) -> io::Result<PathBuf> {
+        let canon_ws = std::fs::canonicalize(self.cwd)?;
+        let joined = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            canon_ws.join(raw)
+        };
+        let canon = std::fs::canonicalize(&joined).unwrap_or_else(|_| joined.clone());
+        if !canon.starts_with(&canon_ws) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path escapes workspace: {raw}"),
+            ));
+        }
+        Ok(canon)
+    }
+}
+
+impl StepExecutor for LocalToolReplayExecutor<'_> {
+    fn execute(&mut self, tool: &str, input: &Value) -> io::Result<Value> {
+        let raw = input.get("path").and_then(Value::as_str).unwrap_or("");
+        match tool {
+            "read_file" | "read" | "view_file" => {
+                let p = self.confined(raw)?;
+                Ok(Value::String(std::fs::read_to_string(p)?))
+            }
+            "write_file" | "write" => {
+                if !self.allow_write {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read-only mode: deterministic skill replay refuses to write files",
+                    ));
+                }
+                let p = self.confined(raw)?;
+                let content = input.get("content").and_then(Value::as_str).unwrap_or("");
+                std::fs::write(&p, content)?;
+                Ok(json!({ "ok": true, "path": raw, "bytes": content.len(), "non_empty": true }))
+            }
+            "list_dir" | "ls" | "glob" => {
+                let p = self.confined(raw)?;
+                let mut entries: Vec<String> = std::fs::read_dir(&p)?
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                entries.sort();
+                Ok(json!({ "entries": entries }))
+            }
+            other if crate::ui_skill::is_ui_tool(other) => {
+                if !self.allow_write && !crate::ui_skill::is_read_only_ui_tool(other) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read-only mode: deterministic skill replay refuses UI actions",
+                    ));
+                }
+                crate::ui_skill::execute_ui_tool(self.cwd, other, input)
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("no deterministic local executor for tool `{other}`"),
+            )),
+        }
+    }
+}
+
+/// Bounded workspace scan that powers the single-step selector repair: finds a file that drifted
+/// to a new location inside the workspace after a UI/refactor change. Candidates that resolve to
+/// the already-failing relative path `skip` are ignored (the runner already verified that selector).
+fn locate_workspace_file(cwd: &Path, needle: &str, skip: &str) -> io::Result<Option<String>> {
+    let canon_ws = std::fs::canonicalize(cwd)?;
+    let mut queue = std::collections::VecDeque::from([canon_ws.clone()]);
+    let mut seen = 0usize;
+    while let Some(dir) = queue.pop_front() {
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                return Ok(None);
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), ".git" | "target" | "node_modules") {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                queue.push_back(path);
+            } else if name == needle
+                && let Ok(rel) = path.strip_prefix(&canon_ws)
+            {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel == skip {
+                    continue;
+                }
+                return Ok(Some(rel));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Single-step selector repair for `/run-skill`: re-resolves ONLY the drifted step's `path`
+/// selector when the file moved inside the workspace (version bump + CAS are the runner's job).
+fn local_selector_repair(
+    cwd: &Path,
+) -> impl FnMut(&CompiledSkill, &SkillStep, &str) -> io::Result<Value> + '_ {
+    move |_skill: &CompiledSkill, step: &SkillStep, reason: &str| {
+        let Some(raw) = step.input.get("path").and_then(Value::as_str) else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "no local selector repair for step `{}` (verify drift: {reason})",
+                    step.step_id
+                ),
+            ));
+        };
+        let needle = Path::new(raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw)
+            .to_owned();
+        let found = locate_workspace_file(cwd, &needle, raw)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "selector drift on step `{}`: no workspace file named `{needle}`",
+                    step.step_id
+                ),
+            )
+        })?;
+        let mut patched = step.input.clone();
+        patched["path"] = Value::String(found);
+        Ok(patched)
+    }
+}
+
+/// Replays `skill_id` with real local tool dispatch + single-step self-heal (0 LLM tokens).
+fn run_local_skill(cwd: &Path, skill_id: &str, allow_write: bool) -> crate::Result<String> {
+    let (_ws_id, state) = resolve_p4_workspace_state_dir(cwd)?;
+    let skills_dir = state.join("skills");
+    if !skills_dir.exists() {
+        return Err("尚无已编译 0-Token 本地技能（先使用 `/compile-skill <name>` 编译）。".into());
+    }
+    let store = LocalSkillStore::open(&skills_dir)?;
+    let mut exec = LocalToolReplayExecutor { cwd, allow_write };
+    // UI skills repair drifted selectors by anchor scoring on the UPDATED UI snapshot; file
+    // skills keep the workspace path re-resolution repair.
+    let has_ui_steps = store
+        .load(skill_id)?
+        .steps
+        .iter()
+        .any(|s| crate::ui_skill::is_ui_tool(&s.tool));
+    let report = if has_ui_steps {
+        let mut snapshot = |step: &SkillStep| crate::ui_skill::load_ui_snapshot(cwd, &step.input);
+        run_skill_with_ui_heal(skill_id, &store, &mut exec, &mut snapshot)?
+    } else {
+        let mut heal = local_selector_repair(cwd);
+        let repair: &mut SelectorRepair<'_> = &mut heal;
+        run_skill_with_heal(skill_id, &store, &mut exec, repair)?
+    };
+    Ok(format!(
+        "0-Token 本地技能回放完成：skill={} steps={} self_healed={} hot_updated={} elapsed_us={}",
+        skill_id,
+        report.outputs.len(),
+        report.self_healed_steps.len(),
+        report.hot_updated,
+        report.elapsed_us
+    ))
+}
+
+/// Personal-memory scope: session-scoped tiers (L0/L1) require a non-empty session id, so CLI
+/// calls outside a chat session use the stable per-workspace `personal` pseudo-session.
+fn memory_sid(session_id: Option<&str>) -> String {
+    session_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("personal")
+        .to_owned()
+}
+
+fn memory_scope(ws_id: &str, sid: &str) -> MemoryScope {
+    MemoryScope {
+        session_id: Some(sid.to_owned()),
+        workspace_id: Some(ws_id.to_owned()),
+        project_id: None,
+    }
+}
+
+/// Candidate scopes consulted by `status`/`query`: the live session scope plus the workspace
+/// `personal` scope (deduped) so entries written outside a chat session remain visible.
+fn memory_scope_sids(session_id: Option<&str>) -> Vec<String> {
+    let sid = memory_sid(session_id);
+    if sid == "personal" {
+        vec![sid]
+    } else {
+        vec![sid, "personal".to_owned()]
+    }
+}
+
+fn recall_memory_merged(
+    store: &LocalMemoryStore,
+    ws_id: &str,
+    session_id: Option<&str>,
+    query: Option<&str>,
+    include_dirty: bool,
+    limit: usize,
+) -> io::Result<Vec<(MemoryEntry, bool)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for sid in memory_scope_sids(session_id) {
+        for (entry, dirty) in store.recall_scoped(
+            None,
+            &memory_scope(ws_id, &sid),
+            query,
+            include_dirty,
+            limit,
+        )? {
+            if seen.insert(entry.entry_id.clone()) {
+                merged.push((entry, dirty));
+            }
+        }
+    }
+    merged.truncate(limit);
+    Ok(merged)
+}
+
+fn parse_memory_tier(raw: &str) -> Option<MemoryTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "l0" | "l0_working" | "working" => Some(MemoryTier::L0Working),
+        "l1" | "l1_session" | "session" => Some(MemoryTier::L1Session),
+        "l2" | "l2_project" | "project" => Some(MemoryTier::L2Project),
+        "l3" | "l3_user" | "user" => Some(MemoryTier::L3User),
+        _ => None,
+    }
+}
+
+/// Real L0–L3 personal memory command surface (`/memory status|query|add|promote`).
+fn handle_memory_command(
+    arg: &str,
+    cwd: &Path,
+    session_id: Option<&str>,
+    allow_write: bool,
+) -> crate::Result<String> {
+    let (ws_id, state) = resolve_p4_workspace_state_dir(cwd)?;
+    let db = state.join("memory.db");
+    let trimmed = arg.trim();
+    let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((s, r)) => (s, r.trim()),
+        None => (trimmed, ""),
+    };
+    let sid = memory_sid(session_id);
+    let scope = memory_scope(&ws_id, &sid);
+    match sub {
+        "add" => {
+            if !allow_write {
+                return Err("当前权限或模式禁止写入个人记忆库".into());
+            }
+            let (key, content) = rest
+                .split_once(char::is_whitespace)
+                .ok_or("用法：/memory add <key> <content>")?;
+            let store = LocalMemoryStore::open(&db)?;
+            let entry = MemoryEntry {
+                entry_id: format!("mem_{}_{}", &ws_id[..ws_id.len().min(8)], key),
+                tier: MemoryTier::L1Session,
+                key: key.to_owned(),
+                content: content.trim().to_owned(),
+                node_id: None,
+                project_id: None,
+                updated_at_ms: None,
+                embedding: None,
+            };
+            store.put_scoped(&entry, &scope, Some(cwd), &[])?;
+            Ok(format!("已写入个人记忆：{} (L1Session)", entry.entry_id))
+        }
+        "promote" => {
+            if !allow_write {
+                return Err("当前权限或模式禁止提升个人记忆层级".into());
+            }
+            let (entry_id, tier_raw) = rest
+                .split_once(char::is_whitespace)
+                .ok_or("用法：/memory promote <entry_id> <L1|L2|L3>")?;
+            let target = parse_memory_tier(tier_raw)
+                .ok_or("未知记忆层级（支持 L0|L1|L2|L3）")?;
+            let store = LocalMemoryStore::open(&db)?;
+            let mut found: Option<(MemoryEntry, MemoryScope)> = None;
+            for cand in memory_scope_sids(session_id) {
+                let cand_scope = memory_scope(&ws_id, &cand);
+                if let Some((entry, _)) = store
+                    .recall_scoped(None, &cand_scope, None, true, 1000)?
+                    .into_iter()
+                    .find(|(e, _)| e.entry_id == entry_id.trim())
+                {
+                    found = Some((entry, cand_scope));
+                    break;
+                }
+            }
+            let (mut entry, entry_scope) =
+                found.ok_or_else(|| format!("未找到记忆条目：{entry_id}"))?;
+            let from = entry.tier.as_str().to_owned();
+            entry.tier = target;
+            store.put_scoped(&entry, &entry_scope, Some(cwd), &[])?;
+            Ok(format!(
+                "已提升记忆 {}：{} -> {}",
+                entry.entry_id,
+                from,
+                entry.tier.as_str()
+            ))
+        }
+        "" | "status" => {
+            if !db.exists() {
+                return Ok(format!("L0-L3 个人记忆库尚未初始化 (ws={ws_id})"));
+            }
+            let store = LocalMemoryStore::open(&db)?;
+            let rows = recall_memory_merged(&store, &ws_id, session_id, None, false, 500)?;
+            let (mut l0, mut l1, mut l2, mut l3, mut dirty) = (0, 0, 0, 0, 0);
+            for (e, d) in &rows {
+                if *d {
+                    dirty += 1;
+                }
+                match e.tier {
+                    MemoryTier::L0Working => l0 += 1,
+                    MemoryTier::L1Session => l1 += 1,
+                    MemoryTier::L2Project => l2 += 1,
+                    MemoryTier::L3User => l3 += 1,
+                }
+            }
+            Ok(format!(
+                "个人记忆库 (ws={ws_id})：total={} L0={l0} L1={l1} L2={l2} L3={l3} dirty={dirty} db={}",
+                rows.len(),
+                db.display()
+            ))
+        }
+        "query" => {
+            if rest.is_empty() {
+                return Err("用法：/memory query <关键词>".into());
+            }
+            if !db.exists() {
+                return Ok(format!("未命中任何 L0-L3 记忆：`{rest}`"));
+            }
+            let store = LocalMemoryStore::open(&db)?;
+            let rows = recall_memory_merged(&store, &ws_id, session_id, Some(rest), false, 20)?;
+            if rows.is_empty() {
+                return Ok(format!("未命中任何 L0-L3 记忆：`{rest}`"));
+            }
+            let mut lines = vec![format!("记忆命中 {} 条：", rows.len())];
+            for (e, dirty) in rows {
+                lines.push(format!(
+                    "- [{}] {} :: {}{} ({})",
+                    e.tier.as_str(),
+                    e.entry_id,
+                    e.content.chars().take(120).collect::<String>(),
+                    if dirty { " [stale]" } else { "" },
+                    e.key
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        other => Err(format!(
+            "未知 /memory 子命令 `{other}`（支持：status|query|add|promote）"
+        )
+        .into()),
+    }
+}
+
+/// Real local actor work, executed INSIDE a `LocalActorPool` actor task.
+fn actor_work(op: &str, rest: &str, cwd: &Path, allow_write: bool) -> io::Result<String> {
+    match op {
+        "ls" | "list" => {
+            let dir = if rest.is_empty() {
+                cwd.to_path_buf()
+            } else {
+                cwd.join(rest)
+            };
+            let mut names: Vec<String> = std::fs::read_dir(&dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            Ok(format!("{} entries: {}", names.len(), names.join(", ")))
+        }
+        "read" => {
+            if rest.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "read requires a path"));
+            }
+            let mut exec = LocalToolReplayExecutor { cwd, allow_write };
+            let out = exec.execute("read_file", &json!({ "path": rest }))?;
+            let text = out.as_str().unwrap_or_default().to_owned();
+            Ok(format!(
+                "{} bytes: {}",
+                text.len(),
+                text.chars().take(200).collect::<String>()
+            ))
+        }
+        "grep" => {
+            if rest.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "grep requires a needle"));
+            }
+            let mut hits = Vec::new();
+            let mut stack = vec![cwd.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir)?.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if matches!(name.as_str(), ".git" | "target" | "node_modules") {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&path)
+                        && text.contains(rest)
+                    {
+                        hits.push(
+                            path.strip_prefix(cwd)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/"),
+                        );
+                        if hits.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(format!("{} files contain `{rest}`: {}", hits.len(), hits.join(", ")))
+        }
+        "skill" => run_local_skill(cwd, rest, allow_write)
+            .map_err(|e| io::Error::other(format!("skill replay failed: {e}"))),
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unknown actor op `{other}` (supported: ls|read|grep|skill)"),
+        )),
+    }
+}
+
+/// Spawns a REAL actor on the per-workspace `LocalActorPool`, dispatches real local work inside
+/// it and returns the actor's real execution result. Safe from sync and async callers alike.
+fn dispatch_actor_blocking(
+    actor_id: &str,
+    op: &str,
+    rest: &str,
+    cwd: &Path,
+    allow_write: bool,
+) -> crate::Result<String> {
+    let pool = get_or_init_actor_pool(cwd)?;
+    let actor_id = actor_id.to_owned();
+    let (op, rest, cwd) = (op.to_owned(), rest.to_owned(), cwd.to_path_buf());
+    let join = std::thread::spawn(move || -> io::Result<String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async move {
+            let work_cwd = cwd.clone();
+            pool.spawn_actor(actor_id.clone(), work_cwd.clone(), move |_h| async move {
+                actor_work(&op, &rest, &work_cwd, allow_write)
+            })
+            .await?;
+            pool.join_actor(&actor_id).await
+        })
+    });
+    match join.join() {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("本地 Actor 执行失败：{e}").into()),
+        Err(_) => Err("本地 Actor 线程异常退出".into()),
+    }
 }
 
 /// Full Phase 4 slash command handler enforcing:
@@ -541,20 +1016,53 @@ pub fn handle_slash_command_with_store(
                 _ => unreachable!(),
             }
         }
+        "/run-skill" => {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() {
+                return Err("用法：/run-skill <skill-id>".into());
+            }
+            let (skill_id, skill_arg) = match trimmed.split_once(char::is_whitespace) {
+                Some((id, rest)) => (id, rest.trim()),
+                None => (trimmed, ""),
+            };
+            if skill_arg.is_empty() {
+                run_local_skill(cwd, skill_id, allow_write)
+            } else {
+                // `/run-skill <actor_id> <skill_id>` dispatches the replay through a real actor.
+                dispatch_actor_blocking(skill_id, "skill", skill_arg, cwd, allow_write)
+            }
+        }
+        "/memory" => handle_memory_command(arg, cwd, session_id, allow_write),
         "/actors" => {
             if !allow_write {
                 return Err("当前权限或模式禁止管理本地 Actor 池".into());
             }
-            let sub = arg.trim();
+            let trimmed = arg.trim();
+            let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
+                Some((s, r)) => (s, r.trim()),
+                None => (trimmed, ""),
+            };
             if sub == "shutdown" {
                 shutdown_p4_runtime();
                 return Ok("本地 Actor 池已优雅关闭。".into());
             }
             let (ws_id, _) = resolve_p4_workspace_state_dir(cwd)?;
             let pool = get_or_init_actor_pool(cwd)?;
+            if sub.is_empty() || sub == "status" {
+                return Ok(format!(
+                    "本地 Actor 池就绪 (ws={ws_id}, max_concurrency={})",
+                    pool.max_concurrency()
+                ));
+            }
+            // Real dispatch: `/actors <actor_id> [ls|read|grep|skill] [arg]`
+            let (op, op_arg) = match rest.split_once(char::is_whitespace) {
+                Some((o, a)) => (o, a.trim()),
+                None => (rest, ""),
+            };
+            let op = if op.is_empty() { "ls" } else { op };
+            let out = dispatch_actor_blocking(sub, op, op_arg, cwd, allow_write)?;
             Ok(format!(
-                "本地 Actor 池就绪 (ws={ws_id}, max_concurrency={})",
-                pool.max_concurrency()
+                "本地 Actor `{sub}` 执行完成 (op={op}, ws={ws_id}): {out}"
             ))
         }
         other => Err(format!("未知 Phase 4 命令：{other}").into()),
@@ -745,6 +1253,124 @@ mod tests {
             .unwrap();
         assert!(rec.contains("原子恢复"));
         assert!(!jpath.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Item 1-3 wiring: `/run-skill` (real 0-Token replay + single-step self-heal), `/memory`
+    /// (real L0-L3 `LocalMemoryStore`) and `/actors` (real `LocalActorPool` dispatch).
+    #[test]
+    fn p4_runtime_run_skill_memory_and_actors_are_real() {
+        let base = std::env::temp_dir().join(format!("lyon_p4_w1b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("moved")).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello-ws\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "second-file\n").unwrap();
+
+        // /run-skill before any compiled skill: honest error, no state dir created
+        assert!(
+            handle_slash_command_with_store("/run-skill", "sk_none", &ws, None, true, None)
+                .is_err()
+        );
+
+        // Compile a real 2-step skill from two identical successful trajectories.
+        let trace = json!({
+            "trace_id": "t1",
+            "name": "read_two",
+            "success": true,
+            "calls": [
+                { "tool": "read_file", "input": { "path": "a.txt" }, "output": "hello-ws\n" },
+                { "tool": "read_file", "input": { "path": "b.txt" }, "output": "second-file\n" }
+            ]
+        });
+        let mut trace2 = trace.clone();
+        trace2["trace_id"] = json!("t2");
+        for t in [&trace, &trace2] {
+            let arg = format!("record {}", serde_json::to_string(t).unwrap());
+            handle_slash_command_with_store("/compile-skill", &arg, &ws, None, true, None).unwrap();
+        }
+        let compiled =
+            handle_slash_command_with_store("/compile-skill", "read_two", &ws, None, true, None)
+                .unwrap();
+        assert!(compiled.contains("编译"), "{compiled}");
+        let (_ws_id, state) = resolve_p4_workspace_state_dir(&ws).unwrap();
+        let skill_id = LocalSkillStore::open(state.join("skills"))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .skill_id
+            .clone();
+
+        let plain =
+            handle_slash_command_with_store("/run-skill", &skill_id, &ws, None, true, None).unwrap();
+        assert!(
+            plain.contains("0-Token 本地技能回放完成") && plain.contains("steps=2")
+                && plain.contains("self_healed=0"),
+            "{plain}"
+        );
+
+        // Drift step 2: the file moved to `moved/b.txt` -> single-step heal + CAS version bump.
+        std::fs::create_dir_all(ws.join("moved")).unwrap();
+        std::fs::write(ws.join("moved/b.txt"), "second-file\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "drifted\n").unwrap();
+        let healed =
+            handle_slash_command_with_store("/run-skill", &skill_id, &ws, None, true, None).unwrap();
+        assert!(healed.contains("self_healed=1"), "{healed}");
+        assert!(healed.contains("hot_updated=true"), "{healed}");
+        let store = LocalSkillStore::open(state.join("skills")).unwrap();
+        assert_eq!(
+            store.load(&skill_id).unwrap().steps[1].input["path"],
+            json!("moved/b.txt"),
+            "patched selector persisted via CAS"
+        );
+        assert_eq!(store.load(&skill_id).unwrap().steps[0].input["path"], json!("a.txt"));
+
+        // /memory: real L0-L3 store (status/query/promote) + read-only refusal.
+        let empty = handle_slash_command_with_store("/memory", "status", &ws, None, true, None).unwrap();
+        assert!(empty.contains("尚未初始化"), "{empty}");
+        assert!(!state.join("memory.db").exists(), "read-only /memory status must not create the db");
+        let added =
+            handle_slash_command_with_store("/memory", "add k1 memory wiring works", &ws, None, true, None)
+                .unwrap();
+        assert!(added.contains("mem_"), "{added}");
+        let status = handle_slash_command_with_store("/memory", "status", &ws, None, true, None).unwrap();
+        assert!(status.contains("total=1") && status.contains("L1=1"), "{status}");
+        let query =
+            handle_slash_command_with_store("/memory", "query wiring", &ws, None, true, None).unwrap();
+        assert!(query.contains("memory wiring works"), "{query}");
+        let (ws_id, _) = resolve_p4_workspace_state_dir(&ws).unwrap();
+        let entry_id = format!("mem_{}_k1", &ws_id[..ws_id.len().min(8)]);
+        let promoted =
+            handle_slash_command_with_store("/memory", &format!("promote {entry_id} L3"), &ws, None, true, None)
+                .unwrap();
+        assert!(promoted.contains("L3_user"), "{promoted}");
+        assert!(
+            handle_slash_command_with_store("/memory", "add k2 ro", &ws, None, false, None).is_err()
+        );
+        assert!(
+            handle_slash_command_with_store("/memory", &format!("promote {entry_id} L0"), &ws, None, false, None)
+                .is_err()
+        );
+
+        // /actors: REAL spawn + dispatch on the per-workspace LocalActorPool.
+        let listed =
+            handle_slash_command_with_store("/actors", "a_one ls", &ws, None, true, None).unwrap();
+        assert!(listed.contains("a.txt") && listed.contains("执行完成"), "{listed}");
+        let read =
+            handle_slash_command_with_store("/actors", "a_two read a.txt", &ws, None, true, None)
+                .unwrap();
+        assert!(read.contains("hello-ws"), "{read}");
+        let ready =
+            handle_slash_command_with_store("/actors", "status", &ws, None, true, None).unwrap();
+        assert!(ready.contains("本地 Actor 池就绪"), "{ready}");
+        let grepped =
+            handle_slash_command_with_store("/actors", "a_three grep hello-ws", &ws, None, true, None)
+                .unwrap();
+        assert!(grepped.contains("a.txt"), "{grepped}");
+        let gone = handle_slash_command_with_store("/actors", "shutdown", &ws, None, true, None)
+            .unwrap();
+        assert!(gone.contains("关闭"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

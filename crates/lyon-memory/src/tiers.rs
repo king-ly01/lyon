@@ -47,11 +47,10 @@ pub struct LocalMemoryStore {
 
 impl LocalMemoryStore {
     pub fn open(db_path: &Path) -> io::Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         let conn = Connection::open(db_path).map_err(sql_err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql_err)?;
         conn.execute_batch(MEMORY_SCHEMA).map_err(sql_err)?;
@@ -85,11 +84,10 @@ impl LocalMemoryStore {
 
         let mut hashes: BTreeMap<String, String> = BTreeMap::new();
         let mut derived_ws_id = scope.workspace_id.clone().unwrap_or_default();
-        if let Some(ws) = workspace_root {
-            if derived_ws_id.is_empty() {
+        if let Some(ws) = workspace_root
+            && derived_ws_id.is_empty() {
                 derived_ws_id = workspace_id_for_root(ws)?;
             }
-        }
 
         if !source_files.is_empty() {
             let ws = workspace_root.ok_or_else(|| {
@@ -255,11 +253,10 @@ impl LocalMemoryStore {
                 "L3_user" => MemoryTier::L3User,
                 _ => continue,
             };
-            if let Some(req_tier) = tier {
-                if parsed_tier != req_tier {
+            if let Some(req_tier) = tier
+                && parsed_tier != req_tier {
                     continue;
                 }
-            }
 
             // Enforce strict non-wildcard isolation per tier (empty stored scope NEVER matches as wildcard!):
             match parsed_tier {
@@ -281,23 +278,21 @@ impl LocalMemoryStore {
                     if row_ws.is_empty() || row_ws != req_ws {
                         continue;
                     }
-                    if let Some(req_proj) = scope.project_id.as_deref().filter(|s| !s.is_empty()) {
-                        if project_id.as_deref() != Some(req_proj) {
+                    if let Some(req_proj) = scope.project_id.as_deref().filter(|s| !s.is_empty())
+                        && project_id.as_deref() != Some(req_proj) {
                             continue;
                         }
-                    }
                 }
                 MemoryTier::L3User => {}
             }
 
-            if let Some(ref ql) = q_lower {
-                if !ql.is_empty()
+            if let Some(ref ql) = q_lower
+                && !ql.is_empty()
                     && !key.to_ascii_lowercase().contains(ql)
                     && !content.to_ascii_lowercase().contains(ql)
                 {
                     continue;
                 }
-            }
 
             out.push((
                 MemoryEntry {
@@ -432,5 +427,5 @@ fn ensure_tiers_migrations(conn: &Connection) {
 }
 
 fn sql_err(e: rusqlite::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("sqlite error: {e}"))
+    io::Error::other(format!("sqlite error: {e}"))
 }

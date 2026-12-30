@@ -17,14 +17,14 @@ mod imp {
     use std::os::unix::fs::MetadataExt;
 
     const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
-    pub(super) const MAX_INDEX_FILES: usize = 20_000;
+    pub(crate) const MAX_INDEX_FILES: usize = 20_000;
     const MAX_INDEX_ROOTS: usize = 16;
     #[cfg(test)]
-    pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[cfg(test)]
-    pub(super) static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub(crate) static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     #[cfg(test)]
-    pub(super) static FILE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_INDEX_FILES);
+    pub(crate) static FILE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_INDEX_FILES);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Fingerprint {
@@ -138,12 +138,11 @@ mod imp {
 
         fn file(&mut self, dir: &Dir, name: &str, relative: &str, fp: Fingerprint) -> crate::Result<()> {
             self.seen.insert(relative.to_owned());
-            if let Some(existing) = self.index.files.get(relative) {
-                if existing.fp == fp {
+            if let Some(existing) = self.index.files.get(relative)
+                && existing.fp == fp {
                     // Warm hit: no file descriptor opened, no contents rescanned.
                     return Ok(());
                 }
-            }
             #[cfg(test)]
             READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let fd = match openat(dir.file(), name, file_flags(), Mode::empty()) {
@@ -166,8 +165,8 @@ mod imp {
             let mut unindexed = false;
             if over {
                 self.skipped += 1;
-            } else if !bytes.contains(&0) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
+            } else if !bytes.contains(&0)
+                && let Ok(text) = std::str::from_utf8(&bytes) {
                     for (number, line) in text.lines().enumerate() {
                         if line.is_empty()
                             || !line.chars().any(|c| c == '_' || c.is_alphanumeric())
@@ -178,7 +177,6 @@ mod imp {
                         lines.push((number + 1, line.to_owned()));
                     }
                 }
-            }
             if let Some(old) = self.index.files.remove(relative) {
                 self.index.bytes = self.index.bytes.saturating_sub(old.bytes);
             }
@@ -208,7 +206,7 @@ mod imp {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, u64), RootIndex>>> =
         std::sync::OnceLock::new();
 
-    pub(super) fn search(
+    pub(crate) fn search(
         tools: &Tools,
         query: &str,
         case_insensitive: bool,
@@ -225,11 +223,10 @@ mod imp {
             .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.contains_key(&key) && cache.len() >= MAX_INDEX_ROOTS {
-            if let Some(evict) = cache.keys().next().copied() {
+        if !cache.contains_key(&key) && cache.len() >= MAX_INDEX_ROOTS
+            && let Some(evict) = cache.keys().next().copied() {
                 cache.remove(&evict);
             }
-        }
         let index = cache.entry(key).or_default();
         index.partial = false;
         let mut sync = Sync {
@@ -315,7 +312,7 @@ mod imp {
 }
 
 #[cfg(not(unix))]
-pub(super) fn search(
+pub(crate) fn search(
     _tools: &Tools,
     _query: &str,
     _case_insensitive: bool,
@@ -324,7 +321,7 @@ pub(super) fn search(
 }
 
 #[cfg(unix)]
-pub(super) fn search(
+pub(crate) fn search(
     tools: &Tools,
     query: &str,
     case_insensitive: bool,

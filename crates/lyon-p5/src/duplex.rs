@@ -294,12 +294,11 @@ impl AdaptiveVisualStream {
         if self.fps_budget == 0 || dirty_rects.is_empty() {
             return Ok(None);
         }
-        if let Some(prev) = self.last_emit_ms {
-            if ts_ms.saturating_sub(prev) < self.min_interval_ms {
+        if let Some(prev) = self.last_emit_ms
+            && ts_ms.saturating_sub(prev) < self.min_interval_ms {
                 self.dropped_frames += 1;
                 return Ok(None);
             }
-        }
         self.last_emit_ms = Some(ts_ms);
         let frame = DuplexFrame {
             session_id: session_id.to_owned(),
@@ -576,12 +575,11 @@ impl PersonalMeetingSession {
                     format!("barge-in IPC exceeded hard {MAX_BARGE_IN_CANCEL_MS}ms deadline"),
                 )
             })?
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
             if resp.get("barge_in").and_then(Value::as_bool) != Some(true)
                 || resp.get("cancel_active").and_then(Value::as_bool) != Some(true)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!("lyon-desktopd did not confirm barge-in cancel brake: {resp}"),
                 ));
             }
@@ -632,7 +630,7 @@ impl PersonalMeetingSession {
                     format!("duplex_event IPC exceeded {}ms deadline", timeout.as_millis()),
                 )
             })?
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+            .map_err(|e| io::Error::other(e.to_string()))
     }
 
     /// Emits an adaptive visual delta frame (`0..=4` FPS; `None` when idle or rate-limited).

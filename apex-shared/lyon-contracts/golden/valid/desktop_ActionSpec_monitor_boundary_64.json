@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "monitor_id": 64,
+    "primitive": "click",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

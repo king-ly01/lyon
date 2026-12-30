@@ -1,0 +1,18 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "path": [
+      {
+        "x": -1920,
+        "y": -400
+      },
+      {
+        "x": -1000,
+        "y": 0
+      }
+    ],
+    "primitive": "hover_cascade",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

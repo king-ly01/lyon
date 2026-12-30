@@ -20,6 +20,7 @@ const MISSING_PAIR: &str = "sigv4 needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_
 thread_local! {
     /// A test's stand-in for the process environment of this thread, consulted
     /// before `std::env::var`, so in-process tests never race over `AWS_*`.
+    #[allow(clippy::type_complexity)]
     static AMBIENT: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Option<String>>>> =
         const { std::cell::RefCell::new(None) };
 }

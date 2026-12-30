@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyon.local/schemas/live_session.schema.json",
+  "title": "Lyon Contracts v2 - live_session",
+  "description": "Live session bridge contract: descriptor, handshake, session context, action records, approvals, events, window restore and desktop lease.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "type",
+    "payload"
+  ],
+  "properties": {
+    "contract": {
+      "const": "live_session"
+    },
+    "type": {
+      "enum": [
+        "LiveDescriptor",
+        "BridgeHandshakeResponse",
+        "SessionContextResponse",
+        "LiveRecordRequest",
+        "LiveApprovalRequest",
+        "LiveEventEnvelope",
+        "WindowRestoreRequest",
+        "DesktopLeaseClaim"
+      ]
+    },
+    "payload": {},
+    "expected_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "LiveDescriptor"
+        },
+        "payload": {
+          "$ref": "#/$defs/LiveDescriptor"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "BridgeHandshakeResponse"
+        },
+        "payload": {
+          "$ref": "#/$defs/BridgeHandshakeResponse"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "SessionContextResponse"
+        },
+        "payload": {
+          "$ref": "#/$defs/SessionContextResponse"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LiveRecordRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/LiveRecordRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LiveApprovalRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/LiveApprovalRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "LiveEventEnvelope"
+        },
+        "payload": {
+          "$ref": "#/$defs/LiveEventEnvelope"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "WindowRestoreRequest"
+        },
+        "payload": {
+          "$ref": "#/$defs/WindowRestoreRequest"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "DesktopLeaseClaim"
+        },
+        "payload": {
+          "$ref": "#/$defs/DesktopLeaseClaim"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "ExecutionMode": {
+      "title": "ExecutionMode",
+      "description": "Desktop execution mode.",
+      "type": "string",
+      "enum": [
+        "copilot_guide",
+        "auto_act"
+      ]
+    },
+    "RiskLevel": {
+      "title": "RiskLevel",
+      "type": "string",
+      "enum": [
+        "safe_read",
+        "reversible_ui",
+        "irreversible_commit"
+      ]
+    },
+    "LiveDescriptor": {
+      "title": "LiveDescriptor",
+      "description": "Advertised live-session capabilities and limits of a bridge.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "min_bridge_v",
+        "max_bridge_v",
+        "capabilities",
+        "execution_mode",
+        "hide_mode"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "min_bridge_v": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_bridge_v": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/ExecutionMode"
+        },
+        "hide_mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "remote_relay_url": {
+          "type": "string"
+        }
+      }
+    },
+    "BridgeHandshakeResponse": {
+      "title": "BridgeHandshakeResponse",
+      "description": "Result of the live bridge version negotiation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "negotiated_v",
+        "host_version",
+        "capabilities",
+        "accepted"
+      ],
+      "properties": {
+        "negotiated_v": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "host_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "accepted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SessionContextResponse": {
+      "title": "SessionContextResponse",
+      "description": "Current session context for the live UI.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "workspace",
+        "active_model",
+        "execution_mode",
+        "turn_active"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "active_model": {
+          "type": "string"
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/ExecutionMode"
+        },
+        "turn_active": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LiveRecordRequest": {
+      "title": "LiveRecordRequest",
+      "description": "Record the outcome of one action in the live session log.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "action_id",
+        "status",
+        "summary",
+        "timestamp_ms"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "verified",
+            "uncertain",
+            "blocked"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timestamp_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "LiveApprovalRequest": {
+      "title": "LiveApprovalRequest",
+      "description": "Ask the human to approve a risky action.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "action_id",
+        "risk_level",
+        "approval_nonce",
+        "summary"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "action_id": {
+          "type": "string"
+        },
+        "risk_level": {
+          "$ref": "#/$defs/RiskLevel"
+        },
+        "approval_nonce": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "LiveEventEnvelope": {
+      "title": "LiveEventEnvelope",
+      "description": "Ordered live event pushed to the UI.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "session_id",
+        "event_type",
+        "payload_json"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "event_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "payload_json": {
+          "type": "string",
+          "contentMediaType": "application/json"
+        }
+      }
+    },
+    "WindowRestoreRequest": {
+      "title": "WindowRestoreRequest",
+      "description": "Ask to restore a hidden desktop window.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "reason"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "force": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DesktopLeaseClaim": {
+      "title": "DesktopLeaseClaim",
+      "description": "Exclusive desktop input lease with fencing token.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "session_id",
+        "holder_pid",
+        "fencing_token",
+        "ttl_ms"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "holder_pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fencing_token": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 1000
+        }
+      }
+    }
+  }
+}

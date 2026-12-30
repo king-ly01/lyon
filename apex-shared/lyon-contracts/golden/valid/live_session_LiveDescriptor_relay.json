@@ -1,0 +1,15 @@
+{
+  "contract": "live_session",
+  "payload": {
+    "capabilities": [
+      "observe"
+    ],
+    "execution_mode": "copilot_guide",
+    "hide_mode": "tray",
+    "max_bridge_v": 2,
+    "min_bridge_v": 2,
+    "remote_relay_url": "wss://relay.example/live",
+    "session_id": "ls1"
+  },
+  "type": "LiveDescriptor"
+}

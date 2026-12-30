@@ -236,6 +236,7 @@ pub fn validate(contract: &str, type_name: &str, payload: &Value) -> R {
         "codeintel" => codeintel_rules::check(type_name, payload),
         "memory_dag" => memory_dag_rules::check(type_name, payload),
         "msghub_reme" => msghub_rules::check(type_name, payload),
+        "live_session" => live_session_rules::check(type_name, payload),
         other => Err(V::new("unknown_contract", other)),
     }
 }
@@ -271,7 +272,7 @@ pub fn validate_stream_sequence(events: &[acp_jsonrpc::StreamEvent]) -> R {
             if ev.seq <= seq {
                 return Err(V::new(
                     "acp_stream_seq",
-                    &format!("seq {} after {}", ev.seq, seq),
+                    format!("seq {} after {}", ev.seq, seq),
                 ));
             }
         }
@@ -294,7 +295,7 @@ pub fn validate_manifest_against_lock(
     if entry.version != manifest.version {
         return Err(V::new(
             "plugins_version_mismatch",
-            &format!("manifest {} vs lock {}", manifest.version, entry.version),
+            format!("manifest {} vs lock {}", manifest.version, entry.version),
         ));
     }
     for perm in manifest.permissions.iter().flatten() {
@@ -869,6 +870,25 @@ pub mod desktop_rules {
             "DeltaFrame" => delta(&decode(p)?),
             "AxDiffEntry" => ax_entry(&decode(p)?),
             "ActionSpec" => action(&decode(p)?),
+            // Required fields are checked on the raw object so a missing `id` /
+            // `timeout_ms` yields the same domain codes as an empty `id` or an
+            // out-of-window timeout instead of a generic parse error (Go parity).
+            "WatchAndActSpec" => {
+                ok_if(
+                    p.get("id").and_then(Value::as_str).map(nonempty).unwrap_or(false),
+                    "desktop_watch_id",
+                    "id is required and must not be empty",
+                )?;
+                ok_if(
+                    p.get("timeout_ms")
+                        .and_then(Value::as_i64)
+                        .map(|n| (50..=15000).contains(&n))
+                        .unwrap_or(false),
+                    "desktop_watch_timeout",
+                    "timeout_ms is required and must be an integer in [50, 15000]",
+                )?;
+                watch_and_act(&decode(p)?)
+            }
             "MacroSpec" => macro_spec(&decode(p)?),
             "VerifyRule" => verify(&decode(p)?),
             "ActionReceipt" => receipt(&decode(p)?),
@@ -892,7 +912,24 @@ pub mod desktop_rules {
         Ok(())
     }
 
-    pub fn point(_p: &Point) -> R {
+    pub fn coord(v: i32, what: &str) -> R {
+        ok_if(
+            (-32768..=32768).contains(&v),
+            "desktop_coords",
+            &format!("{what}={v} outside [-32768, 32768]"),
+        )
+    }
+
+    pub fn point(p: &Point) -> R {
+        coord(p.x, "x")?;
+        coord(p.y, "y")?;
+        if let Some(b) = &p.button {
+            ok_if(
+                ["left", "right", "middle"].contains(&b.as_str()),
+                "desktop_point_button",
+                b,
+            )?;
+        }
         Ok(())
     }
 
@@ -1016,11 +1053,22 @@ pub mod desktop_rules {
     }
 
     pub fn action(a: &ActionSpec) -> R {
-        const PRIMS: [&str; 13] = [
+        const PRIMS: [&str; 23] = [
+            "observe",
+            "move",
+            "down",
+            "up",
+            "click",
+            "scroll",
+            "keyDown",
+            "keyUp",
+            "text",
+            "type_text",
+            "wait",
+            "release",
             "invoke",
             "set_value",
             "toggle",
-            "click",
             "hold",
             "drag_path",
             "hover_cascade",
@@ -1028,7 +1076,6 @@ pub mod desktop_rules {
             "virtual_scroll_find",
             "native_file_dialog",
             "watch_and_act",
-            "type_text",
             "hotkey",
         ];
         ok_if(PRIMS.contains(&a.primitive.as_str()), "desktop_action_primitive", &a.primitive)?;
@@ -1039,6 +1086,38 @@ pub mod desktop_rules {
             ok_if(is_surface_id(s), "desktop_surface_id", s)?;
         }
         ok_if(opt_nonempty(&a.snapshot_id), "desktop_snapshot_id", "snapshot_id")?;
+        if let Some(p) = &a.point {
+            point(p)?;
+        }
+        if let Some(v) = a.x {
+            coord(v, "x")?;
+        }
+        if let Some(v) = a.y {
+            coord(v, "y")?;
+        }
+        if let Some(v) = a.dx {
+            coord(v, "dx")?;
+        }
+        if let Some(v) = a.dy {
+            coord(v, "dy")?;
+        }
+        if let Some(m) = a.monitor_id {
+            ok_if(
+                (1..=64).contains(&m),
+                "desktop_monitor_id",
+                &format!("monitor_id={m} outside 1..64"),
+            )?;
+        }
+        if let Some(n) = &a.approval_nonce {
+            ok_if(
+                (16..=128).contains(&n.chars().count()),
+                "desktop_approval_nonce",
+                "approval_nonce must be 16..128 chars",
+            )?;
+        }
+        if let Some(h) = &a.expected_target_hash {
+            ok_if(hex64(h), "desktop_target_hash", h)?;
+        }
         if let Some(path) = &a.path {
             for p in path {
                 point(p)?;
@@ -1093,6 +1172,28 @@ pub mod desktop_rules {
         }
         ok_if(opt_nonempty(&a.hotkey), "desktop_action_hotkey", "hotkey")?;
         ok_if(opt_nonempty(&a.file_path), "desktop_action_file_path", "file_path")?;
+        Ok(())
+    }
+
+    pub fn watch_and_act(w: &WatchAndActSpec) -> R {
+        const PROVENANCE: [&str; 4] =
+            ["user_voice", "user_text", "model_proposed", "screen_untrusted"];
+        ok_if(nonempty(&w.id), "desktop_watch_id", "id must not be empty")?;
+        ok_if(
+            (50..=15000).contains(&w.timeout_ms),
+            "desktop_watch_timeout",
+            &format!("timeout_ms={} outside [50, 15000]", w.timeout_ms),
+        )?;
+        ok_if(opt_nonempty(&w.surface), "desktop_empty_field", "surface")?;
+        ok_if(opt_nonempty(&w.expect_text), "desktop_empty_field", "expect_text")?;
+        ok_if(opt_nonempty(&w.expect_role), "desktop_empty_field", "expect_role")?;
+        ok_if(opt_nonempty(&w.provenance), "desktop_empty_field", "provenance")?;
+        if let Some(p) = &w.provenance {
+            ok_if(PROVENANCE.contains(&p.as_str()), "desktop_watch_provenance", p)?;
+        }
+        if let Some(t) = &w.then_action {
+            action(t)?;
+        }
         Ok(())
     }
 
@@ -1772,6 +1873,178 @@ pub mod msghub_rules {
     }
 }
 
+// --------------------------------------------------------------------------- live_session
+
+pub mod live_session_rules {
+    use super::*;
+    use crate::generated::live_session::*;
+
+    pub fn check(t: &str, p: &Value) -> R {
+        match t {
+            "LiveDescriptor" => descriptor(&decode(p)?),
+            "BridgeHandshakeResponse" => handshake(&decode(p)?),
+            "SessionContextResponse" => session_context(&decode(p)?),
+            "LiveRecordRequest" => record(&decode(p)?),
+            "LiveApprovalRequest" => approval(&decode(p)?),
+            "LiveEventEnvelope" => event(&decode(p)?),
+            "WindowRestoreRequest" => window_restore(&decode(p)?),
+            "DesktopLeaseClaim" => lease(&decode(p)?),
+            other => Err(V::new("unknown_type", other)),
+        }
+    }
+
+    fn field(name: &str, value: &str) -> R {
+        ok_if(nonempty(value), "live_session_required_field", name)
+    }
+
+    fn capabilities(caps: &[String]) -> R {
+        ok_if(
+            !caps.is_empty(),
+            "live_session_capabilities",
+            "capabilities must not be empty",
+        )?;
+        ok_if(
+            caps.iter().all(|c| nonempty(c)),
+            "live_session_capabilities",
+            "capabilities entries must not be empty",
+        )
+    }
+
+    pub fn descriptor(d: &LiveDescriptor) -> R {
+        field("session_id", &d.session_id)?;
+        ok_if(d.min_bridge_v >= 1, "live_session_versions", "min_bridge_v must be >= 1")?;
+        ok_if(
+            d.max_bridge_v >= d.min_bridge_v,
+            "live_session_versions",
+            "max_bridge_v must be >= min_bridge_v",
+        )?;
+        capabilities(&d.capabilities)?;
+        field("hide_mode", &d.hide_mode)?;
+        ok_if(
+            opt_nonempty(&d.remote_relay_url),
+            "live_session_required_field",
+            "remote_relay_url",
+        )
+    }
+
+    pub fn handshake(h: &BridgeHandshakeResponse) -> R {
+        field("host_version", &h.host_version)?;
+        capabilities(&h.capabilities)?;
+        ok_if(
+            h.negotiated_v >= 1,
+            "live_session_versions",
+            "negotiated_v must be >= 1",
+        )
+    }
+
+    pub fn session_context(c: &SessionContextResponse) -> R {
+        field("session_id", &c.session_id)?;
+        field("workspace", &c.workspace)?;
+        field("active_model", &c.active_model)
+    }
+
+    pub fn record(r: &LiveRecordRequest) -> R {
+        field("session_id", &r.session_id)?;
+        field("action_id", &r.action_id)?;
+        field("status", &r.status)?;
+        ok_if(
+            ["verified", "uncertain", "blocked"].contains(&r.status.as_str()),
+            "live_session_record_status",
+            &r.status,
+        )?;
+        field("summary", &r.summary)
+    }
+
+    pub fn approval(a: &LiveApprovalRequest) -> R {
+        field("session_id", &a.session_id)?;
+        field("action_id", &a.action_id)?;
+        field("approval_nonce", &a.approval_nonce)?;
+        field("summary", &a.summary)
+    }
+
+    pub fn event(e: &LiveEventEnvelope) -> R {
+        field("session_id", &e.session_id)?;
+        field("event_type", &e.event_type)?;
+        ok_if(e.seq >= 1, "live_session_event", "seq must be >= 1")?;
+        ok_if(
+            serde_json::from_str::<Value>(&e.payload_json).is_ok(),
+            "live_session_event",
+            "payload_json must be valid JSON",
+        )
+    }
+
+    pub fn window_restore(w: &WindowRestoreRequest) -> R {
+        field("session_id", &w.session_id)?;
+        field("reason", &w.reason)
+    }
+
+    pub fn lease(l: &DesktopLeaseClaim) -> R {
+        field("lease_id", &l.lease_id)?;
+        field("session_id", &l.session_id)?;
+        ok_if(l.holder_pid >= 1, "live_session_lease", "holder_pid must be >= 1")?;
+        ok_if(l.fencing_token >= 1, "live_session_lease", "fencing_token must be >= 1")?;
+        ok_if(l.ttl_ms >= 1000, "live_session_lease", "ttl_ms must be >= 1000")
+    }
+}
+
+/// Negotiated version must fall inside the descriptor's advertised window when accepted.
+pub fn validate_live_handshake(
+    desc: &live_session::LiveDescriptor,
+    hs: &live_session::BridgeHandshakeResponse,
+) -> R {
+    if !hs.accepted {
+        return Ok(());
+    }
+    ok_if(
+        hs.negotiated_v >= desc.min_bridge_v && hs.negotiated_v <= desc.max_bridge_v,
+        "live_session_versions",
+        &format!(
+            "negotiated_v {} outside [{}, {}]",
+            hs.negotiated_v, desc.min_bridge_v, desc.max_bridge_v
+        ),
+    )
+}
+
+/// Fencing tokens must strictly increase per lease_id.
+pub fn validate_live_lease_sequence(claims: &[live_session::DesktopLeaseClaim]) -> R {
+    let mut seen: Vec<(&str, u64)> = Vec::new();
+    for c in claims {
+        live_session_rules::lease(c)?;
+        if let Some((_, prev)) = seen.iter().find(|(id, _)| *id == c.lease_id.as_str()) {
+            ok_if(
+                c.fencing_token > *prev,
+                "live_session_lease",
+                &format!(
+                    "fencing_token {} not increasing for lease {}",
+                    c.fencing_token, c.lease_id
+                ),
+            )?;
+        }
+        seen.push((c.lease_id.as_str(), c.fencing_token));
+    }
+    Ok(())
+}
+
+/// seq must increase monotonically per session_id.
+pub fn validate_live_event_sequence(events: &[live_session::LiveEventEnvelope]) -> R {
+    let mut seen: Vec<(&str, u64)> = Vec::new();
+    for e in events {
+        live_session_rules::event(e)?;
+        if let Some((_, prev)) = seen.iter().find(|(id, _)| *id == e.session_id.as_str()) {
+            ok_if(
+                e.seq > *prev,
+                "live_session_event",
+                &format!(
+                    "seq {} not monotonic after {} for session {}",
+                    e.seq, prev, e.session_id
+                ),
+            )?;
+        }
+        seen.push((e.session_id.as_str(), e.seq));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,5 +2123,119 @@ mod tests {
             validate("steering", "SteeringItem", &json!([])).unwrap_err().code,
             "payload_not_object"
         );
+    }
+
+    #[test]
+    fn live_session_rules_and_sequences() {
+        let desc = json!({
+            "session_id": "s1", "min_bridge_v": 1, "max_bridge_v": 3,
+            "capabilities": ["observe"], "execution_mode": "auto_act", "hide_mode": "tray"
+        });
+        validate("live_session", "LiveDescriptor", &desc).unwrap();
+        let inverted = json!({
+            "session_id": "s1", "min_bridge_v": 3, "max_bridge_v": 1,
+            "capabilities": ["observe"], "execution_mode": "auto_act", "hide_mode": "tray"
+        });
+        assert_eq!(
+            validate("live_session", "LiveDescriptor", &inverted).unwrap_err().code,
+            "live_session_versions"
+        );
+        let ev = json!({"seq": 1, "session_id": "s1", "event_type": "tick", "payload_json": "{}"});
+        validate("live_session", "LiveEventEnvelope", &ev).unwrap();
+        let bad_ev = json!({"seq": 1, "session_id": "s1", "event_type": "tick", "payload_json": "{oops"});
+        assert_eq!(
+            validate("live_session", "LiveEventEnvelope", &bad_ev).unwrap_err().code,
+            "live_session_event"
+        );
+                let short_ttl = json!({"lease_id": "l1", "session_id": "s1", "holder_pid": 7, "fencing_token": 2, "ttl_ms": 500});
+        assert_eq!(
+            validate("live_session", "DesktopLeaseClaim", &short_ttl).unwrap_err().code,
+            "live_session_lease"
+        );
+                let lease = json!({"lease_id": "l1", "session_id": "s1", "holder_pid": 7, "fencing_token": 2, "ttl_ms": 1000});
+        let first: live_session::DesktopLeaseClaim = decode(&lease).unwrap();
+        let stale = live_session::DesktopLeaseClaim { fencing_token: 1, ..first.clone() };
+        assert_eq!(
+            validate_live_lease_sequence(&[first, stale]).unwrap_err().code,
+            "live_session_lease"
+        );
+        let hs: live_session::BridgeHandshakeResponse = decode(&json!({
+            "negotiated_v": 9, "host_version": "1.0", "capabilities": ["observe"], "accepted": true
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_live_handshake(&decode(&desc).unwrap(), &hs).unwrap_err().code,
+            "live_session_versions"
+        );
+        let events: Vec<live_session::LiveEventEnvelope> = vec![decode(&ev).unwrap(), decode(&ev).unwrap()];
+        assert_eq!(
+            validate_live_event_sequence(&events).unwrap_err().code,
+            "live_session_event"
+        );
+    }
+
+    #[test]
+    fn desktop_w01_watch_and_act_and_error_codes() {
+        validate("desktop", "WatchAndActSpec", &json!({"id": "w1", "timeout_ms": 50})).unwrap();
+        validate("desktop", "WatchAndActSpec", &json!({"id": "w1", "timeout_ms": 15000})).unwrap();
+        for (payload, code) in [
+            (json!({"timeout_ms": 500}), "desktop_watch_id"),
+            (json!({"id": "", "timeout_ms": 500}), "desktop_watch_id"),
+            (json!({"id": "w1"}), "desktop_watch_timeout"),
+            (json!({"id": "w1", "timeout_ms": 49}), "desktop_watch_timeout"),
+            (json!({"id": "w1", "timeout_ms": 15001}), "desktop_watch_timeout"),
+            (json!({"id": "w1", "timeout_ms": 500.5}), "desktop_watch_timeout"),
+        ] {
+            assert_eq!(validate("desktop", "WatchAndActSpec", &payload).unwrap_err().code, code);
+        }
+        // All 14 DesktopErrorCode values validate on a receipt; unknown ones are rejected.
+        for code in [
+            "STALE_REF", "STALE_FRAME", "SAFETY_BLOCKED", "APPROVAL_REQUIRED", "HUMAN_TAKEOVER",
+            "VERIFY_MISMATCH", "S2_UNAVAILABLE", "UIPI_BLOCKED", "OVERLAY_UNSAFE", "LEASE_EXPIRED",
+            "MODIFIER_CONFLICT", "COPILOT_MODE_READONLY", "TARGET_OCCLUDED", "DESKTOP_LOCKED_OR_UAC",
+        ] {
+            let receipt = json!({
+                "action_id": "a1", "primitive": "click", "stealth_tier": "S1_semantic",
+                "latency_ms": 1.0, "verified": false, "micro_verify_ms": 0.5, "stale_ref": false,
+                "ok": false, "error": "failed", "error_code": code
+            });
+            validate("desktop", "ActionReceipt", &receipt).unwrap();
+        }
+        let bogus = json!({
+            "action_id": "a1", "primitive": "click", "stealth_tier": "S1_semantic",
+            "latency_ms": 1.0, "verified": false, "micro_verify_ms": 0.5, "stale_ref": false,
+            "ok": false, "error": "failed", "error_code": "MADE_UP_CODE"
+        });
+        assert_eq!(validate("desktop", "ActionReceipt", &bogus).unwrap_err().code, "deserialize");
+    }
+
+    #[test]
+    fn desktop_w01_signed_coords_and_execution_mode() {
+        for payload in [
+            json!({"primitive": "move", "x": -32768, "y": -400}),
+            json!({"primitive": "click", "ref_id": "@s1:e10", "x": 32768, "y": -1920}),
+            json!({"primitive": "down", "x": -1920, "point": {"x": -100, "y": 200}}),
+            json!({"primitive": "scroll", "dx": -32768, "dy": 32768}),
+            json!({
+                "primitive": "drag_path", "ref_id": "@s1:e10",
+                "path": [{"x": -32768, "y": -32768}, {"x": 32768, "y": 32768}],
+                "execution_mode": "copilot_guide"
+            }),
+            json!({"primitive": "move", "x": -1920, "y": -400, "execution_mode": "auto_act", "monitor_id": 64}),
+        ] {
+            validate("desktop", "ActionSpec", &payload).unwrap();
+        }
+        for payload in [
+            json!({"primitive": "move", "x": -32769, "y": 0}),
+            json!({"primitive": "move", "x": 0, "y": 32769}),
+            json!({"primitive": "release", "x": -40000, "y": 0}),
+            json!({"primitive": "scroll", "dx": 40000, "dy": 0}),
+            json!({"primitive": "drag_path", "ref_id": "@s1:e10",
+                   "path": [{"x": -40000, "y": 0}, {"x": 0, "y": 0}]}),
+        ] {
+            assert_eq!(validate("desktop", "ActionSpec", &payload).unwrap_err().code, "desktop_coords");
+        }
+        let bad_mode = json!({"primitive": "click", "ref_id": "@s1:e10", "execution_mode": "ghost_mode"});
+        assert_eq!(validate("desktop", "ActionSpec", &bad_mode).unwrap_err().code, "deserialize");
     }
 }

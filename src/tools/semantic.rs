@@ -11,7 +11,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-pub(super) enum Semantic {
+pub(crate) enum Semantic {
     Hits(String),
     Unavailable(String),
 }
@@ -248,7 +248,7 @@ fn verify_location(
     Ok((rel, sl + 1, sc + 1))
 }
 
-pub(super) fn search(tools: &Tools, query: &str, path: Option<&str>) -> Result<Semantic> {
+pub(crate) fn search(tools: &Tools, query: &str, path: Option<&str>) -> Result<Semantic> {
     if !query.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Ok(Semantic::Unavailable("query is not an identifier".into()));
     }

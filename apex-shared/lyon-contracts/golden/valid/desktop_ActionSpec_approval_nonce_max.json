@@ -1,0 +1,12 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "approval_nonce": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+    "execution_mode": "auto_act",
+    "expected_target_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "primitive": "click",
+    "provenance": "user_voice",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

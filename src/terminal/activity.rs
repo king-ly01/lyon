@@ -11,31 +11,31 @@ fn cjk_cells(s: &str) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ActivityKind {
+pub(crate) enum ActivityKind {
     Tool,
     Subagent,
     Background,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ActivityItem {
-    pub(super) key: String,
-    pub(super) kind: ActivityKind,
+pub(crate) struct ActivityItem {
+    pub(crate) key: String,
+    pub(crate) kind: ActivityKind,
     /// Raw tool name for `Tool` rows (empty otherwise); lets `lines` hide wrapper tools.
-    pub(super) tool_name: String,
-    pub(super) started_clock: String,
-    pub(super) started: Instant,
-    pub(super) finished: Option<Instant>,
-    pub(super) label: String,
-    pub(super) detail: String,
-    pub(super) tools_done: usize,
-    pub(super) status: &'static str, // "running" | "done" | "partial" | "failed"
-    pub(super) elapsed_override: Option<f64>,
+    pub(crate) tool_name: String,
+    pub(crate) started_clock: String,
+    pub(crate) started: Instant,
+    pub(crate) finished: Option<Instant>,
+    pub(crate) label: String,
+    pub(crate) detail: String,
+    pub(crate) tools_done: usize,
+    pub(crate) status: &'static str, // "running" | "done" | "partial" | "failed"
+    pub(crate) elapsed_override: Option<f64>,
 }
 
 /// Formats current wall-clock time as `HH:MM:SS` (local time on Unix/Windows when available,
 /// falling back cleanly to UTC with zero external crate dependencies).
-pub(super) fn clock_hms_now() -> String {
+pub(crate) fn clock_hms_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -79,7 +79,7 @@ pub(super) fn clock_hms_now() -> String {
 
 /// Strips noisy shell boilerplate prefixes (`set -euo pipefail;`, `cd /dir &&`, `export K=V;`)
 /// so `Bash(...)` surfaces the actual command being executed instead of `Bash(set -euo pipefail)`.
-pub(super) fn strip_shell_boilerplate(raw: &str) -> String {
+pub(crate) fn strip_shell_boilerplate(raw: &str) -> String {
     let mut s = safe(raw)
         .replace('\r', " ")
         .replace('\n', "; ")
@@ -92,27 +92,15 @@ pub(super) fn strip_shell_boilerplate(raw: &str) -> String {
         let next = if lower.starts_with("set ") {
             if let Some(idx) = trimmed.find(';') {
                 Some(&trimmed[idx + 1..])
-            } else if let Some(idx) = trimmed.find("&&") {
-                Some(&trimmed[idx + 2..])
-            } else {
-                None
-            }
+            } else { trimmed.find("&&").map(|idx| &trimmed[idx + 2..]) }
         } else if lower.starts_with("cd ") {
             if let Some(idx) = trimmed.find("&&") {
                 Some(&trimmed[idx + 2..])
-            } else if let Some(idx) = trimmed.find(';') {
-                Some(&trimmed[idx + 1..])
-            } else {
-                None
-            }
+            } else { trimmed.find(';').map(|idx| &trimmed[idx + 1..]) }
         } else if lower.starts_with("export ") {
             if let Some(idx) = trimmed.find(';') {
                 Some(&trimmed[idx + 1..])
-            } else if let Some(idx) = trimmed.find("&&") {
-                Some(&trimmed[idx + 2..])
-            } else {
-                None
-            }
+            } else { trimmed.find("&&").map(|idx| &trimmed[idx + 2..]) }
         } else {
             None
         };
@@ -130,7 +118,7 @@ pub(super) fn strip_shell_boilerplate(raw: &str) -> String {
 
 /// Maps internal tool names + titles into crisp AGY-style semantic verbs:
 /// `Bash(...)`, `Read(...)`, `Edit(...)`, `Create(...)`, `Search(...)`, `Web(...)`, `MCP(...)`, `Agent(...)`.
-pub(super) fn format_tool_marquee(name: &str, title: Option<&str>, summary: &str, max_arg_cells: usize) -> String {
+pub(crate) fn format_tool_marquee(name: &str, title: Option<&str>, summary: &str, max_arg_cells: usize) -> String {
     let raw_title = title.unwrap_or("").trim();
     let lower_name = name.trim().to_ascii_lowercase();
     let (verb, default_prefix): (&str, &[&str]) = match lower_name.as_str() {
@@ -208,7 +196,7 @@ pub(super) fn format_tool_marquee(name: &str, title: Option<&str>, summary: &str
 }
 
 #[derive(Default)]
-pub(super) struct ActivityMarquee {
+pub(crate) struct ActivityMarquee {
     items: Vec<ActivityItem>,
     tick: usize,
     // Turn-persistent subagent bookkeeping: survives `prune()` and is only reset by
@@ -221,7 +209,7 @@ pub(super) struct ActivityMarquee {
 }
 
 impl ActivityMarquee {
-    pub(super) fn has_live(&self) -> bool {
+    pub(crate) fn has_live(&self) -> bool {
         let now = Instant::now();
         self.items.iter().any(|it| {
             it.status == "running"
@@ -229,7 +217,7 @@ impl ActivityMarquee {
         })
     }
 
-    pub(super) fn prune(&mut self) -> bool {
+    pub(crate) fn prune(&mut self) -> bool {
         let now = Instant::now();
         let before = self.items.len();
         let mut removed = Vec::new();
@@ -252,20 +240,20 @@ impl ActivityMarquee {
         self.subagent_queued = 0;
     }
 
-    pub(super) fn clear_tools(&mut self) {
+    pub(crate) fn clear_tools(&mut self) {
         // Tools and subagents belong to the finished turn; background jobs span turns.
         self.items.retain(|it| it.kind == ActivityKind::Background);
         self.clear_subagents();
     }
 
-    pub(super) fn clear_all(&mut self) {
+    pub(crate) fn clear_all(&mut self) {
         self.items.clear();
         self.clear_subagents();
     }
 
     /// True while the turn still has anything subagent-related to show: a live row, queued
     /// work, or finished agents whose counts must persist until the turn ends.
-    pub(super) fn has_subagents(&self) -> bool {
+    pub(crate) fn has_subagents(&self) -> bool {
         self.subagent_queued > 0
             || !self.subagent_done_keys.is_empty()
             || !self.subagent_failed_keys.is_empty()
@@ -276,7 +264,7 @@ impl ActivityMarquee {
     }
 
     /// `(running, queued, done, failed)` for this turn's subagents.
-    pub(super) fn subagent_counts(&self) -> (usize, usize, usize, usize) {
+    pub(crate) fn subagent_counts(&self) -> (usize, usize, usize, usize) {
         let running = self
             .items
             .iter()
@@ -292,7 +280,7 @@ impl ActivityMarquee {
 
     /// Compact persistent badge for the bottom status bar (e.g. `子代理 2运行·3完成` /
     /// `agents 2 run·3 done`). Zero-valued queued/failed parts are omitted.
-    pub(super) fn subagent_summary_badge(&self) -> Option<String> {
+    pub(crate) fn subagent_summary_badge(&self) -> Option<String> {
         if !self.has_subagents() {
             return None;
         }
@@ -329,7 +317,7 @@ impl ActivityMarquee {
         }
     }
 
-    pub(super) fn on_tool_start(&mut self, call_id: Option<&str>, name: &str, title: &str) {
+    pub(crate) fn on_tool_start(&mut self, call_id: Option<&str>, name: &str, title: &str) {
         let key = format!(
             "tool:{}",
             call_id.filter(|s| !s.is_empty()).unwrap_or(title)
@@ -354,7 +342,7 @@ impl ActivityMarquee {
         });
     }
 
-    pub(super) fn on_tool_done(
+    pub(crate) fn on_tool_done(
         &mut self,
         call_id: Option<&str>,
         title: Option<&str>,
@@ -390,7 +378,7 @@ impl ActivityMarquee {
     }
     /// Reconciles this turn's subagent snapshots into live rows plus turn-persistent
     /// counts. Returns `true` when anything on screen may have changed.
-    pub(super) fn sync_agents(
+    pub(crate) fn sync_agents(
         &mut self,
         snapshots: &[crate::engine::Snapshot],
         queued: usize,
@@ -511,7 +499,7 @@ impl ActivityMarquee {
             || failed_before != self.subagent_failed_keys
     }
 
-    pub(super) fn sync_background<'a>(&mut self, bg: impl Iterator<Item = (&'a str, &'a str, Duration)>) {
+    pub(crate) fn sync_background<'a>(&mut self, bg: impl Iterator<Item = (&'a str, &'a str, Duration)>) {
         let now = Instant::now();
         let mut active_keys = std::collections::HashSet::new();
         for (id, label, elapsed) in bg {
@@ -551,16 +539,16 @@ impl ActivityMarquee {
         }
     }
 
-    pub(super) fn advance_tick(&mut self) {
+    pub(crate) fn advance_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
     }
 
     #[allow(dead_code)]
-    pub(super) fn active_count(&self) -> usize {
+    pub(crate) fn active_count(&self) -> usize {
         self.items.iter().filter(|it| it.status == "running").count()
     }
 
-    pub(super) fn lines(&self, width: usize, max_rows: usize, color: bool) -> Vec<String> {
+    pub(crate) fn lines(&self, width: usize, max_rows: usize, color: bool) -> Vec<String> {
         if width < 18 || max_rows == 0 {
             return Vec::new();
         }

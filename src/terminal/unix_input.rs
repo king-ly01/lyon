@@ -21,7 +21,7 @@ fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
     key(code, modifiers, KeyEventKind::Press)
 }
 
-fn decode_modifiers(mask: u8) -> KeyModifiers {
+fn decode_modifiers(mask: u16) -> KeyModifiers {
     let mask = mask.saturating_sub(1);
     let mut modifiers = KeyModifiers::empty();
     if mask & 1 != 0 {
@@ -50,7 +50,7 @@ fn parse_modifier_param(param: Option<&&[u8]>) -> KeyModifiers {
     let Some(first) = param.split(|b| *b == b':').next() else { return KeyModifiers::NONE };
     std::str::from_utf8(first)
         .ok()
-        .and_then(|s| s.parse::<u8>().ok())
+        .and_then(|s| s.parse::<u16>().ok())
         .map(decode_modifiers)
         .unwrap_or(KeyModifiers::NONE)
 }
@@ -311,7 +311,7 @@ impl Decoder {
                         break;
                     }
                     let b = self.buf[2];
-                    if b < 0x20 || b >= 0x7f {
+                    if !(0x20..0x7f).contains(&b) {
                         self.buf.drain(..2);
                         continue;
                     }
@@ -483,24 +483,16 @@ fn normal_ascii(byte: u8, extra: KeyModifiers) -> Option<Event> {
     Some(press(KeyCode::Char(c), modifiers))
 }
 
-pub(super) struct Input {
+#[derive(Default)]
+pub(crate) struct Input {
     decoder: Decoder,
     size: Option<(u16, u16)>,
     last_input: Option<Instant>,
 }
 
-impl Default for Input {
-    fn default() -> Self {
-        Self {
-            decoder: Decoder::default(),
-            size: None,
-            last_input: None,
-        }
-    }
-}
 
 impl Input {
-    pub(super) fn guard(&mut self, _guarded: bool) {}
+    pub(crate) fn guard(&mut self, _guarded: bool) {}
 
     fn resize(&mut self) -> Option<Event> {
         let Ok((cols, rows)) = terminal::size() else { return None };
@@ -526,7 +518,7 @@ impl Input {
         None
     }
 
-    pub(super) fn next(&mut self, wait_ms: u64) -> io::Result<Option<Event>> {
+    pub(crate) fn next(&mut self, wait_ms: u64) -> io::Result<Option<Event>> {
         let start = Instant::now();
         let wait = Duration::from_millis(wait_ms);
         let mut stdin = io::stdin();
@@ -737,6 +729,13 @@ mod tests {
         let mut decoder = Decoder::default();
         assert!(feed(&mut decoder, b"\x1b").is_empty());
         assert!(decoder.take_lone_esc());
+        assert_eq!(code(decoder.pop().unwrap()), (KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn kitty_csiu_esc_with_numlock_modifier_129_decodes_to_esc() {
+        let mut decoder = Decoder::default();
+        decoder.feed(b"\x1b[27;129u");
         assert_eq!(code(decoder.pop().unwrap()), (KeyCode::Esc, KeyModifiers::NONE));
     }
 }

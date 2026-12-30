@@ -134,13 +134,15 @@ pub struct LocalActorPool {
     wal: Mutex<Connection>,
 }
 
+/// One `actor_wal` row as read by `LocalActorPool::resume_from_wal`.
+type ActorWalRow = (String, String, String, String, String, String, String, String, i64);
+
 impl LocalActorPool {
     pub fn open(wal_db_path: &Path, max_concurrency: usize) -> io::Result<Self> {
-        if let Some(parent) = wal_db_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = wal_db_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         let conn = Connection::open(wal_db_path).map_err(sql_err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql_err)?;
         conn.pragma_update(None, "synchronous", "FULL").map_err(sql_err)?;
@@ -364,7 +366,7 @@ impl LocalActorPool {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
-        let row: Option<(String, String, String, String, String, String, String, String, i64)> = tx
+        let row: Option<ActorWalRow> = tx
             .query_row(
                 "SELECT interrupt_id, session_id, turn_id, workspace_dir, checkpoint, snapshot_ref, state_json, status, suspended_at_ms FROM actor_wal WHERE actor_id = ?1",
                 [actor_id],
@@ -511,5 +513,5 @@ fn ensure_actor_wal_migrations(conn: &Connection) {
 }
 
 fn sql_err(e: rusqlite::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("sqlite error: {e}"))
+    io::Error::other(format!("sqlite error: {e}"))
 }

@@ -62,6 +62,68 @@ struct CachedFileSymbols {
     refs: HashSet<String>,
 }
 
+/// One source file that missed the cache and must be re-parsed.
+struct PendingFile<'a> {
+    slot: usize,
+    abs: &'a PathBuf,
+    lang: SourceLang,
+    mtime_nanos: u128,
+    len: u64,
+}
+
+const MAX_INDEX_THREADS: usize = 8;
+
+/// Extracted `(defs, refs)` of one file, or `None` when the file could not be read.
+type ParsedFile = Option<(Vec<ExtractedSymbol>, HashSet<String>)>;
+/// One worker-thread batch of parsed files, in input order.
+type ParsedGroup = Vec<ParsedFile>;
+
+fn parse_one_file(abs: &Path, lang: SourceLang) -> ParsedFile {
+    let src = std::fs::read_to_string(abs).ok()?;
+    let ext = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    Some(extract_symbols_and_refs_for(&src, lang, ext.as_deref()))
+}
+
+/// Parses `pending` in order, fanning out over scoped worker threads when there is enough work.
+fn parse_pending_files(pending: &[PendingFile<'_>]) -> Vec<ParsedFile> {
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, MAX_INDEX_THREADS);
+    if pending.len() < 4 || workers <= 1 {
+        return pending
+            .iter()
+            .map(|p| parse_one_file(p.abs, p.lang))
+            .collect();
+    }
+    let chunk = pending.len().div_ceil(workers.min(pending.len()));
+    let mut out = Vec::with_capacity(pending.len());
+    let groups: Vec<ParsedGroup> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .chunks(chunk)
+                .map(|part| {
+                    let len = part.len();
+                    let handle =
+                        scope.spawn(move || part.iter().map(|p| parse_one_file(p.abs, p.lang)).collect::<Vec<_>>());
+                    (handle, len)
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(handle, len)| handle.join().unwrap_or_else(|_| vec![None; len]))
+                .collect()
+        });
+    for group in groups {
+        out.extend(group);
+    }
+    out.truncate(pending.len());
+    out
+}
+
 /// Lazy, incremental multi-language symbol extractor and PageRank RepoMap engine.
 /// Allocates zero state until `build()` is invoked.
 #[derive(Default)]
@@ -104,11 +166,10 @@ impl RepoMapEngine {
         let mut focus_rel: HashSet<String> = HashSet::new();
         if let Some(uris) = &req.focus_uris {
             for u in uris {
-                if let Ok(p) = resolve_confined_path(&canon_root, u) {
-                    if let Ok(rel) = p.strip_prefix(&canon_root) {
+                if let Ok(p) = resolve_confined_path(&canon_root, u)
+                    && let Ok(rel) = p.strip_prefix(&canon_root) {
                         focus_rel.insert(normalize_rel_path(rel));
                     }
-                }
             }
         }
 
@@ -134,15 +195,17 @@ impl RepoMapEngine {
             return Ok(resp);
         }
 
-        // Incremental index: reuse cached parse for unchanged (mtime, len) files.
-        let mut file_defs: Vec<Vec<ExtractedSymbol>> = Vec::with_capacity(files.len());
-        let mut file_refs: Vec<HashSet<String>> = Vec::with_capacity(files.len());
+        // Incremental index: reuse cached parse for unchanged (mtime, len) files, and parse the
+        // rest on scoped worker threads (AST extraction is pure per-file work; slots keep order).
+        let mut indexed: Vec<Option<(Vec<ExtractedSymbol>, HashSet<String>)>> =
+            vec![None; files.len()];
+        let mut pending: Vec<PendingFile<'_>> = Vec::new();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() > MAX_CACHED_FILES {
                 cache.clear();
             }
-            for (_rel, abs, lang) in &files {
+            for (slot, (_rel, abs, lang)) in files.iter().enumerate() {
                 let meta = match std::fs::symlink_metadata(abs) {
                     Ok(m)
                         if !m.file_type().is_symlink()
@@ -152,8 +215,6 @@ impl RepoMapEngine {
                         m
                     }
                     _ => {
-                        file_defs.push(Vec::new());
-                        file_refs.push(HashSet::new());
                         continue;
                     }
                 };
@@ -165,34 +226,45 @@ impl RepoMapEngine {
                     .unwrap_or(0);
                 let len = meta.len();
 
-                if let Some(hit) = cache.get(abs) {
-                    if hit.mtime_nanos == mtime_nanos && hit.len == len {
-                        file_defs.push(hit.defs.clone());
-                        file_refs.push(hit.refs.clone());
+                if let Some(hit) = cache.get(abs)
+                    && hit.mtime_nanos == mtime_nanos && hit.len == len {
+                        indexed[slot] = Some((hit.defs.clone(), hit.refs.clone()));
                         continue;
                     }
-                }
-                let src = match std::fs::read_to_string(abs) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        file_defs.push(Vec::new());
-                        file_refs.push(HashSet::new());
-                        continue;
-                    }
-                };
-                let (defs, refs) = extract_symbols_and_refs(&src, *lang);
-                file_defs.push(defs.clone());
-                file_refs.push(refs.clone());
-                cache.insert(
-                    abs.clone(),
-                    CachedFileSymbols {
-                        mtime_nanos,
-                        len,
-                        defs,
-                        refs,
-                    },
-                );
+                pending.push(PendingFile {
+                    slot,
+                    abs,
+                    lang: *lang,
+                    mtime_nanos,
+                    len,
+                });
             }
+        }
+        let parsed = parse_pending_files(&pending);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (entry, result) in pending.iter().zip(parsed) {
+                let (defs, refs) = result.unwrap_or_default();
+                indexed[entry.slot] = Some((defs.clone(), refs.clone()));
+                if !defs.is_empty() || !refs.is_empty() {
+                    cache.insert(
+                        entry.abs.clone(),
+                        CachedFileSymbols {
+                            mtime_nanos: entry.mtime_nanos,
+                            len: entry.len,
+                            defs,
+                            refs,
+                        },
+                    );
+                }
+            }
+        }
+        let mut file_defs: Vec<Vec<ExtractedSymbol>> = Vec::with_capacity(files.len());
+        let mut file_refs: Vec<HashSet<String>> = Vec::with_capacity(files.len());
+        for slot in indexed {
+            let (defs, refs) = slot.unwrap_or_default();
+            file_defs.push(defs);
+            file_refs.push(refs);
         }
 
         // Build symbol -> defining file indices map for PageRank graph.
@@ -208,12 +280,16 @@ impl RepoMapEngine {
         }
 
         // Directed weighted adjacency list: src_file -> Vec<(dst_file, weight)>.
+        // Identifier iteration is sorted so floating-point summation (and therefore the
+        // final ranking) is bit-for-bit deterministic across rebuilds and processes.
         let mut outgoing: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         let mut out_weight_sum: Vec<f64> = vec![0.0; n];
         for i in 0..n {
             let mut target_weights: HashMap<usize, f64> = HashMap::new();
-            for ident in &file_refs[i] {
-                if let Some(definers) = def_map.get(ident.as_str()) {
+            let mut idents: Vec<&str> = file_refs[i].iter().map(String::as_str).collect();
+            idents.sort_unstable();
+            for ident in idents {
+                if let Some(definers) = def_map.get(ident) {
                     // Skip ubiquitous symbols defined in too many files.
                     if definers.len() > 8 {
                         continue;
@@ -226,9 +302,10 @@ impl RepoMapEngine {
                     }
                 }
             }
-            let sum: f64 = target_weights.values().sum();
-            out_weight_sum[i] = sum;
-            outgoing[i] = target_weights.into_iter().collect();
+            let mut edges: Vec<(usize, f64)> = target_weights.into_iter().collect();
+            edges.sort_unstable_by_key(|(j, _)| *j);
+            out_weight_sum[i] = edges.iter().map(|(_, w)| *w).sum();
+            outgoing[i] = edges;
         }
 
         // Personalized PageRank (d = 0.85, 20 iterations, focus boost = 5.0).
@@ -482,8 +559,34 @@ fn collect_source_files(
     Ok(())
 }
 
+/// Real `tree-sitter` AST extraction with a deterministic line-scanner fallback.
+///
+/// Rust/Go/Python/JS-TS sources are parsed by `tree_sitter::Parser` (`crate::ts_ast`) whenever
+/// their grammar is statically linked or available as a `dlopen`ed language pack; the line
+/// scanner handles C/C++, missing grammars and any file whose AST reports syntax errors.
+pub fn extract_symbols_and_refs_for(
+    src: &str,
+    lang: SourceLang,
+    ext: Option<&str>,
+) -> (Vec<ExtractedSymbol>, HashSet<String>) {
+    if let Some(dialect) = crate::ts_ast::dialect_for(lang, ext)
+        && let Some(ast) = crate::ts_ast::parse(src, dialect)
+        && !ast.has_error
+    {
+        return (ast.defs, ast.refs);
+    }
+    line_scan_symbols_and_refs(src, lang)
+}
+
 /// Fast single-pass comment/string-aware symbol definition & identifier reference extractor.
 pub fn extract_symbols_and_refs(
+    src: &str,
+    lang: SourceLang,
+) -> (Vec<ExtractedSymbol>, HashSet<String>) {
+    extract_symbols_and_refs_for(src, lang, None)
+}
+
+fn line_scan_symbols_and_refs(
     src: &str,
     lang: SourceLang,
 ) -> (Vec<ExtractedSymbol>, HashSet<String>) {
@@ -559,12 +662,11 @@ fn take_ident(s: &str) -> Option<String> {
 fn strip_rust_vis_and_mods(mut s: &str) -> &str {
     loop {
         let t = s.trim_start();
-        if let Some(rest) = t.strip_prefix("pub(") {
-            if let Some(close) = rest.find(')') {
+        if let Some(rest) = t.strip_prefix("pub(")
+            && let Some(close) = rest.find(')') {
                 s = &rest[close + 1..];
                 continue;
             }
-        }
         let mut advanced = false;
         for kw in ["pub ", "async ", "unsafe ", "const ", "extern \"C\" ", "extern "] {
             if let Some(rest) = t.strip_prefix(kw) {
@@ -593,19 +695,17 @@ fn extract_rust_def(line: &str) -> Option<(&'static str, String)> {
             return take_ident(rest).map(|n| (kind, n));
         }
     }
-    if let Some(rest) = s.strip_prefix("impl") {
-        if rest.starts_with([' ', '<']) {
+    if let Some(rest) = s.strip_prefix("impl")
+        && rest.starts_with([' ', '<']) {
             let after_generics = skip_angle_block(rest.trim_start());
-            if let Some(for_idx) = after_generics.find(" for ") {
-                if let Some(n) = take_ident(&after_generics[for_idx + 5..]) {
+            if let Some(for_idx) = after_generics.find(" for ")
+                && let Some(n) = take_ident(&after_generics[for_idx + 5..]) {
                     return Some(("impl", n));
                 }
-            }
             if let Some(n) = take_ident(after_generics) {
                 return Some(("impl", n));
             }
         }
-    }
     None
 }
 
@@ -632,11 +732,10 @@ fn skip_angle_block(s: &str) -> &str {
 fn extract_go_def(line: &str) -> Option<(&'static str, String)> {
     if let Some(rest) = line.strip_prefix("func ") {
         let rest = rest.trim_start();
-        if let Some(after_recv) = rest.strip_prefix('(') {
-            if let Some(close) = after_recv.find(')') {
+        if let Some(after_recv) = rest.strip_prefix('(')
+            && let Some(close) = after_recv.find(')') {
                 return take_ident(&after_recv[close + 1..]).map(|n| ("method", n));
             }
-        }
         return take_ident(rest).map(|n| ("func", n));
     }
     if let Some(rest) = line.strip_prefix("type ") {
@@ -664,11 +763,10 @@ fn extract_ts_def(line: &str) -> Option<(&'static str, String)> {
         }
     }
     for kw in ["const ", "let ", "var "] {
-        if let Some(rest) = s.strip_prefix(kw) {
-            if rest.contains("=>") || rest.contains("function") {
+        if let Some(rest) = s.strip_prefix(kw)
+            && (rest.contains("=>") || rest.contains("function")) {
                 return take_ident(rest).map(|n| ("fn", n));
             }
-        }
     }
     None
 }
@@ -693,8 +791,16 @@ fn extract_ccpp_def(line: &str) -> Option<(&'static str, String)> {
     }
     if let Some(paren) = line.find('(') {
         let prefix = line[..paren].trim_end();
+        let head = prefix.split_whitespace().next().unwrap_or_default();
+        // Statement keywords (`if (`, `while (`, `for (` ...) are not definitions; a return
+        // type such as `int`/`std::size_t`/`auto` is part of the signature.
+        let statement = matches!(
+            head,
+            "if" | "while" | "for" | "switch" | "return" | "sizeof" | "catch" | "else" | "do"
+        );
         if !prefix.is_empty()
-            && !prefix.starts_with(['#', 'i', 'w', 'f', 's', 'r'])
+            && !statement
+            && !head.starts_with('#')
             && (line.contains('{') || line.ends_with(')'))
         {
             let last_tok = prefix

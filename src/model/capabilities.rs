@@ -211,6 +211,7 @@ struct LearnedEffort {
 /// reprobed instead of being pinned to an old refusal forever.
 pub(crate) const LEARNED_EFFORT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+#[allow(clippy::type_complexity)]
 static LEARNED_EFFORTS: LazyLock<RwLock<HashMap<(Api, String, String, String), LearnedEffort>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 

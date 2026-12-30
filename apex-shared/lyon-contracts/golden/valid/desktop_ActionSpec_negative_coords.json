@@ -1,0 +1,9 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "move",
+    "x": -1920,
+    "y": -400
+  },
+  "type": "ActionSpec"
+}

@@ -11,3 +11,8 @@ keys/
 
 __pycache__/
 *.pyc
+
+.lyon-business/
+.lyon-tmp/
+
+.w1a3d_tmp/

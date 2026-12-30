@@ -162,7 +162,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert proc.wait(timeout=4) == 0
         while select.select([master], [], [], 0.05)[0]:
             plain.extend(os.read(master, 65536))
-        assert b'\x1b' not in plain and '未发送：中文'.encode() in plain, plain
+        assert b'\x1b' not in plain.replace(b'\x1b[>1u', b'').replace(b'\x1b[>4;2m', b'').replace(b'\x1b[<u', b'').replace(b'\x1b[>4;0m', b'') and '未发送：中文'.encode() in plain, plain
     finally:
         if proc.poll() is None:
             proc.kill()

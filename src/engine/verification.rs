@@ -59,7 +59,7 @@ impl Audit {
 /// Strict independent verdict for orchestration review: `Some(true)` only for an
 /// explicit `OK:` verdict, `Some(false)` for `GAP:`, and `None` for anything malformed,
 /// unavailable or carrying tool calls.
-pub(super) fn independent_verdict(raw: &str) -> Option<bool> {
+pub(crate) fn independent_verdict(raw: &str) -> Option<bool> {
     match Audit::parse(raw) {
         Audit::Ok => Some(true),
         Audit::Gap => Some(false),
@@ -95,7 +95,7 @@ impl Engine {
             .map(|s| crate::progress::prose_line(s, None)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"), 4096)
     }
 
-    pub(super) async fn consult(&self, source: &Model, request: &str, evidence: &str, images: &[String], tx: &Events) -> String {
+    pub(crate) async fn consult(&self, source: &Model, request: &str, evidence: &str, images: &[String], tx: &Events) -> String {
         let mut candidates = vec![source.clone()];
         if images.is_empty() {
             candidates.extend(fallback_chain(source, Some("audit")));
@@ -146,7 +146,7 @@ impl Engine {
         AUDIT_UNAVAILABLE.into()
     }
 
-    pub(super) async fn review_check(&self, gate: &mut Check, request: &str, tx: &Events) -> Option<String> {
+    pub(crate) async fn review_check(&self, gate: &mut Check, request: &str, tx: &Events) -> Option<String> {
         if gate.reviewed { return None; }
         let note = match self.review.as_deref() {
             Some(model) => self.consult(model, request, &gate.report(), &[], tx).await,
@@ -169,7 +169,7 @@ impl Engine {
 enum Kind { Code, E2e, Visual, Game, Review }
 
 #[derive(Clone, Copy)]
-pub(super) struct Config {
+pub(crate) struct Config {
     kind: Option<Kind>,
     retries: usize,
 }
@@ -195,7 +195,7 @@ fn positive_edits(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 impl Config {
-    pub(super) fn new(quality: &str, verify: &str) -> Self {
+    pub(crate) fn new(quality: &str, verify: &str) -> Self {
         Self {
             kind: match verify {
                 "game" => Some(Kind::Game), "visual" => Some(Kind::Visual),
@@ -213,7 +213,7 @@ impl Config {
         });
         let scoped = TEST_SCOPE.replace_all(&p, " ");
         let p = if any(&scoped, &["修复", "修好", "重构", "fix ", "refactor "]) { scoped.as_ref() } else { &p };
-        let has = |words: &[&str]| any(&p, words);
+        let has = |words: &[&str]| any(p, words);
         if has(&["只读", "仅分析", "只做分析", "只分析", "只解释", "不要修改", "do not edit", "read-only", "explain ", "how to ", "what is ", "写一篇", "翻译", "translate "]) {
             return None;
         }
@@ -240,7 +240,7 @@ impl Config {
                     r"(?:(?:code|functions?|api|scripts?|modules?|program|app|service|library|unit tests?|files?)\b|代码|函数|接口|模块|脚本|程序|单元测试)"
                 )).unwrap()
             });
-            if let Some(object) = generation_object(&p)
+            if let Some(object) = generation_object(p)
                 && !requests_edit(prompt) && !CODE_OBJECT.is_match(object)
             {
                 return None;
@@ -249,7 +249,7 @@ impl Config {
         } else { None }
     }
 
-    pub(super) fn start(self, prompt: &str) -> Option<Check> {
+    pub(crate) fn start(self, prompt: &str) -> Option<Check> {
         let p = prompt.to_lowercase();
         let review_required = any(&p, &["独立审核", "独立审查", "独立复核", "独立评审", "独立审计", "独立验收",
             "independent review", "independent audit", "independently review", "independently audit"]);
@@ -292,26 +292,27 @@ struct Evidence {
     rejected: bool,
 }
 
-pub(super) struct Check {
+pub(crate) struct Check {
     kind: Kind,
     implement: bool,
     offline_visual: bool,
     ten_colors: bool,
     left: usize,
     last: Option<usize>,
+    #[allow(clippy::type_complexity)]
     file_states: HashMap<String, (Option<[u8; 32]>, Option<[u8; 32]>)>,
     shell_changed: bool,
     evidence: Evidence,
     unbound_pngs: HashSet<String>, // Offline evidence since last write; informational only for web.
     review_required: bool,
     audit_unavailable: bool,
-    pub(super) reviewed: bool,
-    pub(super) review_gap: bool,
-    pub(super) unavailable: bool,
+    pub(crate) reviewed: bool,
+    pub(crate) review_gap: bool,
+    pub(crate) unavailable: bool,
 }
 
 impl Check {
-    pub(super) fn record_files(&mut self, changes: &[ChangeDigest]) {
+    pub(crate) fn record_files(&mut self, changes: &[ChangeDigest]) {
         for change in changes {
             // A real new post-image can justify a second, bounded verification
             // attempt even though the edit just invalidated our check score.
@@ -336,11 +337,11 @@ impl Check {
         self.audit_unavailable |= verdict == Audit::Unavailable;
     }
 
-    pub(super) fn vision_note(&mut self, note: &str) {
+    pub(crate) fn vision_note(&mut self, note: &str) {
         if self.visual() { self.record_audit(note); }
     }
 
-    pub(super) fn availability(&mut self, write: bool, shell: bool, browser: bool, images: bool) {
+    pub(crate) fn availability(&mut self, write: bool, shell: bool, browser: bool, images: bool) {
         self.unavailable = self.implement && !write && !shell || match self.kind {
             Kind::Visual if self.offline_visual => !(write && images),
             Kind::Game | Kind::Visual => !(browser && write && images),
@@ -352,13 +353,13 @@ impl Check {
 
     fn visual(&self) -> bool { matches!(self.kind, Kind::Game | Kind::Visual) }
 
-    pub(super) fn is_code(&self) -> bool { self.kind == Kind::Code }
+    pub(crate) fn is_code(&self) -> bool { self.kind == Kind::Code }
 
-    pub(super) fn needs_code_check(&self) -> bool {
+    pub(crate) fn needs_code_check(&self) -> bool {
         self.is_code() && self.evidence.checks.is_empty()
     }
 
-    pub(super) fn guide(&self) -> String {
+    pub(crate) fn guide(&self) -> String {
         if self.offline_visual {
             if self.ten_colors {
                 return "[lyon acceptance Visual] Render a shaded PNG with at least 10 visible colors. Inspect the fresh output with view_image; a wireframe alone is insufficient. Do not launch a browser.".into();
@@ -378,7 +379,7 @@ impl Check {
         format!("[lyon acceptance {:?}] {gate}{inline}{browser} Honor user constraints and permissions. Report gaps honestly; the engine determines the verdict.", self.kind)
     }
 
-    pub(super) fn reserve(&self, limit: usize) -> usize {
+    pub(crate) fn reserve(&self, limit: usize) -> usize {
         if self.kind == Kind::Review { return 0; }
         let wanted = if self.visual() {
             4 * 2usize.saturating_sub(self.evidence.inspected.len()) + 1
@@ -386,7 +387,7 @@ impl Check {
         wanted.min(limit / 3)
     }
 
-    pub(super) fn verification_call(&self, name: &str, args: &str) -> bool {
+    pub(crate) fn verification_call(&self, name: &str, args: &str) -> bool {
         match name {
             "browser" => self.kind != Kind::Code,
             "view_image" => self.visual(),
@@ -400,7 +401,7 @@ impl Check {
         }
     }
 
-    pub(super) fn observe(&mut self, name: &str, args: &str, ok: bool, output: &str, image: Option<&Picture>) {
+    pub(crate) fn observe(&mut self, name: &str, args: &str, ok: bool, output: &str, image: Option<&Picture>) {
         let call = Call::parse(args);
         if name == "manage_task"
             && call.text("action") == Some("verify")
@@ -571,13 +572,13 @@ impl Check {
 
     /// Children that failed and were never resolved by a successful retry count as a
     /// failed check, so the stored footer and the returned verdict agree on FAILED.
-    pub(super) fn fail_delegates(&mut self, unresolved: usize) {
+    pub(crate) fn fail_delegates(&mut self, unresolved: usize) {
         if unresolved > 0 {
             self.evidence.failures.insert("delegate:unresolved".into());
         }
     }
 
-    pub(super) fn verdict(&self) -> &'static str {
+    pub(crate) fn verdict(&self) -> &'static str {
         let e = &self.evidence;
         if !e.failures.is_empty() { "FAILED" }
         else if !e.blocked.is_empty() || self.unavailable { "BLOCKED" }
@@ -587,7 +588,7 @@ impl Check {
         else { "UNVERIFIED" }
     }
 
-    pub(super) fn report(&self) -> String {
+    pub(crate) fn report(&self) -> String {
         let e = &self.evidence;
         let blocked = e.blocked.len() + usize::from(self.unavailable);
         let mut text = format!("[lyon verification] {} · {:?} | changed={} checks={} failed={} blocked={blocked}", self.verdict(), self.kind, e.changed, e.checks.len(), e.failures.len());
@@ -608,7 +609,7 @@ impl Check {
         text
     }
 
-    pub(super) fn retry(&mut self, remaining: usize) -> bool {
+    pub(crate) fn retry(&mut self, remaining: usize) -> bool {
         let e = &self.evidence;
         let score = usize::from(e.changed) + usize::from(!e.checks.is_empty()) + usize::from(e.e2e)
             + e.interactions.len().min(2) + e.captures.len().min(2) + e.inspected.len().min(2);
@@ -660,13 +661,13 @@ impl Runner {
 }
 
 /// Only a real runner invocation, never an echo, file-existence probe or masked exit.
-pub(super) fn is_check_command(command: &str) -> bool { check_command(command).is_some() }
+pub(crate) fn is_check_command(command: &str) -> bool { check_command(command).is_some() }
 
 /// The verdict of a named test command's output, for progress scoring: `Some(passed)`
 /// when the command is a recognized test runner and its output is a real run (a
 /// nonzero status or a reported failure is a failure; a run that collected no tests
 /// is not a verdict). `None` for anything else, which earns no test credit.
-pub(super) fn test_outcome(command: &str, output: &str) -> Option<bool> {
+pub(crate) fn test_outcome(command: &str, output: &str) -> Option<bool> {
     let runner = check_command(command)?;
     if !output.trim_start().starts_with('{') {
         return Some(false);
@@ -674,9 +675,7 @@ pub(super) fn test_outcome(command: &str, output: &str) -> Option<bool> {
     let result = serde_json::Deserializer::from_str(output).into_iter::<Value>().next().and_then(|r| r.ok())?;
     // Only a completed run carries an integer exit status. A background launch
     // returns `{"status":"running"}` and is not a verdict yet.
-    let Some(status) = result["status"].as_i64() else {
-        return None;
-    };
+    let status = result["status"].as_i64()?;
     if status != 0 {
         return Some(false);
     }
@@ -730,10 +729,10 @@ fn check_command(command: &str) -> Option<Runner> {
     (shell_is_test(command) || matches!((exe, sub), ("go" | "make", Some("build")))).then_some(Runner::Standard)
 }
 
-pub(super) struct Picture { ten_colors: bool, digest: String, nonblank: bool }
+pub(crate) struct Picture { ten_colors: bool, digest: String, nonblank: bool }
 
 impl Picture {
-    pub(super) fn inspect(url: &str) -> Option<Self> {
+    pub(crate) fn inspect(url: &str) -> Option<Self> {
         let bytes = crate::browser::base64_decode(url.strip_prefix("data:image/png;base64,")?).ok()?;
         let (nonblank, ten_colors) = png_stats(&bytes).unwrap_or_default();
         Some(Self { digest: format!("{:x}", Sha256::digest(&bytes)), nonblank, ten_colors })
@@ -826,7 +825,7 @@ fn png_stats(bytes: &[u8]) -> Option<(bool, bool)> {
                 let rgb = if mode == 0 || mode == 4 { [scale(sample(0));3] }
                     else { [scale(sample(0)),scale(sample(1)),scale(sample(2))] };
                 let alpha = if mode == 4 || mode == 6 { scale(sample(channels-1)) }
-                    else if transparency.is_some_and(|v| v.chunks_exact(2).enumerate().all(|(i,p)|
+                    else if transparency.is_some_and(|v| v.as_chunks::<2>().0.iter().enumerate().all(|(i,p)|
                         sample(i) == u16::from_be_bytes([p[0],p[1]]) as usize)) { 0 } else { 255 };
                 (rgb,alpha)
             };

@@ -1,0 +1,8 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "primitive": "wait",
+    "timeout_ms": 250
+  },
+  "type": "ActionSpec"
+}

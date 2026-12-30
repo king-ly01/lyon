@@ -1,0 +1,18 @@
+{
+  "contract": "desktop",
+  "payload": {
+    "path": [
+      {
+        "x": -32768,
+        "y": -400
+      },
+      {
+        "x": 32768,
+        "y": 400
+      }
+    ],
+    "primitive": "drag_path",
+    "ref_id": "@s1:e10"
+  },
+  "type": "ActionSpec"
+}

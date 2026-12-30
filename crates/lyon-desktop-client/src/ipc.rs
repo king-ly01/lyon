@@ -14,11 +14,10 @@ use crate::wire::{read_frame, write_frame, DesktopRpcRequest, DesktopRpcResponse
 pub fn default_ipc_path() -> PathBuf {
     #[cfg(unix)]
     {
-        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            if !runtime.is_empty() {
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime.is_empty() {
                 return PathBuf::from(runtime).join("lyon-desktopd.sock");
             }
-        }
         let uid = current_uid();
         PathBuf::from(format!("/tmp/lyon-desktopd-{uid}/daemon.sock"))
     }

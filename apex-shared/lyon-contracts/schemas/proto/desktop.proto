@@ -50,6 +50,41 @@ enum DuplexChannel {
   DuplexChannel_REFLEX = 5;
 }
 
+// DesktopErrorCode: string enum. UNSPECIFIED = 0 (proto3 requirement; never valid on the wire).
+enum DesktopErrorCode {
+  DesktopErrorCode_UNSPECIFIED = 0;
+  DesktopErrorCode_STALE_REF = 1;
+  DesktopErrorCode_STALE_FRAME = 2;
+  DesktopErrorCode_SAFETY_BLOCKED = 3;
+  DesktopErrorCode_APPROVAL_REQUIRED = 4;
+  DesktopErrorCode_HUMAN_TAKEOVER = 5;
+  DesktopErrorCode_VERIFY_MISMATCH = 6;
+  DesktopErrorCode_S2_UNAVAILABLE = 7;
+  DesktopErrorCode_UIPI_BLOCKED = 8;
+  DesktopErrorCode_OVERLAY_UNSAFE = 9;
+  DesktopErrorCode_LEASE_EXPIRED = 10;
+  DesktopErrorCode_MODIFIER_CONFLICT = 11;
+  DesktopErrorCode_COPILOT_MODE_READONLY = 12;
+  DesktopErrorCode_TARGET_OCCLUDED = 13;
+  DesktopErrorCode_DESKTOP_LOCKED_OR_UAC = 14;
+}
+
+// ExecutionMode: string enum. UNSPECIFIED = 0 (proto3 requirement; never valid on the wire).
+enum ExecutionMode {
+  ExecutionMode_UNSPECIFIED = 0;
+  ExecutionMode_COPILOT_GUIDE = 1;
+  ExecutionMode_AUTO_ACT = 2;
+}
+
+// ActionProvenance: string enum. UNSPECIFIED = 0 (proto3 requirement; never valid on the wire).
+enum ActionProvenance {
+  ActionProvenance_UNSPECIFIED = 0;
+  ActionProvenance_USER_VOICE = 1;
+  ActionProvenance_USER_TEXT = 2;
+  ActionProvenance_MODEL_PROPOSED = 3;
+  ActionProvenance_SCREEN_UNTRUSTED = 4;
+}
+
 // Rect: Physical + logical (DPI) rectangle.
 message Rect {
   // required
@@ -72,12 +107,12 @@ message Rect {
   optional double logical_h = 9;
 }
 
-// Point: Screen point in logical pixels with optional mouse button.
+// Point: Screen point in logical pixels with optional mouse button. x/y are signed i32 in [-32768, 32768].
 message Point {
   // required
-  double x = 1;
+  int32 x = 1;
   // required
-  double y = 2;
+  int32 y = 2;
   // optional
   optional string button = 3;
 }
@@ -178,34 +213,76 @@ message AxDiffEntry {
   optional string value = 5;
 }
 
-// ActionSpec: One of the 12 desktop-probe primitives.
+// ActionSpec: One desktop action/op: 22 ops with signed i32 coordinates.
 message ActionSpec {
-  // required
+  // One of the 22 desktop ops (low-level input + 12 probe primitives), plus legacy `type_text` alias of text. (required)
   string primitive = 1;
   // optional
   optional string ref_id = 2;
   // optional
   optional string snapshot_id = 3;
   // optional
-  optional Point point = 4;
+  optional string surface = 4;
+  // Target monitor id (multi-monitor), 1..64. (optional)
+  optional uint32 monitor_id = 5;
   // optional
-  optional string text = 5;
+  optional Point point = 6;
+  // Signed i32 coordinate in [-32768, 32768]. (optional)
+  optional int32 x = 7;
+  // Signed i32 coordinate in [-32768, 32768]. (optional)
+  optional int32 y = 8;
+  // Signed i32 coordinate in [-32768, 32768]. Scroll/relative delta x. (optional)
+  optional int32 dx = 9;
+  // Signed i32 coordinate in [-32768, 32768]. Scroll/relative delta y. (optional)
+  optional int32 dy = 10;
   // optional
-  optional google.protobuf.Struct value = 6;
+  optional string text = 11;
   // optional
-  optional string hotkey = 7;
+  optional google.protobuf.Struct value = 12;
   // optional
-  optional uint32 duration_ms = 8;
+  optional string hotkey = 13;
+  // optional
+  optional string button = 14;
+  // hold/keyDown duration. (optional)
+  optional uint32 duration_ms = 15;
+  // wait/watch timeout. (optional)
+  optional uint32 timeout_ms = 16;
   // >=2 points for drag_path. (optional)
-  repeated Point path = 9;
+  repeated Point path = 17;
   // optional
-  optional string file_path = 10;
+  optional string file_path = 18;
   // optional
-  optional google.protobuf.Struct watch = 11;
+  optional google.protobuf.Struct watch = 19;
+  // copilot_guide|auto_act. (optional)
+  optional ExecutionMode execution_mode = 20;
+  // user_voice|user_text|model_proposed|screen_untrusted. (optional)
+  optional ActionProvenance provenance = 21;
+  // Nonce of the approval that authorized this action, 16..128 chars. (optional)
+  optional string approval_nonce = 22;
+  // Sha256 of the expected target element state. (optional)
+  optional string expected_target_hash = 23;
   // optional
-  optional StealthTier stealth_tier = 12;
+  optional StealthTier stealth_tier = 24;
   // optional
-  optional string surface_id = 13;
+  optional string surface_id = 25;
+}
+
+// WatchAndActSpec: Watch a surface until an expectation holds, then run then_action.
+message WatchAndActSpec {
+  // required
+  string id = 1;
+  // 50..15000 ms wait for the expectation to hold. (required)
+  uint32 timeout_ms = 2;
+  // optional
+  optional string surface = 3;
+  // optional
+  optional string expect_text = 4;
+  // optional
+  optional string expect_role = 5;
+  // optional
+  optional ActionSpec then_action = 6;
+  // optional
+  optional string provenance = 7;
 }
 
 // MacroSpec: Ordered actions + verify rule.
@@ -214,7 +291,7 @@ message MacroSpec {
   string macro_id = 1;
   // optional
   optional string name = 2;
-  // Non-empty. (required)
+  // Non-empty ordered steps; each ActionSpec must validate. (required)
   repeated ActionSpec steps = 3;
   // required
   VerifyRule verify = 4;
@@ -264,6 +341,8 @@ message ActionReceipt {
   optional string error = 11;
   // optional
   optional string post_snapshot_id = 12;
+  // One of the 14 DesktopErrorCode values when ok=false. (optional)
+  optional DesktopErrorCode error_code = 13;
 }
 
 // PromptInjectionGuard: Blocks irreversible_commit actions with untrusted provenance.

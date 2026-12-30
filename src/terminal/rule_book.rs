@@ -6,7 +6,7 @@ use crate::permissions::{Level, rules};
 
 const TABS: [Level; 3] = [Level::Allow, Level::Deny, Level::Ask];
 
-pub(super) fn local(zh: &'static str, en: &'static str) -> &'static str {
+pub(crate) fn local(zh: &'static str, en: &'static str) -> &'static str {
     match crate::i18n::current() {
         crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw => zh,
         _ => en,
@@ -18,14 +18,14 @@ enum Form {
     Delete(String),
 }
 
-pub(super) enum Next {
+pub(crate) enum Next {
     Stay,
     Back,
     Auto,
     Advanced,
 }
 
-pub(super) struct Book {
+pub(crate) struct Book {
     tab: usize,
     items: Vec<String>,
     form: Option<Form>,
@@ -34,7 +34,7 @@ pub(super) struct Book {
 }
 
 impl Book {
-    pub(super) fn open(root: Option<&Path>) -> Self {
+    pub(crate) fn open(root: Option<&Path>) -> Self {
         let mut book = Self {
             tab: 0,
             items: vec![],
@@ -53,7 +53,7 @@ impl Book {
         });
     }
 
-    pub(super) fn rows(&self, auto: bool) -> Vec<(String, String)> {
+    pub(crate) fn rows(&self, auto: bool) -> Vec<(String, String)> {
         match &self.form {
             Some(Form::Edit { input, .. }) => {
                 return vec![
@@ -104,7 +104,7 @@ impl Book {
         rows
     }
 
-    pub(super) fn hint(&self, scope: Scope, width: usize) -> String {
+    pub(crate) fn hint(&self, scope: Scope, width: usize) -> String {
         if let Some(msg) = &self.message {
             return safe(msg);
         }
@@ -130,7 +130,7 @@ impl Book {
         format!("{} · {} · {keys}", scope.name(), TABS[self.tab].label())
     }
 
-    pub(super) fn insert(&mut self, text: &str) {
+    pub(crate) fn insert(&mut self, text: &str) {
         if let Some(Form::Edit { input, .. }) = &mut self.form {
             if text.chars().any(char::is_control) || input.text.len() + text.len() > 8192 {
                 self.message = Some(local("仅支持单行规则", "Single-line rules only").into());
@@ -174,7 +174,7 @@ impl Book {
         Ok(())
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, selected: &mut usize, root: Option<&Path>) -> Next {
+    pub(crate) fn key(&mut self, key: KeyEvent, selected: &mut usize, root: Option<&Path>) -> Next {
         use KeyCode::*;
         self.message = None;
         if key.modifiers.contains(KeyModifiers::CONTROL)
