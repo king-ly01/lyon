@@ -5877,18 +5877,10 @@ async fn web_fetch_needs_approval_and_remember_session_grants() {
         let request = fixture.request().await;
         assert!(!advertised(&request));
         request.answer(call("web_fetch", url.clone()));
-        // Withheld this turn: a correctable error naming the tool, never a dead turn.
-        let follow_up = fixture.request().await;
-        let content = follow_up.body["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(
-            content.contains("`web_fetch`") && content.contains("not advertised"),
-            "{content}"
+        assert_eq!(
+            task.await.unwrap().unwrap_err().to_string(),
+            "model requested an unadvertised tool"
         );
-        follow_up.answer(answer("no fetch"));
-        task.await.unwrap().unwrap();
     }
     // `--allow-web` without approvals: the fetch runs unchecked.
     let allowed = Engine::new(
@@ -6207,18 +6199,10 @@ async fn denied_classes_are_not_advertised_and_never_ask() {
         assert!(names.contains(&present), "{present} stays at its level");
     }
     request.answer(call("write_file", json!({"path":"bad","content":"bad"})));
-    // A denied class is withheld, not fatal: refused by name, the turn goes on.
-    let follow_up = fixture.request().await;
-    let refused = follow_up.body["messages"].as_array().unwrap().last().unwrap()["content"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        refused.contains("`write_file`") && refused.contains("not advertised"),
-        "{refused}"
+    assert_eq!(
+        task.await.unwrap().unwrap_err().to_string(),
+        "model requested an unadvertised tool"
     );
-    follow_up.answer(answer("done"));
-    task.await.unwrap().unwrap();
     assert!(!fixture.root.join("bad").exists());
     assert!(!engine.authorize(&id, "write_file", "{}").await);
     assert!(!engine.authorize(&id, "mcp__fixture__echo", "{}").await);
@@ -6493,20 +6477,14 @@ async fn ask_question_is_advertised_only_with_a_live_display_and_awaits_the_repl
     let last_content = |request: &Request| {
         request.body["messages"].as_array().unwrap().last().unwrap()["content"].clone()
     };
-    // No display to ask on, like `-p`: the tool is not advertised and the call is refused
-    // by name, so the model goes on unanswered instead of losing the turn.
+    let unadvertised = "model requested an unadvertised tool";
+
+    // No display to ask on, like `-p`: the tool is not advertised and the call fails the turn.
     let task = start(&fixture.engine(1, true), &id, "which");
     let request = fixture.request().await;
     assert!(!advertised(&request));
     request.answer(ask("Which?", json!(["A", "B"])));
-    let follow_up = fixture.request().await;
-    let refused = last_content(&follow_up).as_str().unwrap().to_owned();
-    assert!(
-        refused.contains("`ask_question`") && refused.contains("not advertised"),
-        "{refused}"
-    );
-    follow_up.answer(answer("no display, proceeding"));
-    task.await.unwrap().unwrap();
+    assert_eq!(task.await.unwrap().unwrap_err().to_string(), unadvertised);
 
     // With a display: the question arrives trimmed and on one line, as the model wrote
     // it — a commit id in an option stays readable, so the user can pick it and the model
@@ -6660,14 +6638,7 @@ async fn ask_question_is_advertised_only_with_a_live_display_and_awaits_the_repl
     let request = fixture.request().await;
     assert!(!advertised(&request), "a side question has no display");
     request.answer(ask("Which?", json!(["A", "B"])));
-    let follow_up = fixture.request().await;
-    let refused = last_content(&follow_up).as_str().unwrap().to_owned();
-    assert!(
-        refused.contains("`ask_question`") && refused.contains("not advertised"),
-        "{refused}"
-    );
-    follow_up.answer(answer("proceeding"));
-    task.await.unwrap().unwrap();
+    assert_eq!(task.await.unwrap().unwrap_err().to_string(), unadvertised);
     let task = start(&engine.planning(), &id, "which");
     let request = fixture.request().await;
     assert!(advertised(&request), "plan mode may ask");
@@ -6904,20 +6875,10 @@ async fn planning_rejects_writes_and_shell_even_with_full_permissions() {
                 .any(|def| def["function"]["name"] == tool)
         );
         req.answer(call(tool, args));
-        // Withheld in plan mode, not fatal: refused by name and the turn goes on.
-        let follow_up = fixture.request().await;
-        let refused = follow_up.body["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(
-            refused.contains(&format!("`{tool}`")) && refused.contains("not advertised"),
-            "{tool}: {refused}"
-        );
-        follow_up.answer(answer("noted"));
-        job.await.unwrap().unwrap();
+        assert!(job.await.unwrap().is_err());
     }
     assert!(!fixture.root.join("bad").exists());
+    assert!(fixture.store.load(&id).await.unwrap().is_empty());
     assert!(!fixture.store.recall("").await.unwrap().contains("bad"));
 }
 
@@ -7306,27 +7267,18 @@ async fn delegate_single_permit_has_no_deadlock_and_rejects_recursive_tools() {
         .request()
         .await
         .answer(call("delegate", json!({"tasks":["forbidden"]})));
-    let mut refused = false;
     loop {
         let next = fixture.request().await;
-        let messages = next.body["messages"].as_array().unwrap().clone();
-        if messages[0]["role"] == "system" {
-            // A child's follow-up after the forbidden call: refused by name, its run goes on.
-            if messages.len() > 3 {
-                let content = messages[3]["content"].as_str().unwrap().to_owned();
-                assert!(
-                    content.contains("delegate") && (content.contains("tool error") || content.contains("not advertised")),
-                    "{content}"
-                );
-                refused = true;
-            }
+        if next.body["messages"][0]["role"] == "system" {
             next.answer(answer("other"));
             continue;
         }
-        // The parent's follow-up carries both children's answers: the recursive call never ran.
-        let content = messages[2]["content"].as_str().unwrap().to_owned();
-        assert!(content.contains("other"), "{content}");
-        assert!(refused, "the recursive call was refused by name");
+        assert!(
+            next.body["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("unadvertised")
+        );
         next.answer(answer("recovered"));
         break;
     }

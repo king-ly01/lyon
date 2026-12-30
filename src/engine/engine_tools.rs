@@ -224,6 +224,10 @@ impl Engine {
         let force_router = std::env::var("LYON_TOOL_ROUTER")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        // What policy offers before the router narrows the list: a built-in the router
+        // dropped is still an allowed tool the model cannot reach this turn, while one
+        // withheld here (plan mode, a denied class, a detached run) fails the turn as before.
+        let offered = definitions.clone();
         if force_router || definitions.len() > 15 {
             let has_delegation = self.agents > 0
                 && definitions.iter().any(|d| {
@@ -1152,9 +1156,7 @@ impl Engine {
                     Some(format!("tool error: {reason}; not executed. Retry with a unique ID."))
                 } else if let Some(diag) = crate::model::rejection_diag(args) {
                     Some(format!("{diag} Retry with one valid JSON object."))
-                } else if !tool_advertised(name, &definitions)
-                    || (name == "manage_task" && (!shell || plan) && !Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)))
-                {
+                } else if !tool_advertised(name, &definitions) || withheld_action(name, args, shell, plan) {
                     // A `require_escalated` request that reached the tool although the tool
                     // is not advertised here (plan mode, detached run, delegated run) gets
                     // the explicit escalation refusal, so the model stops asking for
@@ -1183,11 +1185,17 @@ impl Engine {
                         .to_owned()),
                         Escalation::Malformed(reason) => Some(format!("tool error: {reason}; not executed.")),
                         Escalation::None => {
-                    // A built-in withheld this turn (plan mode, a detached run, a denied
-                    // class or a router-narrowed list) is corrected like a typo: nothing
-                    // runs, the model sees what is offered, and the turn goes on.
-                    let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
-                    Some(format!("tool error: tool `{name}` is not advertised in this turn; not executed. Available tools: {}", available.join(", ")))
+                            // Only the router's narrowing leaves an allowed tool out of this turn's
+                            // list: that call is corrected like a typo, nothing runs, the model sees
+                            // what is offered, and the turn goes on. A tool policy withheld fails
+                            // the turn as before: no answer can make it eligible.
+                            if (withheld_action(name, args, shell, plan) || !tool_advertised(name, &offered))
+                                && policy_withheld_builtin(name)
+                            {
+                                return Err("model requested an unadvertised tool".into());
+                            }
+                            let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
+                            Some(format!("tool error: tool `{name}` is not advertised in this turn; not executed. Available tools: {}", available.join(", ")))
                         }
                     }
                 } else {
@@ -1438,6 +1446,26 @@ pub(crate) fn routing_intent(messages: &[Value], has_delegation: bool) -> String
     } else {
         base
     }
+}
+
+/// `manage_task` is advertised with fewer actions than its schema in plan mode and without
+/// a shell; an action outside them is withheld although the name is listed.
+fn withheld_action(name: &str, args: &str, shell: bool, plan: bool) -> bool {
+    name == "manage_task"
+        && (!shell || plan)
+        && !Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a))
+}
+
+/// A built-in the model knows that only policy can leave out of a turn's list (plan mode,
+/// a denied class, a detached or delegated run). Unlike the router's narrowing, no answer
+/// makes it eligible, so its call fails the turn instead of inviting the model to shop on.
+fn policy_withheld_builtin(name: &str) -> bool {
+    READ_TOOLS.contains(&name)
+        || WRITE_TOOLS.contains(&name)
+        || name.starts_with("mcp__")
+        || matches!(name, "shell" | "background_run" | "manage_task" | "remember" | "recall_memory"
+            | "web_fetch" | "web_search" | "browser" | "ask_question" | "delegate" | "swarm"
+            | "screenshot" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_reflex")
 }
 
 /// Advertised names and the canonical spellings that normalize onto them: the model sees
