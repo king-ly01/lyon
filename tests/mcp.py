@@ -278,8 +278,11 @@ def check(binary, port):
         assert echo['function']['parameters']['properties']['text']['type'] == 'string'
         replies = [m['content'] for m in requests[-1]['messages'] if m['role'] == 'tool']
         assert replies.pop(0).startswith("Loaded 15 tools from MCP server"), replies
-        assert replies[:6] == ['ECHO:hello', 'FAKE_PIDFILE,MCP_TOKEN,PATH', '<unset>', '<unset>',
-                               '[redacted]', 'MCP tool error: File not found'], replies
+        # HOME/LANG/PATH survive env_clear for the server, its configured env is added, and
+        # every other host variable, SECRET_PARENT included, is gone.
+        assert replies[0] == 'ECHO:hello', replies
+        assert set(replies[1].split(',')) == {'HOME', 'LANG', 'PATH', 'FAKE_PIDFILE', 'MCP_TOKEN'}, replies
+        assert replies[2:6] == [directory, '<unset>', '[redacted]', 'MCP tool error: File not found'], replies
         assert replies[6] == '[image: image/png]\ncaption' and replies[8] == 'pong', replies
         images = [part['image_url']['url'] for req in requests for msg in req['messages']
                   if isinstance(msg['content'], list) for part in msg['content'] if part['type'] == 'image_url']
