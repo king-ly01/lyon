@@ -1030,9 +1030,7 @@ fn homebrew_bash() -> Option<(&'static str, u8)> {
     for path in ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"] {
         let Ok(output) = std::process::Command::new(path).arg("--version").output() else { continue };
         let text = String::from_utf8_lossy(&output.stdout);
-        let Some(rest) = text.split("version ").nth(1) else { continue };
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(major) = digits.parse::<u8>()
+        if let Some(major) = bash_major(&text)
             && output.status.success()
             && major >= 4
         {
@@ -1040,6 +1038,28 @@ fn homebrew_bash() -> Option<(&'static str, u8)> {
         }
     }
     None
+}
+
+/// The major version in `bash --version` output, `None` when it does not name one.
+#[cfg(any(target_os = "macos", test))]
+fn bash_major(version_output: &str) -> Option<u8> {
+    let rest = version_output.split("version ").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Homebrew goes ahead of the system `PATH` on Apple Silicon, so `bash` 5, `python3`
+/// and `node` there win over the Apple binaries.
+#[cfg(unix)]
+const HOMEBREW_PATH_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/opt/homebrew/sbin"];
+
+#[cfg(unix)]
+fn homebrew_path_dirs() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        HOMEBREW_PATH_DIRS.iter().map(PathBuf::from).filter(|dir| dir.is_dir()).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The prompt's platform line, from the shell that really runs the commands.
@@ -1210,12 +1230,13 @@ pub fn own_group(command: &mut tokio::process::Command) {
     }
 }
 
-/// System directories appended to a child's `PATH` when they exist.
+/// System directories appended to a child's `PATH` when they exist, Homebrew first.
 #[cfg(unix)]
-const SYSTEM_PATH_DIRS: [&str; 6] = [
+const SYSTEM_PATH_DIRS: [&str; 7] = [
     "/usr/local/bin",
     "/usr/local/go/bin",
     "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
     "/home/linuxbrew/.linuxbrew/bin",
     "/usr/bin",
     "/bin",
@@ -1393,12 +1414,23 @@ fn has_node(dir: &Path) -> bool {
 /// no entry has `node`, the directory of the newest one under `~/.vscode-server`.
 #[cfg(unix)]
 fn extended_path(existing: Option<&OsStr>, home: Option<&Path>) -> OsString {
+    let parts = path_parts(existing, home, homebrew_path_dirs());
+    std::env::join_paths(parts).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
+}
+
+/// The `PATH` entries: `preferred` directories first, then the ones `existing` has in
+/// their order, then the home and system directories, each once.
+#[cfg(unix)]
+fn path_parts(existing: Option<&OsStr>, home: Option<&Path>, preferred: Vec<PathBuf>) -> Vec<PathBuf> {
     fn push_once(parts: &mut Vec<PathBuf>, dir: PathBuf) {
         if !dir.as_os_str().is_empty() && !parts.contains(&dir) {
             parts.push(dir);
         }
     }
     let mut parts: Vec<PathBuf> = Vec::new();
+    for dir in preferred {
+        push_once(&mut parts, dir);
+    }
     if let Some(existing) = existing {
         for dir in std::env::split_paths(existing) {
             push_once(&mut parts, dir);
@@ -1427,7 +1459,7 @@ fn extended_path(existing: Option<&OsStr>, home: Option<&Path>) -> OsString {
         parts.push(PathBuf::from("/usr/bin"));
         parts.push(PathBuf::from("/bin"));
     }
-    std::env::join_paths(parts).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
+    parts
 }
 
 /// Whether a new file can be created in `dir`, tried by creating and removing one.

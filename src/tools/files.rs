@@ -1064,12 +1064,7 @@ pub(crate) fn decode_shell_bytes_cut(bytes: &[u8], cut_end: bool) -> String {
 pub(crate) fn decode_cut_shell_bytes(bytes: &[u8], cut: Cut) -> String {
     #[cfg(windows)]
     {
-        decode_shell_bytes_with(
-            bytes,
-            active_windows_code_page(),
-            decode_windows_code_page,
-            cut,
-        )
+        decode_windows_shell_output(bytes, active_windows_code_page(), decode_windows_code_page, cut)
     }
     #[cfg(not(windows))]
     {
@@ -1149,9 +1144,52 @@ where
 pub(crate) fn active_windows_code_page() -> u32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetACP() -> u32;
+        fn GetOEMCP() -> u32;
     }
-    unsafe { GetACP() }
+    // Console programs such as cmd.exe write in the OEM code page, not the ANSI one.
+    unsafe { GetOEMCP() }
+}
+
+/// UTF-16LE text of `bytes` when they carry its BOM, or the NUL bytes that ASCII text
+/// has in that encoding (`reg query`, `wsl`, PowerShell redirects).
+#[cfg(any(windows, test))]
+pub(crate) fn utf16le_shell_text(bytes: &[u8]) -> Option<String> {
+    let body = bytes.strip_prefix(&[0xFF, 0xFE][..]).unwrap_or(bytes);
+    let nul_bytes = body.contains(&0);
+    let odd_nul = body.iter().skip(1).step_by(2).all(|byte| *byte == 0);
+    if !body.is_empty() && !(nul_bytes && odd_nul) {
+        return None;
+    }
+    let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Windows shell output: UTF-16LE when the bytes say so, else the whole buffer when it
+/// is UTF-8, else line by line, so one OEM line leaves the UTF-8 lines intact and an
+/// OEM line is converted with the OEM code page (`GetOEMCP`), lossy when it cannot be.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_windows_shell_output<F>(bytes: &[u8], code_page: u32, mut convert: F, cut: Cut) -> String
+where
+    F: FnMut(u32, bool, &[u8]) -> Option<String>,
+{
+    if let Some(text) = utf16le_shell_text(bytes) {
+        return text;
+    }
+    let bytes = without_split_head(bytes, cut);
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    let last = lines.len().saturating_sub(1);
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        let end = cut.end && index == last;
+        let line = if matches!(code_page, CP_UTF8 | CP_GBK) { without_split_gbk_tail(line, Cut { start: false, end }) } else { line };
+        let decoded = std::str::from_utf8(line)
+            .ok()
+            .map(|s| s.to_owned())
+            .or_else(|| convert(code_page, false, line))
+            .unwrap_or_else(|| String::from_utf8_lossy(line).into_owned());
+        text.push_str(&decoded);
+    }
+    text
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1251,5 +1289,44 @@ pub(crate) fn normalize_call_path(root: &Path, args: &mut Value) {
     };
     if let Some(map) = args.as_object_mut() {
         map.insert("path".to_owned(), json!(path));
+    }
+}
+
+#[cfg(test)]
+mod oem_decode_tests {
+    use super::*;
+
+    /// Stands in for `MultiByteToWideChar`: the line keeps its `\n`, which every
+    /// code page accepts, and only the known sequences convert.
+    fn oem(code_page: u32, _: bool, bytes: &[u8]) -> Option<String> {
+        let (text, newline) = match bytes.strip_suffix(b"\n") {
+            Some(text) => (text, "\n"),
+            None => (bytes, ""),
+        };
+        let text = match (code_page, text) {
+            (936, b"\xd6\xd0\xce\xc4") => "中文",
+            (936, b"a\xd6\xd0") => "a中",
+            (437, b"\x82\xa0") => "é",
+            _ => return None,
+        };
+        Some(format!("{text}{newline}"))
+    }
+
+    #[test]
+    fn oem_decode() {
+        let plain = |bytes: &[u8]| decode_windows_shell_output(bytes, 437, unavailable_code_page, Cut::default());
+        assert_eq!(plain(b"\xFF\xFEh\x00i\x00\r\x00\n\x00"), "hi\r\n");
+        assert_eq!(plain(b"d\x00i\x00r\x00 \x00\r\x00\n\x00"), "dir \r\n");
+        assert_eq!(plain(b"plain utf8 \xe4\xb8\xad\r\n"), "plain utf8 中\r\n");
+        assert_eq!(plain(b"ascii\n"), "ascii\n");
+        assert_eq!(plain(b"\xff\xfe"), "");
+        let mixed = decode_windows_shell_output(b"ok\n\xd6\xd0\xce\xc4\n\xe4\xb8\xad\n", 936, oem, Cut::default());
+        assert_eq!(mixed, "ok\n中文\n中\n");
+        let oem_line = decode_windows_shell_output(b"dir\n\x82\xa0\n", 437, oem, Cut::default());
+        assert_eq!(oem_line, "dir\né\n");
+        let cut = decode_windows_shell_output(b"a\xd6\xd0\xce", 936, oem, Cut { start: false, end: true });
+        assert_eq!(cut, "a中");
+        let broken = decode_windows_shell_output(b"x\xff\n", 437, unavailable_code_page, Cut::default());
+        assert_eq!(broken, "x\u{FFFD}\n");
     }
 }

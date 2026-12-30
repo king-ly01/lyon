@@ -49,13 +49,14 @@ pub(crate) const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const HEAVY_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Whether `command` belongs to a class that routinely runs longer than the short
-/// default. Judged on the program name and its subcommand of every `;`/`&&`/`||`/`|`
-/// segment, so `cargo build && ./out` is heavy and `ls && cargo build` is too: the
+/// default. Judged on the program name and its subcommand of every `;`/`&&`/`&`/`||`/`|`
+/// segment, so `cargo build && ./out`, `lint & cargo build` and `ls && cargo build` are
+/// heavy: the
 /// slowest segment decides, and a heavy step anywhere in a pipeline needs the room.
 pub(crate) fn heavy_shell_command(command: &str) -> bool {
     let segments: Vec<&str> = command.split([';', '\n']).collect();
     segments.iter().any(|segment| {
-        segment.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split('|')).any(|piece| {
+        segment.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split('&')).flat_map(|s| s.split('|')).any(|piece| {
             // `NAME=value cmd` and `env cmd` are wrappers around the program.
             let words: Vec<&str> = piece.split_whitespace().filter(|w| !w.contains('=') || w.starts_with('-')).collect();
             let words: Vec<&str> = match words.first() {
@@ -77,6 +78,8 @@ pub(crate) fn heavy_shell_command(command: &str) -> bool {
                 "pytest" | "py.test" | "vitest" | "jest" | "playwright" | "cypress" | "mocha" | "nyc" | "tox" | "nox" => true,
                 "python" | "python3" | "py" => matches!(sub.as_str(), "m") && words.get(2).is_some_and(|m| matches!(*m, "pytest" | "tox" | "build" | "pip" | "numpy" | "cython")),
                 "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" => !matches!(sub.as_str(), "ls" | "list" | "view" | "v" | "info" | "root" | "prefix" | "version"),
+                "msbuild" | "xbuild" | "devenv" | "vstest.console" | "nuget" => true,
+                "dotnet" => !matches!(sub.as_str(), "" | "version" | "info" | "help" | "h"),
                 _ => false,
             }
         })
@@ -334,3 +337,18 @@ pub(crate) const DESKTOP_DENIED: &str = "desktop action not executed: denied by 
 
 /// The host dismissed (cancelled) the prompt without deciding.
 pub(crate) const DESKTOP_CANCELLED: &str = "desktop action not executed: the approval prompt was cancelled; do not retry unless the host asks for it";
+
+#[cfg(test)]
+mod heavy_command_tests {
+    use super::heavy_shell_command as heavy;
+
+    #[test]
+    fn heavy_command_single_ampersand_and_windows_toolchains() {
+        for command in ["cargo build", "ls & cargo build", "lint & cargo test & echo done", "cargo build 2>&1", "msbuild App.sln", "dotnet build", "dotnet test"] {
+            assert!(heavy(command), "{command}");
+        }
+        for command in ["ls", "echo hi & echo there", "dotnet --version", "dotnet --info", "npm ls", "cargo version"] {
+            assert!(!heavy(command), "{command}");
+        }
+    }
+}

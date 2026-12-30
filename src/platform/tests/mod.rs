@@ -788,3 +788,19 @@ fn cloud_reparse_classifier_accepts_only_documented_cloud_tags() {
     assert!(expected_directory(false, false));
     assert!(expected_directory(false, true));
 }
+
+#[test]
+fn homebrew() {
+    assert_eq!(bash_major("bash version 5.2.15(1)-release\nCopyright"), Some(5));
+    assert_eq!(bash_major("GNU bash, version 3.2.57(1)-release (x86_64-apple-darwin23)"), Some(3));
+    assert_eq!(bash_major("bash: no version here"), None);
+    assert_eq!(HOMEBREW_PATH_DIRS, ["/opt/homebrew/bin", "/opt/homebrew/sbin"]);
+    let preferred: Vec<PathBuf> = HOMEBREW_PATH_DIRS.iter().map(PathBuf::from).collect();
+    let parts = path_parts(Some(OsStr::new("/usr/bin:/bin")), None, preferred.clone());
+    let ahead: Vec<&Path> = parts.iter().take(4).map(PathBuf::as_path).collect();
+    assert_eq!(ahead, [Path::new("/opt/homebrew/bin"), Path::new("/opt/homebrew/sbin"), Path::new("/usr/bin"), Path::new("/bin")]);
+    let once = path_parts(Some(OsStr::new("/opt/homebrew/bin:/tools/bin")), None, preferred);
+    assert_eq!(once[2], PathBuf::from("/tools/bin"));
+    assert_eq!(once.iter().filter(|dir| dir.as_path() == Path::new("/opt/homebrew/bin")).count(), 1, "each directory once");
+    assert!(SYSTEM_PATH_DIRS.contains(&"/opt/homebrew/sbin") && !SYSTEM_PATH_DIRS.contains(&"/usr/sbin"));
+}

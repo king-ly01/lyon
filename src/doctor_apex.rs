@@ -102,14 +102,7 @@ pub(crate) fn inspect(config_dir: &Path, apex: bool, probe: &Probe) -> Report {
 
 fn sandbox_check() -> Check {
     let report = CapabilityReport::collect();
-    let (grade, detail) = match report.profile {
-        Some(_) if report.available => (Grade::Pass, report.reason.clone()),
-        Some(profile) => (
-            Grade::Warn,
-            format!("{} profile ready, host backend missing: {}", profile_label(profile), report.reason),
-        ),
-        None => (Grade::Fail, report.reason.clone()),
-    };
+    let (grade, detail) = sandbox_grade(report.profile, report.available, &report.reason, runtime_backend());
     let wsl_boundary = report.wsl.as_ref().map(|info| {
         let boundary = lyon_sandbox::WslPathBoundary::new(info.clone()).allow_drive('c');
         json!({
@@ -136,6 +129,7 @@ fn sandbox_check() -> Check {
             "os": report.os,
             "profile": report.profile.map(profile_label),
             "available": report.available,
+            "runtime_backend": runtime_backend(),
             "reason": report.reason,
             "tools": report.tools.iter().map(|(name, ok)| json!({"name": name, "present": ok})).collect::<Vec<_>>(),
             "wsl_path_boundary": wsl_boundary,
@@ -143,6 +137,50 @@ fn sandbox_check() -> Check {
             "linux_landlock": cfg!(target_os = "linux") && lyon_sandbox::capability::landlock_lsm_present(),
         }),
     }
+}
+
+/// The backend the shell really uses for `workspace-write` here; the crate profile is
+/// only a claim until this agrees with it.
+fn runtime_backend() -> &'static str {
+    crate::sandbox::SandboxPolicy::WorkspaceWrite.backend()
+}
+
+/// A profile passes only when the host backend the shell uses agrees; otherwise the
+/// check says what runs instead of claiming the default works.
+fn sandbox_grade(
+    profile: Option<SandboxProfile>,
+    available: bool,
+    reason: &str,
+    runtime_backend: &str,
+) -> (Grade, String) {
+    const FALLBACK: &str = "; use --sandbox dev-restricted (environment only, no isolation) or --sandbox off";
+    match (profile, available) {
+        (Some(_), true) if runtime_backend == "unavailable" => (
+            Grade::Warn,
+            format!("profile reported ready but the runtime backend for workspace-write is unavailable on this host{FALLBACK}"),
+        ),
+        (Some(_), true) if runtime_backend == "seatbelt" && !reason.contains("Seatbelt") && !reason.contains("seatbelt") => {
+            (Grade::Pass, format!("{reason}; Seatbelt also refuses TIOCSTI, job-creation, appleevent-send and credential files"))
+        }
+        (Some(_), true) => (Grade::Pass, reason.to_owned()),
+        (Some(profile), false) => (
+            Grade::Warn,
+            format!("{} profile ready, host backend missing: {reason}{FALLBACK}", profile_label(profile)),
+        ),
+        (None, _) => (Grade::Fail, reason.to_owned()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_apex_sandbox_probe_is_honest() {
+    let windows = sandbox_grade(Some(SandboxProfile::WindowsAppContainer), true, "appcontainer ready", "unavailable");
+    assert!(matches!(windows.0, Grade::Warn) && windows.1.contains("dev-restricted"), "{:?}", windows.0);
+    let linux = sandbox_grade(Some(SandboxProfile::LinuxLandlockSeccomp), true, "landlock ABI 3", "landlock");
+    assert!(matches!(linux.0, Grade::Pass) && linux.1 == "landlock ABI 3");
+    let missing = sandbox_grade(Some(SandboxProfile::MacOsSeatbelt), false, "no sandbox-exec", "unavailable");
+    assert!(matches!(missing.0, Grade::Warn) && missing.1.contains("macos-seatbelt"));
+    assert!(matches!(sandbox_grade(None, false, "none", "unavailable").0, Grade::Fail));
 }
 
 fn profile_label(profile: SandboxProfile) -> &'static str {

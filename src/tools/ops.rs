@@ -1297,11 +1297,10 @@ impl Tools {
         )?;
         cmd.env_clear();
         if custom.is_none() && !private_tmp && (self.sandbox == SandboxPolicy::WorkspaceWrite
-            || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
+            || (matches!(self.sandbox, SandboxPolicy::Off | SandboxPolicy::DevRestricted) && !SessionTmp::system_takes_files())) {
             self.session_tmp.get_or_init(|| {
                 SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
-                    let unique = format!("p{}-{}", std::process::id(), platform::serial());
-                    SessionTmp::create(&self.root_path, &unique)
+                    SessionTmp::create(&self.root_path, &format!("p{}-{}", std::process::id(), platform::serial()))
                 }).ok()
             }).as_ref().ok_or("cannot create a private workspace temporary directory")?;
         }
@@ -1340,12 +1339,14 @@ impl Tools {
         if private_tmp {
             // Default to the namespace /tmp; an explicit profile setting stays.
             for key in ["TMPDIR", "TEMP", "TMP"] {
-                if !configured.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
-                    cmd.env(key, "/tmp");
-                }
+                if !configured.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) { cmd.env(key, "/tmp"); }
             }
         } else if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
             for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
+        }
+        // Ruling 2: a sandboxed shell's build caches live in the session temp directory.
+        if let Some(tmp) = self.session_tmp().filter(|_| self.sandbox != SandboxPolicy::Off && custom.is_none()) {
+            for (name, value) in platform::session_cache_env(&tmp) { cmd.env(name, value); }
         }
         Ok(cmd)
     }

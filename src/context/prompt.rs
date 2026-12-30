@@ -238,9 +238,31 @@ fn os_line() -> String {
     platform::os_shell_line(std::env::consts::OS, platform::shell())
 }
 
-/// The guide as the system prompt carries it: the constant text plus the platform line.
+/// What a Seatbelt sandbox refuses on macOS that a model would otherwise retry: a launchd
+/// bootstrap and `ps` across processes. One attempt, then a plain local process.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SANDBOX_LINE: &str = "macOS Seatbelt 沙箱开启时（workspace-write/read-only）：`launchctl bootstrap` 与跨进程 `ps` 被 Seatbelt 拒绝（`Bootstrap failed: 5` / `Operation not permitted`），不要重试循环；改用非 launchd 的本地进程直接启动。\n";
+
+/// The guide as the system prompt carries it: the constant text, the platform line and,
+/// where Seatbelt really runs, the line about what it refuses.
 fn workspace_guide() -> String {
-    format!("{WORKSPACE_GUIDE}{}", os_line())
+    let guide = format!("{WORKSPACE_GUIDE}{}", os_line());
+    #[cfg(target_os = "macos")]
+    if crate::sandbox::SandboxPolicy::WorkspaceWrite.backend() == "seatbelt" {
+        return format!("{guide}{MACOS_SANDBOX_LINE}");
+    }
+    guide
+}
+
+#[cfg(test)]
+#[test]
+fn macos_sandbox_prompt_launchctl() {
+    for needle in ["launchctl bootstrap", "Bootstrap failed: 5", "Operation not permitted", "ps", "不要重试"] {
+        assert!(MACOS_SANDBOX_LINE.contains(needle), "{needle}");
+    }
+    let seatbelt = cfg!(target_os = "macos") && crate::sandbox::SandboxPolicy::WorkspaceWrite.backend() == "seatbelt";
+    assert_eq!(workspace_guide().contains("launchctl"), seatbelt);
+    assert!(!MACOS_SANDBOX_LINE.contains("pipefail"));
 }
 
 /// One line naming the top-level entries of the workspace root in sorted order,

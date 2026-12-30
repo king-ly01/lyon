@@ -3414,6 +3414,14 @@ async fn workspace_write_uses_private_tmp_and_leaves_no_residue() {
 }
 
 #[tokio::test]
+async fn shell_keeps_sigpipe_exit_code_141() {
+    let root = Root::new();
+    let tools = root.tools(false, true);
+    let result: Value = serde_json::from_str(&call(&tools, "shell", json!({"command":"yes | head -1"})).await.unwrap()).unwrap();
+    assert_eq!(result["status"], 141, "a SIGPIPE'd step reports 141, never swallowed: {result}");
+}
+
+#[tokio::test]
 async fn shell_has_clean_environment_and_correct_cwd() {
     let root = Root::new();
     let tools = root.tools(false, true);
@@ -3434,6 +3442,7 @@ async fn shell_has_clean_environment_and_correct_cwd() {
             matches!(
                 name,
                 "PATH" | "PWD" | "SHLVL" | "_" | "HOME" | "USER" | "LANG" | "TMPDIR" | "TEMP" | "TMP" | "PLAYWRIGHT_BROWSERS_PATH" | "LYON_PSTACK_CHILD"
+                    | "GOCACHE" | "CARGO_TARGET_DIR" | "NPM_CONFIG_CACHE" | "PIP_CACHE_DIR"
             ),
             "unexpected inherited variable: {name}"
         );
