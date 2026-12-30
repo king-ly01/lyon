@@ -630,7 +630,7 @@ pub(crate) fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<(
             ],
         ),
         "list_dir" | "view_image" => (&["path"], &[]),
-        "find_files" => (&["pattern"], &[]),
+        "find_files" => (&["pattern"], &[("path", Kind::Text)]),
         "grep_search" => (
             &["query"],
             &[
@@ -669,7 +669,7 @@ pub(crate) fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<(
         "desktop_observe" => (&[], &[("include_image", Kind::Flag)]),
         "desktop_act" => (&["action"], &[("target", Kind::Text)]),
         "desktop_reflex" => (&["command"], &[]),
-        "apply_patch" => (&["patch"], &[]),
+        "apply_patch" => (&[], &[("patch", Kind::Text), ("input", Kind::Text)]),
         "load_skill" => (&["name"], &[]),
         "code_definition" | "code_hover" => (
             &["path"],
@@ -1187,4 +1187,69 @@ pub(crate) fn valid_gbk(bytes: &[u8]) -> bool {
         index += 2;
     }
     true
+}
+
+/// The patch text of `apply_patch`: `input` is the alias some models use for `patch`.
+pub(crate) fn patch_argument(args: &Value) -> crate::Result<&str> {
+    if let (Some(patch), Some(input)) = (args["patch"].as_str(), args["input"].as_str())
+        && patch.trim() != input.trim()
+        && !patch.trim().is_empty()
+        && !input.trim().is_empty()
+    {
+        return Err("apply_patch: give either patch or input, not both".into());
+    }
+    [args["patch"].as_str(), args["input"].as_str()]
+        .into_iter()
+        .flatten()
+        .find(|text| !text.trim().is_empty())
+        .ok_or_else(|| "apply_patch: patch must be a string".into())
+}
+
+/// The directory `find_files` lists under, as the `@alias/`-free prefix of every path it
+/// reports. `None` when no `path` was given.
+pub(crate) fn find_scope(path: Option<&str>) -> crate::Result<Option<String>> {
+    match path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(root) => Ok(Some(format!("{}/", Tools::parts(root)?.join("/")))),
+        None => Ok(None),
+    }
+}
+
+/// One spelling per path: a `\\?\` prefix is dropped, a path under the workspace root
+/// becomes root-relative and `@alias\rest` uses the separator of `@alias/rest`.
+/// `None` when the path needs no rewrite.
+pub(crate) fn normalize_path_argument(root: &Path, path: &str) -> Option<String> {
+    let stripped = strip_verbatim(path);
+    let mut next = stripped.as_ref().to_owned();
+    if let Some(rest) = next.strip_prefix('@') {
+        if rest.contains('\\') {
+            next = format!("@{}", rest.replace('\\', "/"));
+        }
+    } else if let Ok(rest) = Path::new(next.as_str()).strip_prefix(root) {
+        let relative = rest.to_string_lossy().replace('\\', "/");
+        if !relative.is_empty() {
+            next = relative;
+        }
+    }
+    (next != path).then_some(next)
+}
+
+fn strip_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return Cow::Owned(rest.to_owned());
+    }
+    Cow::Borrowed(path)
+}
+
+/// Rewrites the `path` argument of a tool call in place, before validation and dispatch.
+pub(crate) fn normalize_call_path(root: &Path, args: &mut Value) {
+    let Some(path) = args["path"].as_str().and_then(|path| normalize_path_argument(root, path)) else {
+        return;
+    };
+    if let Some(map) = args.as_object_mut() {
+        map.insert("path".to_owned(), json!(path));
+    }
 }

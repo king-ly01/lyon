@@ -2196,3 +2196,45 @@ async fn fs_p2_g3_c03_2_chat_stream_requests_include_usage() {
         assert_eq!((usage.prompt, usage.completion), (7, 3), "{api:?}");
     }
 }
+
+#[test]
+fn unique_rejected_id_rb5() {
+    let example = |id: &str| {
+        let mut message = serde_json::json!({"role":"assistant","tool_calls":[
+            {"id":id,"type":"function","function":{"name":"shell","arguments":"{broken"}}
+        ]});
+        crate::model::validate_chat_reply(&mut message, None).unwrap();
+        message
+    };
+    let ids: Vec<String> = (0..3)
+        .map(|_| example("")["tool_calls"][0]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ids.iter().all(|id| id.starts_with("lyon_rejected_")), "{ids:?}");
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+    assert_eq!(example("call_provider_1")["tool_calls"][0]["id"], "call_provider_1");
+}
+
+#[test]
+fn redacted_strict_json_diag() {
+    let mut message = serde_json::json!({"role":"assistant","tool_calls":[{
+        "id":"c1","type":"function","function":{"name":"shell","arguments":
+            "{\"command\": \"curl -H 'Authorization: Bearer sk-live-123456' --password hunter2"}
+    }]});
+    crate::model::validate_chat_reply(&mut message, None).unwrap();
+    let call = &message["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "shell");
+    let raw = call["function"]["arguments"].as_str().unwrap();
+    assert!(!raw.contains("sk-live"), "{raw}");
+    assert!(!raw.contains("hunter2"), "{raw}");
+    let diag: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(diag["lyon_rejected"], "invalid tool arguments");
+    assert!(diag["error"].as_str().unwrap().contains("line 1 column"), "{diag}");
+    assert!(diag["snippet"].as_str().unwrap().contains("[REDACTED]"), "{diag}");
+    let mut empty = serde_json::json!({"role":"assistant","tool_calls":[{
+        "id":"c2","type":"function","function":{"name":"shell","arguments":""}
+    }]});
+    crate::model::validate_chat_reply(&mut empty, None).unwrap();
+    let diag: serde_json::Value =
+        serde_json::from_str(empty["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(diag["lyon_rejected"], "invalid tool arguments");
+}

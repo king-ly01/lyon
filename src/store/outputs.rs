@@ -21,8 +21,8 @@ use std::{
 };
 
 /// A result up to this many bytes and lines goes into the turn as it is.
-pub(crate) const KEEP_BYTES: usize = 16 * 1024;
-pub(crate) const KEEP_LINES: usize = 200;
+pub(crate) const KEEP_BYTES: usize = 24 * 1024;
+pub(crate) const KEEP_LINES: usize = 400;
 /// What one spill file holds; the rest of the output is cut with a marker.
 const SPILL_BYTES: usize = 4 * 1024 * 1024;
 /// Leading and trailing lines of a summary, and the distinct matching lines between.
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn tri30_a_cut_last_line_ends_the_output_with_and_without_a_final_newline() {
         // The rest of the cut line is no longer lost: the cursor continues inside it.
-        for text in ["a".repeat(20000), format!("{}\n", "a".repeat(20000))] {
+        for text in ["a".repeat(25000), format!("{}\n", "a".repeat(25000))] {
             let page = page(&text, r#"{"output_id":"out-1"}"#);
             assert!(page.starts_with("L1: aaaa"), "{page}");
             assert!(page.contains("[+"), "{page}");
@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn tri30_a_cut_line_before_a_trailing_empty_line_still_points_at_the_next_one() {
-        let first_page = page(&format!("{}\n\n", "a".repeat(20000)), r#"{"output_id":"out-1"}"#);
+        let first_page = page(&format!("{}\n\n", "a".repeat(25000)), r#"{"output_id":"out-1"}"#);
         assert_eq!(
             footer(&first_page),
             "[line 1 is cut at the page limit; lines 1-1 of 2; continue with offset_line=1, offset_byte=16088]",
@@ -764,13 +764,13 @@ mod tests {
         );
         // The rest of line 1, then the empty line: nothing of the output is unreachable.
         let rest = page(
-            &format!("{}\n\n", "a".repeat(20000)),
+            &format!("{}\n\n", "a".repeat(25000)),
             r#"{"output_id":"out-1","offset_line":1,"offset_byte":16088}"#,
         );
         assert!(rest.starts_with("L1: aaaa"), "{rest}");
         assert_eq!(rest.lines().count(), 3, "the rest of line 1 and the empty line: {rest}");
         assert!(footer(&rest).ends_with("end of output]"), "{rest}");
-        let empty = page(&format!("{}\n\n", "a".repeat(20000)), r#"{"output_id":"out-1","offset_line":2}"#);
+        let empty = page(&format!("{}\n\n", "a".repeat(25000)), r#"{"output_id":"out-1","offset_line":2}"#);
         assert!(empty.starts_with("L2: \n"), "{empty}");
         assert!(footer(&empty).ends_with("end of output]"), "{empty}");
     }
@@ -880,7 +880,7 @@ mod tests {
     fn r64_invalid_arguments_are_still_rejected() {
         // A genuinely spilled output: every case below must fail on its argument alone,
         // never because `out-1` does not exist. A valid read proves the fixture first.
-        let text = (1..=400).map(|n| format!("row {n}\n")).collect::<String>();
+        let text = (1..=401).map(|n| format!("row {n}\n")).collect::<String>();
         let control = read_raw(&text, r#"{"output_id":"out-1","limit_lines":5}"#).unwrap();
         assert!(control.contains("L1: row 1"), "{control}");
         for (args, key) in [
@@ -924,7 +924,7 @@ mod tests {
     #[test]
     fn r64_a_later_long_line_is_deferred_whole_not_cut() {
         // Line 2 alone is over the page: page one shows line 1 and defers it whole.
-        let text = format!("short\n{}\nlast\n", "b".repeat(20000));
+        let text = format!("short\n{}\nlast\n", "b".repeat(30000));
         let first = read_raw(&text, r#"{"output_id":"out-1"}"#).unwrap();
         assert_eq!(first.lines().next(), Some("L1: short"), "{first}");
         assert_eq!(first.lines().count(), 2, "{first}");

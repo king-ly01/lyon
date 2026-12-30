@@ -26,7 +26,9 @@ fn unified_tasks_and_shell_normalize_before_authorization() {
     assert_eq!(name, "background_run");
     assert_eq!(args, json!({"command":"echo ok"}));
     assert!(normalized("shell", json!({"command":"x","background":true,"mode":"foreground"})).is_err());
-    assert!(normalized("shell", json!({"command":"x","background":true,"timeout_secs":5})).is_err());
+    let (name, args) = normalized("shell", json!({"command":"x","background":true,"timeout_secs":5})).unwrap();
+    assert_eq!((name.as_str(), &args), ("background_run", &json!({"command":"x","timeout_secs":5})));
+    assert!(normalized("shell", json!({"command":"x","background":true,"nope":1})).is_err());
     assert!(normalized("shell", json!({"command":"","background":true})).is_err());
     assert!(normalized("shell", json!({"command":"x","background":"yes"})).is_err());
 }
@@ -983,6 +985,7 @@ use super::*;
 include!("round39.rs");
 include!("round43.rs");
 include!("round64.rs");
+include!("round72.rs");
 include!("provider_failover.rs");
 
 #[tokio::test]
@@ -4510,7 +4513,7 @@ async fn r64_free_page_at_the_exact_tool_limit_is_still_admitted() {
     // free, so the budget gate must look at `free` *after* the page is known to be
     // free: the page runs even though `charged == tool_limit`.
     let engine = fixture.writable_engine().with_max_tool_calls(1);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "inspect");
     fixture.request().await.answer(call_as("w", "write_file", json!({"path":"note.txt","content":"a\n"})));
     let next = fixture.request().await;
@@ -4540,7 +4543,7 @@ async fn r64_read_tasks_and_pagination_are_free_under_a_zero_read_cap() {
     let id = fixture.store.create("read cap zero").await.unwrap();
     let mut engine = fixture.writable_engine().with_max_tool_calls(6);
     engine.max_read_calls = Some(0);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "inspect");
     let calls = [
         call_as("t", "read_tasks", json!({})),
@@ -4565,7 +4568,7 @@ async fn r64_pagination_is_free_for_the_first_64_calls_then_charged() {
     // The 64 free calls must not burn a 1-call tool budget; the 65th is charged but
     // still fits, so it runs too.
     let engine = fixture.writable_engine().with_max_tool_calls(1);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "inspect");
     let page = |i: usize| {
         call_as(&format!("p{i}"), "read_tool_output", json!({"output_id":spill}))["tool_calls"][0]
@@ -4606,7 +4609,7 @@ async fn r64_pagination_is_not_paused_by_the_read_budget_gate() {
     let id = fixture.store.create("paging gate").await.unwrap();
     // At three quarters of the budget reads are paused, but paging back a spill is not.
     let engine = fixture.writable_engine().with_max_tool_calls(8);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "修改 input.txt");
     for index in 0..7 {
         fixture.request().await.answer(json!({"role":"assistant","content":null,
@@ -4675,7 +4678,7 @@ async fn r64_pagination_is_free_under_the_reserve_guard_and_refused_pages_keep_t
     // the workspace: it stays admitted, and the free slot is only spent on a page
     // that actually runs.
     let engine = fixture.writable_engine().with_max_tool_calls(6);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "wrap up");
     fixture.request().await.answer(call_as("w", "write_file", json!({"path":"note.txt","content":"a\n"})));
     let mut next = fixture.request().await;
@@ -4726,7 +4729,7 @@ async fn r64_free_pages_survive_the_final_verification_reserve_and_refusals_keep
         .with_permissions(Permissions { write: Level::Allow, shell: Level::Allow, ..Permissions::default() })
         .with_verification("standard", "code")
         .with_max_tool_calls(6);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let page = |id: &str, line: usize| {
         call_as(id, "read_tool_output", json!({"output_id":spill,"offset_line":line}))["tool_calls"][0].clone()
     };
@@ -5874,10 +5877,18 @@ async fn web_fetch_needs_approval_and_remember_session_grants() {
         let request = fixture.request().await;
         assert!(!advertised(&request));
         request.answer(call("web_fetch", url.clone()));
-        assert_eq!(
-            task.await.unwrap().unwrap_err().to_string(),
-            "model requested an unadvertised tool"
+        // Withheld this turn: a correctable error naming the tool, never a dead turn.
+        let follow_up = fixture.request().await;
+        let content = follow_up.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            content.contains("`web_fetch`") && content.contains("not advertised"),
+            "{content}"
         );
+        follow_up.answer(answer("no fetch"));
+        task.await.unwrap().unwrap();
     }
     // `--allow-web` without approvals: the fetch runs unchecked.
     let allowed = Engine::new(
@@ -6196,10 +6207,18 @@ async fn denied_classes_are_not_advertised_and_never_ask() {
         assert!(names.contains(&present), "{present} stays at its level");
     }
     request.answer(call("write_file", json!({"path":"bad","content":"bad"})));
-    assert_eq!(
-        task.await.unwrap().unwrap_err().to_string(),
-        "model requested an unadvertised tool"
+    // A denied class is withheld, not fatal: refused by name, the turn goes on.
+    let follow_up = fixture.request().await;
+    let refused = follow_up.body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        refused.contains("`write_file`") && refused.contains("not advertised"),
+        "{refused}"
     );
+    follow_up.answer(answer("done"));
+    task.await.unwrap().unwrap();
     assert!(!fixture.root.join("bad").exists());
     assert!(!engine.authorize(&id, "write_file", "{}").await);
     assert!(!engine.authorize(&id, "mcp__fixture__echo", "{}").await);
@@ -6474,14 +6493,20 @@ async fn ask_question_is_advertised_only_with_a_live_display_and_awaits_the_repl
     let last_content = |request: &Request| {
         request.body["messages"].as_array().unwrap().last().unwrap()["content"].clone()
     };
-    let unadvertised = "model requested an unadvertised tool";
-
-    // No display to ask on, like `-p`: the tool is not advertised and the call fails the turn.
+    // No display to ask on, like `-p`: the tool is not advertised and the call is refused
+    // by name, so the model goes on unanswered instead of losing the turn.
     let task = start(&fixture.engine(1, true), &id, "which");
     let request = fixture.request().await;
     assert!(!advertised(&request));
     request.answer(ask("Which?", json!(["A", "B"])));
-    assert_eq!(task.await.unwrap().unwrap_err().to_string(), unadvertised);
+    let follow_up = fixture.request().await;
+    let refused = last_content(&follow_up).as_str().unwrap().to_owned();
+    assert!(
+        refused.contains("`ask_question`") && refused.contains("not advertised"),
+        "{refused}"
+    );
+    follow_up.answer(answer("no display, proceeding"));
+    task.await.unwrap().unwrap();
 
     // With a display: the question arrives trimmed and on one line, as the model wrote
     // it — a commit id in an option stays readable, so the user can pick it and the model
@@ -6635,7 +6660,14 @@ async fn ask_question_is_advertised_only_with_a_live_display_and_awaits_the_repl
     let request = fixture.request().await;
     assert!(!advertised(&request), "a side question has no display");
     request.answer(ask("Which?", json!(["A", "B"])));
-    assert_eq!(task.await.unwrap().unwrap_err().to_string(), unadvertised);
+    let follow_up = fixture.request().await;
+    let refused = last_content(&follow_up).as_str().unwrap().to_owned();
+    assert!(
+        refused.contains("`ask_question`") && refused.contains("not advertised"),
+        "{refused}"
+    );
+    follow_up.answer(answer("proceeding"));
+    task.await.unwrap().unwrap();
     let task = start(&engine.planning(), &id, "which");
     let request = fixture.request().await;
     assert!(advertised(&request), "plan mode may ask");
@@ -6872,10 +6904,20 @@ async fn planning_rejects_writes_and_shell_even_with_full_permissions() {
                 .any(|def| def["function"]["name"] == tool)
         );
         req.answer(call(tool, args));
-        assert!(job.await.unwrap().is_err());
+        // Withheld in plan mode, not fatal: refused by name and the turn goes on.
+        let follow_up = fixture.request().await;
+        let refused = follow_up.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            refused.contains(&format!("`{tool}`")) && refused.contains("not advertised"),
+            "{tool}: {refused}"
+        );
+        follow_up.answer(answer("noted"));
+        job.await.unwrap().unwrap();
     }
     assert!(!fixture.root.join("bad").exists());
-    assert!(fixture.store.load(&id).await.unwrap().is_empty());
     assert!(!fixture.store.recall("").await.unwrap().contains("bad"));
 }
 
@@ -7264,18 +7306,27 @@ async fn delegate_single_permit_has_no_deadlock_and_rejects_recursive_tools() {
         .request()
         .await
         .answer(call("delegate", json!({"tasks":["forbidden"]})));
+    let mut refused = false;
     loop {
         let next = fixture.request().await;
-        if next.body["messages"][0]["role"] == "system" {
+        let messages = next.body["messages"].as_array().unwrap().clone();
+        if messages[0]["role"] == "system" {
+            // A child's follow-up after the forbidden call: refused by name, its run goes on.
+            if messages.len() > 3 {
+                let content = messages[3]["content"].as_str().unwrap().to_owned();
+                assert!(
+                    content.contains("delegate") && (content.contains("tool error") || content.contains("not advertised")),
+                    "{content}"
+                );
+                refused = true;
+            }
             next.answer(answer("other"));
             continue;
         }
-        assert!(
-            next.body["messages"][2]["content"]
-                .as_str()
-                .unwrap()
-                .contains("unadvertised")
-        );
+        // The parent's follow-up carries both children's answers: the recursive call never ran.
+        let content = messages[2]["content"].as_str().unwrap().to_owned();
+        assert!(content.contains("other"), "{content}");
+        assert!(refused, "the recursive call was refused by name");
         next.answer(answer("recovered"));
         break;
     }

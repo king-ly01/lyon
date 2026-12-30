@@ -661,8 +661,12 @@ pub(crate) fn normalize_unified_call(call: &mut Value) -> std::result::Result<()
         for key in ["background", "run_in_background", "mode"] { map.remove(key); }
     }
     if background {
-        if next.as_object().is_some_and(|map| map.keys().any(|key| key != "command")) {
-            return Err("background shell takes only command");
+        const BACKGROUND_KEYS: [&str; 5] = ["command", "timeout_secs", "sandbox_permissions", "justification", "cwd"];
+        if next
+            .as_object()
+            .is_some_and(|map| map.keys().any(|key| !BACKGROUND_KEYS.contains(&key.as_str())))
+        {
+            return Err("background shell takes only command, timeout_secs, sandbox_permissions, justification, cwd");
         }
         if !next.get("command").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty()) {
             return Err("missing command");
@@ -711,8 +715,13 @@ pub(crate) fn repair_tool_calls(assistant: &mut Value, seen: &HashSet<String>, s
                     let text = if arguments.is_null() { "{}".to_owned() } else { arguments.to_string() };
                     call["function"]["arguments"] = json!(text);
                 }
-                if normalize_unified_call(call).is_err() {
-                    call["function"]["name"] = json!("lyon_invalid_arguments");
+                if let Err(reason) = normalize_unified_call(call) {
+                    let raw = call["function"]["arguments"].as_str().unwrap_or("{}").to_owned();
+                    call["function"]["arguments"] = json!(crate::model::rejection_arguments(
+                        "invalid tool arguments",
+                        Some(reason),
+                        Some(&raw),
+                    ));
                 }
             }
         }

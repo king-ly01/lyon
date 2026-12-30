@@ -259,10 +259,17 @@ impl Tasks {
                 .filter(|s| !s.trim().is_empty())
         };
         if name == "background_run" {
-            if args.len() != 1 {
+            if args.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "command" | "timeout_secs" | "sandbox_permissions" | "justification" | "cwd"
+                )
+            }) {
                 return Err("invalid background tool arguments".into());
             }
-            return self.start(session, tools, text("command").ok_or("missing command")?);
+            let cwd = text("cwd");
+            let timeout = args.get("timeout_secs").and_then(Value::as_u64);
+            return self.start(session, tools, text("command").ok_or("missing command")?, cwd, timeout);
         }
         if name != "manage_task"
             || args
@@ -287,7 +294,19 @@ impl Tasks {
         }
     }
 
-    fn start(self: &Arc<Self>, session: &str, tools: &Tools, command: &str) -> Result<String> {
+    fn start(
+        self: &Arc<Self>,
+        session: &str,
+        tools: &Tools,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Option<u64>,
+    ) -> Result<String> {
+        let command = match cwd {
+            Some(cwd) => format!("{}{}", cd_prefix(tools, cwd)?, command),
+            None => command.to_owned(),
+        };
+        let command = command.as_str();
         let slot = self.slot(session);
         let mut guard = lock(&slot);
         let tasks = self.session(session, &slot, &mut guard)?;
@@ -319,6 +338,15 @@ impl Tasks {
         };
         let id = task.id.clone();
         tasks.tasks.push(task);
+        drop(guard);
+        if let Some(seconds) = timeout {
+            let this = Arc::clone(self);
+            let (session, task_id) = (session.to_owned(), id.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds.max(1))).await;
+                let _ = this.status(&session, true, &task_id);
+            });
+        }
         Ok(json!({"task_id":id,"status":"running"}).to_string())
     }
 
@@ -877,3 +905,20 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
 
 #[cfg(test)]
 mod tests;
+
+/// A background task starts in the workspace root, so an explicit `cwd` becomes an
+/// absolute, quoted `cd` in front of the command.
+fn cd_prefix(tools: &Tools, cwd: &str) -> Result<String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() || cwd.contains(['\n', '\r', '\0']) {
+        return Err("invalid cwd".into());
+    }
+    let path = std::path::Path::new(cwd);
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { tools.root_path().join(path) };
+    let text = absolute.to_string_lossy();
+    Ok(if cfg!(windows) {
+        format!("cd /d \"{}\" && ", text.replace('"', ""))
+    } else {
+        format!("cd '{}' && ", text.replace('\'', "'\\''"))
+    })
+}

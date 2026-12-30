@@ -1156,11 +1156,13 @@ pub(crate) fn retain_tools(definitions: &mut Vec<Value>, permitted: bool, names:
 }
 
 /// The key two spellings of one file share when parallel writes are told apart: `.`,
-/// repeated separators and a trailing slash collapse, and an `@alias/` prefix is kept.
+/// repeated separators and a trailing slash collapse, an `@alias/` prefix is kept and
+/// both separators and letter case are folded, so one file has one key.
 /// `None` for a path the file tools refuse (empty, absolute, traversing parents), so the
 /// call runs in order through the tools' own validation instead of a parallel wave.
 pub(crate) fn write_path_key(path: &str) -> Option<String> {
-    let path = path.trim();
+    let path = path.trim().replace('\\', "/");
+    let path = path.as_str();
     if path.is_empty() {
         return None;
     }
@@ -1172,7 +1174,7 @@ pub(crate) fn write_path_key(path: &str) -> Option<String> {
         None => (String::new(), path),
     };
     let key = Tools::parts(rest).ok()?.join("/");
-    (!key.is_empty()).then(|| format!("{prefix}{key}"))
+    (!key.is_empty()).then(|| format!("{prefix}{key}").to_lowercase())
 }
 
 /// One-line label shown when a tool starts.

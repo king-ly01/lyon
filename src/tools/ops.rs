@@ -403,7 +403,8 @@ impl Tools {
         if !allowed {
             return Err("tool permission denied".into());
         }
-        let args: Value = serde_json::from_str(args)?;
+        let mut args: Value = serde_json::from_str(args)?;
+        crate::tools::files::normalize_call_path(self.root_path(), &mut args);
         let object = args.as_object().ok_or("arguments must be an object")?;
         validate(name, object)?;
         if name == "web_search" {
@@ -694,9 +695,9 @@ impl Tools {
     ) -> crate::Result<(String, Vec<FileChange>)> {
         let text = |key: &str| args[key].as_str().unwrap();
         match tool {
-            "apply_patch" => return self.apply_patch_recording(text("patch")),
+            "apply_patch" => return self.apply_patch_recording(crate::tools::files::patch_argument(args)?),
             "load_skill" => return Ok((crate::context::load_skill(self, text("name"))?, Vec::new())),
-            "find_files" => return Ok((self.find_files(text("pattern"))?, Vec::new())),
+            "find_files" => return Ok((self.find_files(text("pattern"), args["path"].as_str())?, Vec::new())),
             "grep_search" => {
                 return Ok((
                     self.grep_search(
@@ -1003,7 +1004,8 @@ impl Tools {
         Ok((message, before, content.into_bytes()))
     }
 
-    pub(crate) fn find_files(&self, pattern: &str) -> crate::Result<String> {
+    pub(crate) fn find_files(&self, pattern: &str, path: Option<&str>) -> crate::Result<String> {
+        let scope = crate::tools::files::find_scope(path)?;
         // Keep the JSON list intact through the engine's history clipping step.
         const LIMIT: usize = crate::engine::TOOL_BYTES;
         if pattern.len() > 4096 {
@@ -1018,7 +1020,11 @@ impl Tools {
             0,
             &mut budget,
             &mut |budget, path, _| {
-                if pattern.matches(path) {
+                let relative = match &scope {
+                    Some(prefix) => match path.strip_prefix(prefix.as_str()) { Some(rest) => rest, None => return Ok(()) },
+                    None => path,
+                };
+                if pattern.matches(relative) {
                     let size = serde_json::to_string(path)?.len() + 1;
                     if budget.bytes + size + 2 > LIMIT {
                         budget.list_full = true;

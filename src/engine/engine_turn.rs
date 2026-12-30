@@ -358,7 +358,6 @@ impl Engine {
                     "已取消" => "cancelled",
                     "tool call limit exceeded" => "tool_limit",
                     "invalid or repeated tool call" => "invalid_tool_call",
-                    "model requested an unadvertised tool" => "unavailable_tool",
                     _ if is_model_err => "request_failed",
                     _ => "unknown",
                 });

@@ -71,7 +71,7 @@ async fn r43_shell_capture_retains_original_totals_and_tail() -> Result<()> {
 async fn r43_grep_pages_past_legacy_match_limit() -> Result<()> {
     let mut f = Fixture::new();
     let id = f.store.create("grep").await?;
-    std::fs::write(f.root.join("fixture"), "needle\n".repeat(350))?;
+    std::fs::write(f.root.join("fixture"), "needle\n".repeat(500))?;
     let task = start(&f.engine(1, true), &id, "inspect");
     f.request().await.answer(call_as(
         "grep",
@@ -81,8 +81,8 @@ async fn r43_grep_pages_past_legacy_match_limit() -> Result<()> {
     let request = f.request().await;
     let result = r39_tool_text(&request.body, "grep");
     let meta: Value = serde_json::from_str(result.lines().last().unwrap())?;
-    assert_eq!(meta["total_lines"], 350);
-    assert!(result.contains("fixture:350: needle"));
+    assert_eq!(meta["total_lines"], 500);
+    assert!(result.contains("fixture:500: needle"));
     request.answer(answer("done"));
     task.await??;
     Ok(())

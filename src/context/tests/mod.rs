@@ -1314,6 +1314,17 @@ fn routine_inspections_default_to_one_screen() {
 }
 
 #[test]
+fn prompt_batching_rules_present() {
+    let guide = workspace_guide();
+    assert!(guide.contains("combine read-only shell probes") && guide.contains("one `shell` call"));
+    for tool in ["read_file", "grep_search", "edit_file", "write_file"] {
+        assert!(guide.contains(tool), "{tool}");
+    }
+    let root = Root::new();
+    assert!(system_with(&root.tools(), None).contains("combine read-only shell probes"));
+}
+
+#[test]
 fn system_prompt_carries_the_workspace_guide_alongside_instruction_files() {
     let root = Root::new();
     let global = Root::new();
