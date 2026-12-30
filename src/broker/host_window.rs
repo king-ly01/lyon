@@ -144,7 +144,6 @@ mod x11 {
 
 #[cfg(windows)]
 pub(crate) fn restore_host_window(_request: &WindowRestoreRequest) -> WindowRestoreOutcome {
-    use super::TITLE_HINTS;
     use std::ffi::c_void;
 
     #[link(name = "user32")]
