@@ -129,7 +129,10 @@ impl SandboxPolicy {
                 _ => format!("landlock ({})", self.label()),
             };
         }
-        format!("{backend} ({})", self.label())
+        let summary = format!("{backend} ({})", self.label());
+        #[cfg(target_os = "macos")]
+        let summary = format!("{summary} · {MACOS_SEATBELT_NOTICE}");
+        summary
     }
 
     /// The backend that enforces this policy, or the refusal that replaces it.
@@ -293,25 +296,68 @@ fn seatbelt_denies_network_for_read_only_or_explicit_deny() {
 #[cfg(target_os = "macos")]
 fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>], deny_network: bool) -> Result<Command> {
     let mut command = Command::new(SANDBOX_EXEC);
-    let mut profile = String::from(
-        "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\")",
-    );
     if policy == SandboxPolicy::WorkspaceWrite {
-        profile.push_str(" (subpath \"/tmp\") (subpath \"/private/tmp\")");
         for (i, (path, _)) in roots.iter().enumerate() {
             // Parameters are data, never interpolated as Scheme source.
             let path = path.to_str().ok_or(crate::t!("沙箱路径必须是 UTF-8"))?;
             command.arg("-D").arg(format!("ROOT{i}={path}"));
-            profile.push_str(&format!(" (subpath (param \"ROOT{i}\"))"));
         }
     }
-    profile.push(')');
+    let owned: Vec<&Path> = roots.iter().map(|(path, _)| *path).collect();
+    command.current_dir(roots[0].0).args(["-p", &seatbelt_profile(policy, &owned, deny_network)]);
+    wrapped_shell(&mut command, text);
+    Ok(command)
+}
+
+/// What the Seatbelt profile on macOS enforces and the one thing it over-refuses, spelled
+/// out for `/doctor` and the sandbox prompt: PTYs stay usable, `TIOCSTI` key injection is
+/// stopped by refusing every ioctl on a terminal because Seatbelt cannot name ioctls.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_SEATBELT_NOTICE: &str = "Seatbelt: PTY 已放行；Seatbelt 不能按 ioctl 号过滤，终端上的全部 ioctl（含 TIOCSTI 注入）一律拒绝";
+
+/// The Seatbelt profile for `policy`: `allow default`, then the write refusals with the
+/// pseudo-terminals an interactive shell needs kept open, the terminal ioctl refusal that
+/// stops `TIOCSTI`, the writable roots (`ROOT{i}` parameters, data never Scheme source) and
+/// the network refusal of read-only or `LYON_SHELL_NETWORK=deny`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn seatbelt_profile(policy: SandboxPolicy, roots: &[&Path], deny_network: bool) -> String {
+    const TTY: &str = "(literal \"/dev/tty\") (literal \"/dev/ptmx\") (literal \"/dev/ptc\") (regex #\"^/dev/ttys[0-9]+$\")";
+    let mut profile = format!(
+        "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\") {TTY})(allow file-read* {TTY})"
+    );
+    profile.push_str(&format!("(deny file-ioctl {TTY})"));
+    if policy == SandboxPolicy::WorkspaceWrite {
+        profile.push_str("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\")");
+        for i in 0..roots.len() {
+            profile.push_str(&format!(" (subpath (param \"ROOT{i}\"))"));
+        }
+        profile.push(')');
+    }
     if policy == SandboxPolicy::ReadOnly || deny_network {
         profile.push_str("(deny network*)");
     }
-    command.current_dir(roots[0].0).args(["-p", &profile]);
-    wrapped_shell(&mut command, text);
-    Ok(command)
+    profile
+}
+
+#[cfg(test)]
+#[test]
+fn macos_seatbelt() {
+    let profile = seatbelt_profile(SandboxPolicy::WorkspaceWrite, &[Path::new("/w")], false);
+    assert!(profile.starts_with("(version 1)(allow default)(deny file-write*)"));
+    assert!(profile.contains("(subpath (param \"ROOT0\"))") && !profile.contains("/w"));
+    assert!(profile.contains("(deny file-ioctl (literal \"/dev/tty\")") && profile.contains("ttys[0-9]+"));
+    assert!(!profile.contains("(deny network*)"));
+    let read_only = seatbelt_profile(SandboxPolicy::ReadOnly, &[], false);
+    assert!(read_only.contains("(deny network*)") && !read_only.contains("ROOT"));
+    assert!(seatbelt_profile(SandboxPolicy::WorkspaceWrite, &[], true).contains("(deny network*)"));
+}
+
+#[cfg(test)]
+#[test]
+fn macos_sandbox_prompt() {
+    assert!(MACOS_SEATBELT_NOTICE.contains("TIOCSTI") && MACOS_SEATBELT_NOTICE.contains("PTY"));
+    // Only a host that really runs Seatbelt promises it; elsewhere the status stays silent.
+    assert_eq!(SandboxPolicy::WorkspaceWrite.status().contains("TIOCSTI"), cfg!(target_os = "macos"));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

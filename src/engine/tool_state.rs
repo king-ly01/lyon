@@ -707,6 +707,14 @@ pub(crate) struct Inner {
     pub(crate) carried_delegation_approvals: std::sync::Mutex<HashSet<String>>,
     pub(crate) unsandboxed_sessions: std::sync::Mutex<HashSet<String>>,
     pub(crate) session_policy: std::sync::Mutex<Option<SessionPolicy>>,
+    /// A tightening preset requested while a turn was busy, applied at the next tool
+    /// authorization boundary inside that turn.
+    pub(crate) pending_preset: std::sync::Mutex<Option<(crate::permissions::Preset, Permissions)>>,
+    /// The permissions of the preset applied at the last boundary; read before any session
+    /// policy until the session settings catch up.
+    pub(crate) midturn_override: std::sync::Mutex<Option<Permissions>>,
+    /// The preset applied at the last boundary, handed once to the session settings.
+    pub(crate) applied_preset: std::sync::Mutex<Option<(crate::permissions::Preset, Permissions)>>,
     pub(crate) usage: Mutex<Usage>,
     /// Actual prompt token count of the most recent model call in the active session
     /// (current context window occupancy, NOT cumulative across turns).

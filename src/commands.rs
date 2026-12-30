@@ -1245,7 +1245,7 @@ fn doctor(chat: &Chat) -> Result<String> {
 
 fn change_setting(
     chat: &mut Chat, setting: &str, value: &str, tightening: bool,
-    apply: impl FnOnce(&mut Chat) -> Result<String>,
+    apply: impl FnOnce(&mut Chat) -> Result<(String, &'static str)>,
 ) -> Result<String> {
     let attempt = crate::engine::next_attempt();
     let audit = |chat: &Chat, outcome: &str| chat.store.audit(&json!({
@@ -1258,16 +1258,18 @@ fn change_setting(
         return Err("execution audit unavailable; permission change blocked".into());
     }
     let result = apply(chat);
-    let recorded = audit(chat, if result.is_ok() { "applied" } else { "error" });
+    let outcome = result.as_ref().map_or("error", |(_, outcome)| *outcome);
+    let recorded = audit(chat, outcome);
     if missing || recorded.is_err() {
-        return result.map(|text| format!("{text}\n权限变更审计不完整，请用 /doctor 核对"));
+        return result.map(|(text, _)| format!("{text}\n权限变更审计不完整，请用 /doctor 核对"));
     }
-    result
+    result.map(|(text, _)| text)
 }
 
 pub(crate) fn permission_mode(chat: &mut Chat, requested: Option<&str>, busy: bool, confirmed: bool) -> Result<String> {
     use crate::permissions::Preset;
-    let Some(name) = requested else { return apply_mode(chat, None, busy, confirmed) };
+    chat.sync_applied_preset();
+    let Some(name) = requested else { return apply_mode(chat, None, busy, confirmed).map(|(text, _)| text) };
     let preset = Preset::from_str(name, false).map_err(|_| crate::permissions::MODE_HINT)?;
     let tightening = preset == Preset::Plan || (chat.settings.execution != Execution::Plan && (
         preset == Preset::ReadOnly || (preset == Preset::Reset && current_preset(chat)
@@ -1276,11 +1278,35 @@ pub(crate) fn permission_mode(chat: &mut Chat, requested: Option<&str>, busy: bo
     change_setting(chat, "session_preset", preset_name(preset), tightening, |chat| apply_mode(chat, Some(preset), busy, confirmed))
 }
 
-fn apply_mode(chat: &mut Chat, requested: Option<crate::permissions::Preset>, busy: bool, confirmed: bool) -> Result<String> {
+impl Chat {
+    /// Pulls the preset the engine applied at a tool boundary into the session settings,
+    /// so the panel and `/permissions` show the policy the tools already run with.
+    pub(crate) fn sync_applied_preset(&mut self) {
+        let Some((preset, permissions)) = self.engine.take_applied_preset() else { return };
+        let (original, execution, was_session) = self.preset.map_or(
+            (self.settings.permissions, self.settings.execution, self.settings.session_policy),
+            |p| (p.original, p.execution, p.was_session),
+        );
+        let s = &mut self.settings;
+        if preset == crate::permissions::Preset::Reset {
+            self.preset = None;
+            s.session_policy = was_session;
+        } else {
+            self.preset = Some(SessionPreset { preset, original, execution, was_session, applied: permissions });
+            s.session_policy = true;
+        }
+        s.set_permissions(permissions);
+        s.select_execution(execution);
+        self.engine = self.engine.clone().options(s);
+    }
+}
+
+/// The second element is the audit outcome of the change: `applied`, or `queued` when a
+/// turn is busy and the preset waits for the next tool authorization boundary.
+fn apply_mode(chat: &mut Chat, requested: Option<crate::permissions::Preset>, busy: bool, confirmed: bool) -> Result<(String, &'static str)> {
     use crate::permissions::{MODE_HINT, Mode, Preset};
     let mut active = current_preset(chat);
     if let Some(preset) = requested {
-        if busy { return Err(crate::t!("请等待队列完成后再切换").into()); }
         if preset == Preset::FullAccess && !confirmed {
             return Err("full-access requires local confirmation".into());
         }
@@ -1288,6 +1314,22 @@ fn apply_mode(chat: &mut Chat, requested: Option<crate::permissions::Preset>, bu
         let (original, execution, was_session) = active
             .as_ref()
             .map_or((s.permissions, s.execution, s.session_policy), |p| (p.original, p.execution, p.was_session));
+        let resolve = |s: &crate::Settings| -> Result<crate::permissions::Permissions> {
+            let mut base = original;
+            if execution == Execution::Plan || (s.execution == Execution::Plan && s.permissions.mode != Mode::Plan) {
+                base.mode = Mode::Plan;
+            }
+            preset.policy(base, &s.root, &s.permission_cli)
+        };
+        if busy {
+            // A turn is running: a tightening preset waits for the next tool authorization
+            // boundary of that turn; a loosening one never lands mid-turn.
+            if preset == Preset::FullAccess {
+                return Err(crate::t!("请等待队列完成后再切换").into());
+            }
+            chat.engine.queue_preset(preset, resolve(s)?);
+            return Ok((crate::t!("已排入权限预设 {}，将在下一步工具授权前自动生效", preset_name(preset)), "queued"));
+        }
         if preset == Preset::Reset {
             if active.is_some() {
                 let base = if was_session { original } else { crate::permissions::load(&s.root, &s.permission_cli)? };
@@ -1297,11 +1339,7 @@ fn apply_mode(chat: &mut Chat, requested: Option<crate::permissions::Preset>, bu
                 active = None;
             }
         } else {
-            let mut base = original;
-            if execution == Execution::Plan || (s.execution == Execution::Plan && s.permissions.mode != Mode::Plan) {
-                base.mode = Mode::Plan;
-            }
-            let applied = preset.policy(base, &s.root, &s.permission_cli)?;
+            let applied = resolve(s)?;
             if chat.id.is_none() {
                 chat.id = Some(chat.runtime.block_on(chat.store.create("Session"))?);
             }
@@ -1316,9 +1354,9 @@ fn apply_mode(chat: &mut Chat, requested: Option<crate::permissions::Preset>, bu
     let s = &chat.settings;
     let p = crate::displayed_policy(s.permissions, s.execution);
     let name = active.map_or_else(|| "default".to_owned(), |v| label(v.preset));
-    Ok(format!("Session preset={name} mode={} sandbox={} {}\nread={} write={} shell={} web={} mcp={}\n{MODE_HINT}",
+    Ok((format!("Session preset={name} mode={} sandbox={} {}\nread={} write={} shell={} web={} mcp={}\n{MODE_HINT}",
         label(s.execution), p.effective_sandbox().label(), shell_network_status(),
-        p.read.label(), p.write.label(), p.shell.label(), p.web.label(), p.mcp.label()))
+        p.read.label(), p.write.label(), p.shell.label(), p.web.label(), p.mcp.label()), "applied"))
 }
 
 pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
@@ -1335,7 +1373,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         _ => None,
     };
     if let Some((setting, value, tightening)) = change {
-        return change_setting(chat, setting, &value, tightening, |chat| execute_inner(chat, name, arg, busy));
+        return change_setting(chat, setting, &value, tightening, |chat| execute_inner(chat, name, arg, busy).map(|text| (text, "applied")));
     }
     execute_inner(chat, name, arg, busy)
 }
