@@ -1369,12 +1369,7 @@ fn system_prompt_carries_the_workspace_guide_alongside_instruction_files() {
     ] {
         assert_eq!(out.matches(rule).count(), 1, "{rule}");
     }
-    let platform_line = format!(
-        "OS: {} · Python is `{}` · shell commands run through `{}`.\n",
-        std::env::consts::OS,
-        if std::env::consts::OS == "windows" { "python" } else { "python3" },
-        if std::env::consts::OS == "windows" { "cmd.exe" } else { "/bin/sh" }
-    );
+    let platform_line = crate::platform::os_shell_line(std::env::consts::OS, crate::platform::shell());
     assert!(workspace_guide().ends_with(&platform_line), "{platform_line}");
     assert!(out.contains(&format!("{WORKSPACE_GUIDE}{platform_line}")));
 }
