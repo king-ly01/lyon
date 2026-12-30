@@ -190,8 +190,8 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
           runGit([...pushBaseArgs, ...args], { cwd: stageDir, env: auth, redact });
           return;
         } catch (error) {
-          if (attempt >= 2 || !/HTTP (?:429|5\d\d)|timed out|connection reset|returned error: (?:429|5\d\d)/i.test(error.message)) throw error;
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250 * 2 ** attempt);
+          if (attempt >= 5 || !/HTTP (?:429|5\d\d)|timed out|connection reset|returned error: (?:429|5\d\d)|could not resolve host|failed to connect|could not connect|TLS|GnuTLS|RPC failed|unexpected disconnect|early EOF/i.test(error.message)) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000 * 2 ** attempt);
         }
       }
     }
