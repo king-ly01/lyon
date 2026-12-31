@@ -351,7 +351,11 @@ fn permission_preset_command_is_session_only() -> Result<()> {
     let run = |chat: &mut Chat, arg: &str| execute(chat, "/permissions", arg, false);
     assert!(run(&mut chat, "mode full-access").is_err());
     assert!(run(&mut chat, "mode full-access confirm").is_err());
-    assert!(execute(&mut chat, "/permissions", "mode auto", true).is_err());
+    // Busy: a tightening or safe preset is queued for the next tool boundary, not applied.
+    let queued = execute(&mut chat, "/permissions", "mode auto", true)?;
+    assert!(queued.contains("已排入权限预设 auto，将在下一步工具授权前自动生效"), "{queued}");
+    assert_eq!(chat.engine.pending_preset().map(|(p, _)| p), Some(crate::permissions::Preset::Auto));
+    assert_eq!(chat.settings.permissions, Permissions::default(), "queued, not applied yet");
     assert!(chat.id.is_none());
     assert!(run(&mut chat, "mode plan")?.contains("mode=plan sandbox=read-only"));
     assert!(run(&mut chat, "mode read-only")?.contains("write=deny shell=deny"));
@@ -383,6 +387,59 @@ fn permission_preset_command_is_session_only() -> Result<()> {
     chat.switch_session(None);
     assert_eq!(chat.settings.permissions, Permissions::default());
     assert!(run(&mut chat, "mode")?.contains("preset=default"));
+    Ok(())
+}
+
+#[test]
+fn busy_permission_mode_queues_autosafe_applies_mid_turn_with_audit_and_blocks_full_access() -> Result<()> {
+    use crate::permissions::Preset;
+    if std::env::var_os("LYON_TEST_BUSY_PRESET").is_none() {
+        let config = scratch("busy-preset-config")?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("busy_permission_mode_queues_autosafe_applies_mid_turn_with_audit_and_blocks_full_access")
+            .env("LYON_TEST_BUSY_PRESET", "1")
+            .env("XDG_CONFIG_HOME", &config)
+            .env("APPDATA", &config)
+            .status()?;
+        std::fs::remove_dir_all(config)?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let root = scratch("busy-preset")?;
+    let (rt, mut chat) = chat(&root)?;
+    let id = rt.block_on(chat.store.create("busy-preset"))?;
+    chat.id = Some(id.clone());
+    assert_eq!(chat.engine.pending_preset(), None);
+    let before = chat.settings.permissions;
+    let full = permission_mode(&mut chat, Some("full-access"), true, true).unwrap_err();
+    assert!(full.to_string().contains("请等待队列完成后再切换"), "{full}");
+    let unconfirmed = permission_mode(&mut chat, Some("full-access"), true, false).unwrap_err();
+    assert!(unconfirmed.to_string().contains("full-access requires local confirmation"));
+    assert_eq!(chat.engine.pending_preset(), None, "full-access is never queued");
+    let queued = permission_mode(&mut chat, Some("autosafe"), true, false)?;
+    assert!(queued.contains("已排入权限预设 autosafe，将在下一步工具授权前自动生效"), "{queued}");
+    assert_eq!(chat.engine.pending_preset().map(|(p, _)| p), Some(Preset::AutoSafe));
+    assert_eq!(chat.settings.permissions, before, "the session policy waits for the boundary");
+    assert!(!chat.engine.effective_permissions(Some(id.as_str())).autosafe);
+    // The next tool authorization inside the turn applies it, before the policy is read.
+    rt.block_on(chat.engine.check_permission(&id, "shell", r#"{"command":"ls"}"#))?;
+    assert_eq!(chat.engine.pending_preset(), None);
+    assert!(chat.engine.effective_permissions(Some(id.as_str())).autosafe);
+    assert!(chat.engine.effective_permissions(None).autosafe, "a detached child of the same turn sees it too");
+    chat.sync_applied_preset();
+    assert!(chat.settings.permissions.autosafe);
+    assert_eq!(current_preset(&chat).map(|p| p.preset), Some(Preset::AutoSafe));
+    assert_eq!(chat.engine.pending_preset(), None);
+    assert!(permission_mode(&mut chat, None, false, false)?.contains("preset=autosafe"));
+    let mut rows = Vec::new();
+    for entry in std::fs::read_dir(chat.store.directory().join("execution-audit"))? {
+        let log = std::fs::read_to_string(entry?.path())?;
+        rows.extend(log.lines().map(serde_json::from_str::<Value>).collect::<std::result::Result<Vec<_>, _>>()?);
+    }
+    let queued_at = rows.iter().position(|r| r["setting"] == "session_preset" && r["outcome"] == "queued").expect("queued audit row");
+    assert!(rows[queued_at..].iter().any(|r| r["setting"] == "session_preset" && r["outcome"] == "applied" && r["value"] == "autosafe"), "{rows:?}");
+    drop(chat);
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 

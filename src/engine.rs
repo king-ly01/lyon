@@ -42,6 +42,8 @@ mod provider_failover;
 mod engine_tools;
 mod engine_flow;
 mod context_window;
+#[cfg(test)]
+mod schema_contract;
 pub(crate) use context_window::*;
 mod prune;
 pub(crate) use prune::*;

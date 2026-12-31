@@ -12,6 +12,14 @@ pub(crate) fn turn_steps(max_tool_calls: usize) -> usize {
 
 pub(crate) const MAX_TOOL_CALLS: usize = 256;
 
+/// The one cap both sides use: a batch of `MAX_TOOL_CALLS` calls is allowed and one
+/// more is refused, so a streamed call's index is `0..MAX_TOOL_CALLS`. The decoder
+/// bounds indices with [`tool_call_index_in_cap`] and the executor bounds the batch
+/// with [`tool_batch_in_cap`]; they agree on the exact boundary.
+pub(crate) fn tool_call_index_in_cap(index: u64) -> bool { index < MAX_TOOL_CALLS as u64 }
+
+pub(crate) fn tool_batch_in_cap(count: usize) -> bool { count <= MAX_TOOL_CALLS }
+
 /// Default per-turn ceiling: a runaway backstop, not a working limit. Like Claude Code,
 /// Codex and Gemini CLI, a turn runs until the model stops calling tools; only an explicit
 /// `--max-tool-calls` (at most 2000) brings back the hard budget, reserve and read guard.
@@ -1156,11 +1164,13 @@ pub(crate) fn retain_tools(definitions: &mut Vec<Value>, permitted: bool, names:
 }
 
 /// The key two spellings of one file share when parallel writes are told apart: `.`,
-/// repeated separators and a trailing slash collapse, and an `@alias/` prefix is kept.
+/// repeated separators and a trailing slash collapse, an `@alias/` prefix is kept and
+/// both separators and letter case are folded, so one file has one key.
 /// `None` for a path the file tools refuse (empty, absolute, traversing parents), so the
 /// call runs in order through the tools' own validation instead of a parallel wave.
 pub(crate) fn write_path_key(path: &str) -> Option<String> {
-    let path = path.trim();
+    let path = path.trim().replace('\\', "/");
+    let path = path.as_str();
     if path.is_empty() {
         return None;
     }
@@ -1172,7 +1182,7 @@ pub(crate) fn write_path_key(path: &str) -> Option<String> {
         None => (String::new(), path),
     };
     let key = Tools::parts(rest).ok()?.join("/");
-    (!key.is_empty()).then(|| format!("{prefix}{key}"))
+    (!key.is_empty()).then(|| format!("{prefix}{key}").to_lowercase())
 }
 
 /// One-line label shown when a tool starts.

@@ -435,6 +435,17 @@ impl Decoder {
             }
             b'Z' => self.events.push_back(press(KeyCode::BackTab, KeyModifiers::SHIFT)),
             b'~' => {
+                if parts.first().is_some_and(|p| parse_number::<u8>(p) == Some(27)) {
+                    if let Some(keycode) = parts
+                        .get(2)
+                        .and_then(|p| parse_number::<u32>(p))
+                        .and_then(codepoint_key)
+                    {
+                        self.events
+                            .push_back(press(keycode, parse_modifier_param(parts.get(1))));
+                    }
+                    return;
+                }
                 let Some(code) = parts.first().and_then(|p| parse_number::<u8>(p)) else { return };
                 let keycode = match code {
                     1 | 7 => KeyCode::Home,
@@ -601,6 +612,57 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[test]
+    fn option_v_and_l_shortcuts_cover_glyphs_alt_csi_and_opt_out() {
+        use crate::terminal::misc::{
+            darwin_glyph_opt_out, darwin_glyph_shortcuts, voice_live_shortcut_with,
+            voice_record_shortcut_with,
+        };
+        let ev = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert!(voice_record_shortcut_with(&ev(KeyCode::Char('√'), KeyModifiers::NONE), true));
+        assert!(!voice_record_shortcut_with(&ev(KeyCode::Char('√'), KeyModifiers::NONE), false));
+        assert!(!voice_record_shortcut_with(&ev(KeyCode::Char('√'), KeyModifiers::CONTROL), true));
+        assert!(voice_live_shortcut_with(&ev(KeyCode::Char('¬'), KeyModifiers::NONE), true));
+        assert!(!voice_live_shortcut_with(&ev(KeyCode::Char('¬'), KeyModifiers::NONE), false));
+        assert!(!voice_live_shortcut_with(&ev(KeyCode::Char('¬'), KeyModifiers::CONTROL), true));
+        for glyphs in [false, true] {
+            assert!(voice_record_shortcut_with(&ev(KeyCode::F(8), KeyModifiers::NONE), glyphs));
+            assert!(voice_record_shortcut_with(&ev(KeyCode::Char('v'), KeyModifiers::ALT), glyphs));
+            assert!(voice_record_shortcut_with(&ev(KeyCode::Char('V'), KeyModifiers::ALT), glyphs));
+            assert!(voice_live_shortcut_with(&ev(KeyCode::Char('l'), KeyModifiers::ALT), glyphs));
+            assert!(voice_live_shortcut_with(&ev(KeyCode::Char('L'), KeyModifiers::ALT), glyphs));
+            assert!(!voice_live_shortcut_with(&ev(KeyCode::Char('l'), KeyModifiers::NONE), glyphs));
+        }
+        assert!(darwin_glyph_opt_out(Some("off")) && darwin_glyph_opt_out(Some("FALSE")));
+        assert!(darwin_glyph_opt_out(Some("0")) && darwin_glyph_opt_out(Some("No")));
+        assert!(!darwin_glyph_opt_out(Some("1")) && !darwin_glyph_opt_out(None));
+        assert_eq!(darwin_glyph_shortcuts(), cfg!(target_os = "macos"));
+
+        for (bytes, code, kind) in [
+            (b"\x1b[27;3;118~".as_slice(), KeyCode::Char('v'), KeyEventKind::Press),
+            (b"\x1b[27;3;86~".as_slice(), KeyCode::Char('V'), KeyEventKind::Press),
+            (b"\x1b[27;3;108~".as_slice(), KeyCode::Char('l'), KeyEventKind::Press),
+            (b"\x1b[27;3;76~".as_slice(), KeyCode::Char('L'), KeyEventKind::Press),
+            (b"\x1b[118;3u".as_slice(), KeyCode::Char('v'), KeyEventKind::Press),
+            (b"\x1b[118;3:2u".as_slice(), KeyCode::Char('v'), KeyEventKind::Repeat),
+            (b"\x1b[118;3:3u".as_slice(), KeyCode::Char('v'), KeyEventKind::Release),
+            (b"\x1b[108;3u".as_slice(), KeyCode::Char('l'), KeyEventKind::Press),
+        ] {
+            let mut decoder = Decoder::default();
+            let events = feed(&mut decoder, bytes);
+            let Event::Key(key) = &events[events.len() - 1] else { panic!("{bytes:?}") };
+            assert_eq!(
+                (key.code, key.modifiers, key.kind),
+                (code, KeyModifiers::ALT, kind),
+                "{bytes:?}"
+            );
+        }
+        let mut decoder = Decoder::default();
+        let events = feed(&mut decoder, "\x1b[200~√¬\x1b[201~".as_bytes());
+        assert!(matches!(events.as_slice(), [Event::Paste(text)] if text == "√¬"), "{events:?}");
     }
 
     fn code(event: Event) -> (KeyCode, KeyModifiers) {

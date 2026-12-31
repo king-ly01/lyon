@@ -458,14 +458,23 @@
                     false,
                     Vec::new(),
                 ),
-                (None, Err(error)) => (
+                (None, Err(error)) => {
+                    let model = &self.inner.model;
+                    crate::log::tool_failure(
+                        model.profile.as_deref().unwrap_or("direct"),
+                        &model.name,
+                        &name,
+                        crate::log::error_kind(&error.to_string()),
+                    );
+                    (
                     format!(
                         "{title} · error: {}",
                         shield(&one_line(&error.to_string()), key)
                     ),
                     false,
                     Vec::new(),
-                ),
+                    )
+                }
             };
             // A delegation is only as good as its children: one failed or unverified-failed
             // task makes the call fail, whatever the per-tool summary could tell.

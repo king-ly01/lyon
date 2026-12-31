@@ -689,7 +689,7 @@ assert os.waitpid(pid, 0)[1] == 0'";
             .with_sandbox(crate::sandbox::SandboxPolicy::Off);
         tasks.list("a").unwrap();
         std::fs::write(dir.join("background"), "not a directory").unwrap();
-        assert!(tasks.start("a", &tools, "echo launched > marker").is_err());
+        assert!(tasks.start("a", &tools, "echo launched > marker", None, None).is_err());
         assert_eq!(tasks.list("a").unwrap(), r#"{"tasks":[]}"#);
         assert!(!dir.join("marker").exists());
         std::fs::remove_file(dir.join("background")).unwrap();
@@ -706,7 +706,7 @@ assert os.waitpid(pid, 0)[1] == 0'";
         let second = Arc::new(Tasks::persisting(&store));
         let id = run(&first, "a", LONG).await;
         assert!(second.list("a").unwrap_err().to_string().contains("another Lyon host"));
-        assert!(second.start("a", &tools(), "true").is_err());
+        assert!(second.start("a", &tools(), "true", None, None).is_err());
         assert_eq!(read(&dir, "a")["tasks"][0]["status"], "running");
         assert_eq!(run(&second, "b", "true").await, "task-1");
         first.clear("a");
@@ -859,7 +859,7 @@ assert os.waitpid(pid, 0)[1] == 0'";
             let before = std::fs::read(&path).unwrap();
             let reason = tasks.list(session).unwrap_err().to_string();
             assert!(reason.contains(&format!("background/{session}.json")));
-            assert!(tasks.start(session, &tools(), "true").is_err());
+            assert!(tasks.start(session, &tools(), "true", None, None).is_err());
             assert_eq!(std::fs::read(path).unwrap(), before);
         }
         let listed = manage(&tasks, "mixed", "list", &Value::Null, None).await.unwrap();
@@ -1379,7 +1379,7 @@ assert os.waitpid(pid, 0)[1] == 0'";
         let dir = dir.canonicalize().unwrap();
         let tools = Tools::new(&dir, false, true).unwrap();
         let tasks = memory();
-        tasks.start("a", &tools, PID_COMMAND).unwrap();
+        tasks.start("a", &tools, PID_COMMAND, None, None).unwrap();
         let pid =
             rustix::process::Pid::from_raw(ready_pid(&dir.join("pid")).await).unwrap();
         assert!(rustix::process::test_kill_process(pid).is_ok());
@@ -1393,3 +1393,22 @@ assert os.waitpid(pid, 0)[1] == 0'";
         .expect("the process survived a normal Task::drop");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_bg_drain_sets_terminal_after_settle_rb6() {
+    let tasks = memory();
+    // The shell exits at once; the background sleep holds the pipes open for 30 s, so
+    // only a bounded drain lets the task settle while the sleep still runs.
+    let id = run(&tasks, "a", "printf 'done\\n'; sleep 30 &").await;
+    let started = std::time::Instant::now();
+    let result = until(&tasks, &id, |v| v["status"] == "exited").await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(8), "drain was not bounded");
+    assert_eq!(result["output"], "done\n");
+    // The terminal status comes with every readable byte in: the wait resolves at
+    // once with the same final output, never a Running record or a timeout.
+    let waited = manage(&tasks, "a", "wait", &id, None).await.unwrap();
+    assert_eq!(waited["timed_out"], false);
+    assert_eq!(waited["exit_code"], 0);
+    assert_eq!(waited["output"], "done\n");
+}

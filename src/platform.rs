@@ -1383,6 +1383,9 @@ fn trusted_anchor(path: &Path) -> Result<(Dir, Vec<String>)> {
 }
 include!("platform/roots.rs");
 include!("platform/process.rs");
+include!("platform/shell_type.rs");
+#[cfg(any(windows, test))]
+include!("platform/win_shell.rs");
 
 #[cfg(test)]
 #[path = "platform/tests/taskkill.rs"]

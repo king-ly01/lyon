@@ -352,7 +352,7 @@ pub(crate) fn download_client() -> Result<reqwest::Client> {
     Ok(crate::platform::with_system_proxy(
         reqwest::Client::builder()
             .connect_timeout(CONNECT)
-            .user_agent("Lyon-Voice/0.39.1"),
+            .user_agent("Lyon-Voice/0.40.0"),
     )
     .build()?)
 }

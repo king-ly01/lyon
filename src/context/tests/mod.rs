@@ -1314,6 +1314,17 @@ fn routine_inspections_default_to_one_screen() {
 }
 
 #[test]
+fn prompt_batching_rules_present() {
+    let guide = workspace_guide();
+    assert!(guide.contains("combine read-only shell probes") && guide.contains("one `shell` call"));
+    for tool in ["read_file", "grep_search", "edit_file", "write_file"] {
+        assert!(guide.contains(tool), "{tool}");
+    }
+    let root = Root::new();
+    assert!(system_with(&root.tools(), None).contains("combine read-only shell probes"));
+}
+
+#[test]
 fn system_prompt_carries_the_workspace_guide_alongside_instruction_files() {
     let root = Root::new();
     let global = Root::new();
@@ -1358,12 +1369,7 @@ fn system_prompt_carries_the_workspace_guide_alongside_instruction_files() {
     ] {
         assert_eq!(out.matches(rule).count(), 1, "{rule}");
     }
-    let platform_line = format!(
-        "OS: {} · Python is `{}` · shell commands run through `{}`.\n",
-        std::env::consts::OS,
-        if std::env::consts::OS == "windows" { "python" } else { "python3" },
-        if std::env::consts::OS == "windows" { "cmd.exe" } else { "/bin/sh" }
-    );
+    let platform_line = crate::platform::os_shell_line(std::env::consts::OS, crate::platform::shell());
     assert!(workspace_guide().ends_with(&platform_line), "{platform_line}");
     assert!(out.contains(&format!("{WORKSPACE_GUIDE}{platform_line}")));
 }

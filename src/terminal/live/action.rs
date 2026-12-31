@@ -75,8 +75,7 @@ match event {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
                     && !state.has_modal_or_menu()
-                    && matches!(key.code, KeyCode::Char('l' | 'L'))
-                    && key.modifiers.contains(KeyModifiers::ALT) =>
+                    && voice_live_shortcut(&key) =>
             {
                 Action::Preview("/voice live".into())
             }

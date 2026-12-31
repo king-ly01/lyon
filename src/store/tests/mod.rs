@@ -234,13 +234,13 @@ fn short_output_masks_multiple_fields_including_exact_boundary56() -> Result<()>
     let tmp = Temp::new();
     let store = Store::open(&tmp.db())?;
     let line = "Authorization: Bearer fakeAlpha56\npassword=\"fakeBeta56 tail56\"\ntoken=fakeGamma56\n";
-    for n in [line.len(), 16383, 16384, 16385] {
+    for n in [line.len(), 24 * 1024 - 1, 24 * 1024, 24 * 1024 + 1] {
         let raw = format!("{line}{}", "a".repeat(n-line.len()));
         let clean = store.summarize_output("fixture", &raw);
         for marker in ["fakeAlpha56", "fakeBeta56", "tail56", "fakeGamma56"] {
             assert!(!clean.contains(marker), "{n}: {marker}");
         }
-        if n <= 16384 { assert_eq!(clean.matches("[REDACTED]").count(), 3); }
+        if n <= 24 * 1024 { assert_eq!(clean.matches("[REDACTED]").count(), 3); }
     }
     Ok(())
 }
@@ -249,7 +249,7 @@ fn short_output_masks_multiple_fields_including_exact_boundary56() -> Result<()>
 fn r43_output_boundaries_redaction_anchors_and_pages() -> Result<()> {
     let tmp = Temp::new();
     let store = Store::open(&tmp.db())?;
-    for text in ["x".repeat(16384), "ok\n".repeat(200)] {
+    for text in ["x".repeat(24 * 1024), "ok\n".repeat(400)] {
         assert_eq!(store.summarize_output("a", &text), text);
     }
     let mut text = "head\n".repeat(90);
@@ -259,7 +259,7 @@ fn r43_output_boundaries_redaction_anchors_and_pages() -> Result<()> {
     text.push_str("error: password=\"alpha beta gamma\"\n");
     for i in 0..30 { text.push_str(&format!("error: {i}\n")); }
     text.push_str("-----BEGIN PRIVATE KEY-----\nsecret123\n-----END PRIVATE KEY-----\n");
-    text.push_str(&"tail\n".repeat(100));
+    text.push_str(&"tail\n".repeat(300));
     let summary = store.summarize_output("a", &text);
     let meta: Value = serde_json::from_str(summary.lines().last().unwrap())?;
     assert_eq!(meta["anchor_lines"].as_array().unwrap().len(), 24);
@@ -284,6 +284,26 @@ fn r43_output_boundaries_redaction_anchors_and_pages() -> Result<()> {
     Ok(())
 }
 
+/// T-05: a cargo test log of about 12 KiB over 260 lines stays in the turn instead of
+/// being spilled to a file the model must page back in with read_tool_output.
+#[test]
+fn twelve_kib_output_stays_inline_without_spill() -> Result<()> {
+    let tmp = Temp::new();
+    let store = Store::open(&tmp.db())?;
+    let mut text = String::new();
+    for i in 0..260 {
+        text.push_str(&format!("test engine::tests::round72::cases_{i:05} ... ok\n"));
+    }
+    assert!(text.len() > 12 * 1024 && text.len() < 24 * 1024, "{} bytes", text.len());
+    assert_eq!(store.summarize_output("a", &text), text);
+    assert!(!tmp.0.join("tool-outputs/a/out-1.log").exists(), "nothing was spilled");
+    // One line past the 400-line bound still spills, with the footer naming the copy.
+    let over = format!("{text}{}", "tail\n".repeat(141));
+    let summary = store.summarize_output("a", &over);
+    assert!(summary.contains(r#""spilled":true"#), "{summary}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn r43_outputs_refuse_unsafe_storage_and_links_without_repairs() -> Result<()> {
@@ -294,7 +314,7 @@ fn r43_outputs_refuse_unsafe_storage_and_links_without_repairs() -> Result<()> {
     let dir = root.join("a");
     let file = dir.join("out-1.log");
     let args = r#"{"output_id":"out-1"}"#;
-    let text = "line\n".repeat(201);
+    let text = "line\n".repeat(401);
     assert!(store.summarize_output("a", &text).contains("\"spilled\":true"));
     assert_eq!(file.metadata()?.mode() & 0o7777, 0o600);
     for path in [&root, &dir] {
@@ -544,7 +564,7 @@ async fn fork_spills_and_prompt_restart56() -> Result<()> {
     let store = Store::open(&temp.db())?;
     let id = store.create("source").await?;
     store.set_system_prompt(&id, "pinned").await;
-    let content = store.summarize_output(&id, &"line56\n".repeat(300));
+    let content = store.summarize_output(&id, &"line56\n".repeat(401));
     store.append(&id, 0, &[json!({"role":"tool","content":content})]).await?;
     store.summarize_output(&id, &"not committed\n".repeat(300));
     let (a,b) = tokio::join!(store.fork(&id,"one"),store.fork(&id,"two"));
