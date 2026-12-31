@@ -1,5 +1,13 @@
 use super::*;
 
+/// The `tasks` items of `update_tasks` and `tasks`: one typed schema for every provider.
+pub(crate) fn task_item_schema() -> Value {
+    json!({"type":"array","maxItems":32,"items":{"type":"object","properties":{
+        "text":{"type":"string"},"id":{"type":"string"},"priority":{"type":"string","enum":["high","medium","low"]},
+        "status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]}},
+        "required":["text","status"],"additionalProperties":false}})
+}
+
 impl Engine {
     /// `session` is the stored conversation this run belongs to (a subagent has none, so it
     /// runs detached); `track` is the session whose `/open` list receives file tool activity,
@@ -101,9 +109,7 @@ impl Engine {
                 definitions.push(json!({"type":"function","function":{"name":"read_tasks","description":"Read the current session checklist.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}));
             }
             if !plan {
-                definitions.push(definition("update_tasks", "Replace the task checklist.", json!({"tasks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
-                    "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
-                    "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}}})));
+                definitions.push(definition("update_tasks", "Replace the task checklist.", json!({"tasks":task_item_schema()})));
             }
             {
                 let can_read = !plan || self.status.is_some() || self.tools.is_some();
@@ -123,11 +129,9 @@ impl Engine {
                     actions.push("subagents");
                 }
                 if can_read || can_manage || can_records {
-                    let mut tasks_schema = json!({"type":"array","maxItems":32,"items":{"type":"object","properties":{
-                        "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
-                        "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}});
+                    let mut tasks_schema = task_item_schema();
                     if plan {
-                        tasks_schema = json!({"type":"array","maxItems":0,"items":{}});
+                        tasks_schema = json!({"type":"array","maxItems":0,"items":{"type":"string"}});
                     }
                     definitions.push(json!({"type":"function","function":{
                         "name":"tasks",
@@ -220,22 +224,16 @@ impl Engine {
         let force_router = std::env::var("LYON_TOOL_ROUTER")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        // What policy offers before the router narrows the list: a built-in the router
+        // dropped is still an allowed tool the model cannot reach this turn, while one
+        // withheld here (plan mode, a denied class, a detached run) fails the turn as before.
+        let offered = definitions.clone();
         if force_router || definitions.len() > 15 {
-            let base_intent = messages
-                .iter()
-                .rev()
-                .find(|m| m["role"] == "user")
-                .and_then(|m| m["content"].as_str())
-                .unwrap_or("general task");
             let has_delegation = self.agents > 0
                 && definitions.iter().any(|d| {
                     matches!(d["function"]["name"].as_str(), Some("orchestrate" | "delegate"))
                 });
-            let routing_intent = if has_delegation {
-                format!("{base_intent} orchestrate delegate")
-            } else {
-                base_intent.to_owned()
-            };
+            let routing_intent = routing_intent(messages, has_delegation);
             let turn_key = session.unwrap_or("turn_1");
             let (routed, _) = route_tool_definitions_for_intent(&definitions, turn_key, &routing_intent, &[], Some(15));
             definitions = routed;
@@ -441,7 +439,7 @@ impl Engine {
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
-                    || messages[spill_checked..].iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|text| text.contains("\"spilled\":true"))))
+                    || messages[spill_checked..].iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(super::turn_feedback::spilled_footer)))
             {
                 definitions.push(read_output_definition());
             }
@@ -1152,17 +1150,13 @@ impl Engine {
                 call_ids.insert(id.to_owned());
                 let name = call["function"]["name"].as_str().unwrap_or_default();
                 let args = call["function"]["arguments"].as_str().unwrap_or("{}");
-                let error = if calls.len() > MAX_TOOL_CALLS {
+                let error = if !tool_batch_in_cap(calls.len()) {
                     Some(format!("tool call limit exceeded: at most {MAX_TOOL_CALLS} per batch; no calls executed. Split the batch."))
                 } else if let Some(reason) = invalid.get(&index) {
                     Some(format!("tool error: {reason}; not executed. Retry with a unique ID."))
-                } else if name == "lyon_missing_tool_id" {
-                    Some("tool error: missing tool call ID; not executed. Retry with a unique ID.".to_owned())
-                } else if name == "lyon_invalid_arguments" {
-                    Some("tool error: invalid tool arguments; not executed. Retry with a JSON object.".to_owned())
-                } else if !definitions.iter().any(|definition| definition["function"]["name"] == name)
-                    || (name == "manage_task" && (!shell || plan) && !Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)))
-                {
+                } else if let Some(diag) = crate::model::rejection_diag(args) {
+                    Some(format!("{diag} Retry with one valid JSON object."))
+                } else if !tool_advertised(name, &definitions) || withheld_action(name, args, shell, plan) {
                     // A `require_escalated` request that reached the tool although the tool
                     // is not advertised here (plan mode, detached run, delegated run) gets
                     // the explicit escalation refusal, so the model stops asking for
@@ -1191,16 +1185,17 @@ impl Engine {
                         .to_owned()),
                         Escalation::Malformed(reason) => Some(format!("tool error: {reason}; not executed.")),
                         Escalation::None => {
-                    // An unavailable permission class is not an unknown tool typo.
-                    if READ_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name) || name.starts_with("mcp__")
-                        || matches!(name, "shell" | "background_run" | "manage_task" | "remember" | "recall_memory"
-                            | "web_fetch" | "web_search" | "browser" | "ask_question" | "delegate" | "swarm"
-                            | "screenshot" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_reflex")
-                    {
-                        return Err("model requested an unadvertised tool".into());
-                    }
-                    let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
-                    Some(format!("tool error: tool `{name}` is not available in this turn; not executed. Available tools: {}", available.join(", ")))
+                            // Only the router's narrowing leaves an allowed tool out of this turn's
+                            // list: that call is corrected like a typo, nothing runs, the model sees
+                            // what is offered, and the turn goes on. A tool policy withheld fails
+                            // the turn as before: no answer can make it eligible.
+                            if (withheld_action(name, args, shell, plan) || !tool_advertised(name, &offered))
+                                && policy_withheld_builtin(name)
+                            {
+                                return Err("model requested an unadvertised tool".into());
+                            }
+                            let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
+                            Some(format!("tool error: tool `{name}` is not advertised in this turn; not executed. Available tools: {}", available.join(", ")))
                         }
                     }
                 } else {
@@ -1425,4 +1420,67 @@ impl Engine {
         messages.push(summary);
         Ok(())
     }
+}
+
+/// What the router sees as the turn's intent: every text part of the last user message
+/// (a multimodal request still says what it wants), plus the delegation keywords in both
+/// languages when a delegation tool is advertised.
+pub(crate) fn routing_intent(messages: &[Value], has_delegation: bool) -> String {
+    let base = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(|m| match &m["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str().or_else(|| part.as_str()))
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "general task".to_owned());
+    if has_delegation {
+        format!("{base} orchestrate delegate 编排 委派 并行 子任务 代理")
+    } else {
+        base
+    }
+}
+
+/// `manage_task` is advertised with fewer actions than its schema in plan mode and without
+/// a shell; an action outside them is withheld although the name is listed.
+fn withheld_action(name: &str, args: &str, shell: bool, plan: bool) -> bool {
+    name == "manage_task"
+        && (!shell || plan)
+        && !Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a))
+}
+
+/// A built-in the model knows that only policy can leave out of a turn's list (plan mode,
+/// a denied class, a detached or delegated run). Unlike the router's narrowing, no answer
+/// makes it eligible, so its call fails the turn instead of inviting the model to shop on.
+fn policy_withheld_builtin(name: &str) -> bool {
+    READ_TOOLS.contains(&name)
+        || WRITE_TOOLS.contains(&name)
+        || name.starts_with("mcp__")
+        || matches!(name, "shell" | "background_run" | "manage_task" | "remember" | "recall_memory"
+            | "web_fetch" | "web_search" | "browser" | "ask_question" | "delegate" | "swarm"
+            | "screenshot" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_reflex")
+}
+
+/// Advertised names and the canonical spellings that normalize onto them: the model sees
+/// `shell` and `tasks`, while dispatch uses `background_run`, `manage_task` and
+/// `update_tasks`. Any of those stays available while its advertised spelling is.
+pub(crate) fn tool_advertised(name: &str, definitions: &[Value]) -> bool {
+    let listed = |wanted: &str| {
+        definitions
+            .iter()
+            .any(|definition| definition["function"]["name"].as_str() == Some(wanted))
+    };
+    listed(name)
+        || match name {
+            "background_run" => listed("shell"),
+            "read_tasks" | "update_tasks" | "manage_task" => listed("tasks"),
+            _ => false,
+        }
 }

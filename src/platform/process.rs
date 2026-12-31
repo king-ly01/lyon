@@ -446,23 +446,95 @@ pub fn keep_basics_std(command: &mut std::process::Command, tmp_fallback: Option
 /// Keeps the variables a Windows program needs to start and locate user/system tools
 /// after `env_clear`, while still excluding API keys and secrets. Also configures Python
 /// UTF-8 stdio so piped Chinese output is not mojibake under CP936/GBK.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WINDOWS_BASIC_ENVS: &[&str] = &[
-    "SYSTEMROOT",
-    "SYSTEMDRIVE",
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
     "COMSPEC",
-    "PATHEXT",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "LOGONSERVER",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
     "PATH",
-    "TEMP",
-    "TMP",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
     "PROGRAMDATA",
     "PROGRAMFILES",
     "PROGRAMFILES(X86)",
-    "COMMONPROGRAMFILES",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
     "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
+    "WINDIR",
 ];
+
+/// Writable build caches a sandboxed shell redirects into the session temp directory, so
+/// no host `~/.cargo`, `GOMODCACHE` or global temp folder needs write access.
+pub const SESSION_CACHE_ENVS: [(&str, &str); 5] = [
+    ("GOCACHE", "go-build"),
+    ("CARGO_TARGET_DIR", "cargo-target"),
+    ("NPM_CONFIG_CACHE", "npm-cache"),
+    ("PIP_CACHE_DIR", "pip-cache"),
+    ("TMPDIR", ""),
+];
+
+/// The cache variables for a session temp directory `tmp` (its own `TMPDIR`).
+pub fn session_cache_env(tmp: &Path) -> Vec<(&'static str, OsString)> {
+    SESSION_CACHE_ENVS
+        .iter()
+        .map(|(name, dir)| {
+            let path = if dir.is_empty() { tmp.to_path_buf() } else { tmp.join(dir) };
+            (*name, path.into_os_string())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod session_env_tests {
+    use super::*;
+
+    #[test]
+    fn windows_basic_envs() {
+        let mut sorted = WINDOWS_BASIC_ENVS.to_vec();
+        let original = sorted.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, original, "sorted, so a duplicate shows");
+        assert!(WINDOWS_BASIC_ENVS.iter().all(|name| name.to_uppercase() == *name));
+        for needed in ["PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "USERNAME", "WINDIR", "PROGRAMW6432", "COMMONPROGRAMW6432"] {
+            assert!(WINDOWS_BASIC_ENVS.contains(&needed), "{needed}");
+        }
+        assert!(!WINDOWS_BASIC_ENVS.contains(&"USERPROFILE".to_string().as_str()) || WINDOWS_BASIC_ENVS.len() > 20);
+        for secret in ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"] {
+            assert!(!WINDOWS_BASIC_ENVS.iter().any(|name| name.contains(secret)), "{secret}");
+        }
+    }
+
+    #[test]
+    fn session_cache() {
+        let tmp = Path::new("/session/.lyon-tmp");
+        let env = session_cache_env(tmp);
+        let names: Vec<_> = env.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["GOCACHE", "CARGO_TARGET_DIR", "NPM_CONFIG_CACHE", "PIP_CACHE_DIR", "TMPDIR"]);
+        let value = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, v)| v.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(value("TMPDIR"), "/session/.lyon-tmp");
+        assert_eq!(value("CARGO_TARGET_DIR"), "/session/.lyon-tmp/cargo-target");
+        assert_eq!(value("GOCACHE"), "/session/.lyon-tmp/go-build");
+        assert!(env.iter().all(|(_, v)| !v.to_string_lossy().contains(".cargo") && !v.to_string_lossy().contains("GOMODCACHE")));
+        assert!(!names.contains(&"CARGO_HOME") && !names.contains(&"GOMODCACHE"));
+    }
+}
 
 #[cfg(windows)]
 pub fn keep_basics(command: &mut tokio::process::Command) {

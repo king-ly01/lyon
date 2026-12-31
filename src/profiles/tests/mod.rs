@@ -2667,3 +2667,28 @@ fn r48_profile_api_follows_the_pin_then_the_address_and_model() {
     address.base_url = "not a url".into();
     assert_eq!(address.api_for("gpt-5"), Api::Chat);
 }
+
+#[test]
+fn bare_model_flag_auto_matches_cached_profile() {
+    let config = parse(json!({"profiles":{
+        "main":{"base_url":"https://example.org/v1", "model":"primary"},
+        "other":{"base_url":"https://other.org/v1", "model":"secondary"}
+    }}))
+    .unwrap();
+    // A bare `-m <model>` names no profile: the one profile that owns the model is chosen.
+    let matched = config.spec("secondary").unwrap();
+    assert_eq!(matched.profile.as_deref(), Some("other"));
+    assert_eq!(matched.name, "secondary");
+    assert_eq!(config.spec("other").unwrap().profile.as_deref(), Some("other"));
+    assert_eq!(config.spec("@main/secondary").unwrap().profile.as_deref(), Some("main"));
+    // Two profiles claiming one model id stays an explicit error.
+    let ambiguous = parse(json!({"profiles":{
+        "a":{"base_url":"https://a.test/v1", "model":"shared"},
+        "b":{"base_url":"https://b.test/v1", "model":"shared"}
+    }}))
+    .unwrap();
+    let Err(error) = ambiguous.spec("shared") else {
+        panic!("two profiles owning one model ID must be refused");
+    };
+    assert_eq!(error.to_string(), "ambiguous model ID; specify --profile or profile/model");
+}

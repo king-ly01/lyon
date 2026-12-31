@@ -68,6 +68,9 @@ impl Engine {
                 carried_delegation_approvals: std::sync::Mutex::default(),
                 unsandboxed_sessions: std::sync::Mutex::default(),
                 session_policy: std::sync::Mutex::default(),
+                pending_preset: std::sync::Mutex::default(),
+                midturn_override: std::sync::Mutex::default(),
+                applied_preset: std::sync::Mutex::default(),
                 usage: Mutex::default(),
                 last_context_tokens: std::sync::atomic::AtomicU64::new(0),
                 model,
@@ -467,7 +470,41 @@ impl Engine {
         self.inner.grants.lock().unwrap().contains(&(session.to_owned(), "shell".to_owned()))
     }
 
+    /// Queues a tightening preset requested while a turn was busy: it takes effect at the
+    /// next tool authorization boundary inside that turn, never between a detached child's
+    /// calls, and never as a loosening one.
+    pub(crate) fn queue_preset(&self, preset: crate::permissions::Preset, permissions: Permissions) {
+        *self.inner.pending_preset.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((preset, permissions));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_preset(&self) -> Option<(crate::permissions::Preset, Permissions)> {
+        *self.inner.pending_preset.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The preset applied at the last boundary, once, so the session settings catch up.
+    pub(crate) fn take_applied_preset(&self) -> Option<(crate::permissions::Preset, Permissions)> {
+        self.inner.applied_preset.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Applies a queued preset before a tool is authorized. The audit row is written here,
+    /// where the policy really changes.
+    pub(crate) fn apply_pending_preset(&self) -> bool {
+        let pending = self.inner.pending_preset.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let Some((preset, permissions)) = pending else { return false };
+        *self.inner.midturn_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(permissions);
+        *self.inner.applied_preset.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((preset, permissions));
+        let _ = self.inner.store.audit(&serde_json::json!({
+            "time_ms": crate::log::now_ms(), "stage": "permission_change", "attempt": next_attempt(),
+            "setting": "session_preset", "value": crate::label(preset), "outcome": "applied"
+        }));
+        true
+    }
+
     pub(crate) fn effective_permissions(&self, session: Option<&str>) -> Permissions {
+        if let Some(applied) = *self.inner.midturn_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return applied;
+        }
         if !self.use_session_policy {
             return self.permissions;
         }
@@ -623,6 +660,7 @@ impl Engine {
         sandbox_choice: SandboxChoice,
         audit_id: Option<u64>,
     ) -> Result<Permit> {
+        self.apply_pending_preset();
         let session_id = (!session.is_empty()).then_some(session);
         let permissions = self.effective_permissions(session_id);
         // Semantic search launches a workspace-configured executable and needs workspace
@@ -980,6 +1018,9 @@ impl Engine {
     /// The session's settings: the levels come from `permissions`, the mode from
     /// `execution`, which `/mode` and the Tab switch change.
     pub(crate) fn options(mut self, settings: &crate::Settings) -> Self {
+        // Settings were rebuilt from the session: nothing mid-turn survives that.
+        *self.inner.midturn_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.inner.pending_preset.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.accept_edits = settings.execution == crate::Execution::AcceptEdits;
         let cap = settings.agent.as_ref().and_then(|agent| agent.permissions.as_ref());
         let mut permissions = crate::execution_policy(settings.permissions, settings.execution);

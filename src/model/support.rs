@@ -193,25 +193,114 @@ fn truncate_reply(message: &mut Value) {
     }
 }
 
-// Only Chat can round-trip a repaired call without invalidating a signed
-// provider envelope. Invalid arguments must never become an executable `{}`.
-fn validate_chat_reply(message: &mut Value, credential: Option<&str>) -> Result<()> {
+// Only Chat can round-trip a repaired call without invalidating a signed provider
+// envelope. A rejected call keeps its tool name and carries the exact JSON error plus a
+// scrubbed fragment, so the model can repair its own call instead of guessing.
+pub(crate) fn validate_chat_reply(message: &mut Value, credential: Option<&str>) -> Result<()> {
     if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
         for (index, call) in calls.iter_mut().enumerate() {
             if call["type"] != "function" { return Err("invalid tool type".into()); }
             let missing = call["id"].as_str().is_none_or(|s| s.trim().is_empty());
-            let args = call["function"]["arguments"].as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok());
-            if !missing && args.as_ref().is_some_and(Value::is_object) { continue; }
+            let raw = call["function"]["arguments"].as_str().unwrap_or_default().to_owned();
+            let parsed = serde_json::from_str::<Value>(&raw);
+            if !missing && parsed.as_ref().is_ok_and(Value::is_object) {
+                if let Ok(args) = &parsed { reject_echo(args, credential)?; }
+                continue;
+            }
             reject_echo(call, credential)?;
-            if let Some(args) = args { reject_echo(&args, credential)?; }
-            if missing { call["id"] = json!(format!("lyon_rejected_{index}")); }
-            let name = if missing { "lyon_missing_tool_id" } else { "lyon_invalid_arguments" };
-            call["function"] = json!({"name":name,"arguments":"{}"});
+            if let Ok(args) = &parsed { reject_echo(args, credential)?; }
+            if missing {
+                call["id"] = json!(rejected_id(index));
+                reject_arguments(call, "missing tool call ID", None, None);
+            } else {
+                let error = match &parsed {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "tool arguments must be a JSON object".to_owned(),
+                };
+                reject_arguments(call, "invalid tool arguments", Some(&error), Some(&raw));
+            }
         }
     }
     validate_message(message, credential)
 }
+
+/// Rejected IDs stay unique across turns: a reused ID would pair a later error with an
+/// earlier call.
+fn rejected_id(index: usize) -> String {
+    let seen = REJECTED_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("lyon_rejected_{seen}_{index}")
+}
+
+/// Keeps the tool name, the JSON error and a scrubbed fragment of what was sent.
+fn reject_arguments(call: &mut Value, reason: &str, error: Option<&str>, snippet: Option<&str>) {
+    call["function"]["arguments"] = json!(rejection_arguments(reason, error, snippet));
+}
+
+pub(crate) fn rejection_arguments(reason: &str, error: Option<&str>, snippet: Option<&str>) -> String {
+    let mut diagnostic = json!({"lyon_rejected": reason});
+    if let Some(error) = error { diagnostic["error"] = json!(error); }
+    if let Some(snippet) = snippet { diagnostic["snippet"] = json!(redacted_snippet(snippet)); }
+    diagnostic.to_string()
+}
+
+/// The repair message for a rejected call, or `None` when the arguments are a real object.
+pub(crate) fn rejection_diag(args: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(args).ok()?;
+    let reason = value.get("lyon_rejected")?.as_str()?;
+    let mut message = format!("tool error: {reason}; not executed.");
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        message.push_str(&format!(" {error}."));
+    }
+    if let Some(snippet) = value.get("snippet").and_then(Value::as_str) {
+        message.push_str(&format!(" Received: {snippet}"));
+    }
+    Some(message)
+}
+
+/// Bounded and scrubbed: API keys, bearer tokens, passwords and private key blocks never
+/// reach the model or the log.
+fn redacted_snippet(text: &str) -> String {
+    const MARKERS: [&str; 7] = ["-----begin", "bearer ", "sk-", "password", "passwd", "secret", "api_key"];
+    let mut out = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let hit = MARKERS
+            .iter()
+            .filter_map(|marker| lower.find(marker).map(|at| (at, *marker)))
+            .filter(|(at, marker)| {
+                *marker != "sk-"
+                    || *at == 0
+                    || !rest[..*at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric())
+            })
+            .min_by_key(|(at, _)| *at);
+        let Some((at, marker)) = hit else { out.push_str(rest); break; };
+        out.push_str(&rest[..at]);
+        out.push_str("[REDACTED]");
+        if marker == "-----begin" { break; }
+        let tail = &rest[at + marker.len()..];
+        let tail = if marker == "sk-" || marker == "bearer " {
+            tail
+        } else {
+            let value = tail.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+            match value.strip_prefix(':') {
+                Some(value) => value.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\''),
+                None => value,
+            }
+        };
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | ';'))
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    let snippet = out.trim();
+    match snippet.char_indices().nth(200) {
+        Some((cut, _)) => format!("{}...", &snippet[..cut]),
+        None => snippet.to_owned(),
+    }
+}
+
+static REJECTED_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn validate_message(message: &Value, credential: Option<&str>) -> Result<()> {
     reject_echo(message, credential)?;
@@ -447,7 +536,7 @@ impl Decoder<'_> {
                 for part in calls {
                     let index = part["index"]
                         .as_u64()
-                        .filter(|i| *i <= crate::engine::MAX_TOOL_CALLS as u64)
+                        .filter(|i| crate::engine::tool_call_index_in_cap(*i))
                         .ok_or("invalid tool index")? as usize;
                     let call = self.calls.entry(index).or_insert_with(|| json!({"id":"", "type":"function", "function":{"name":"", "arguments":""}}));
                     if let Some(kind) = part.get("type").filter(|v| !v.is_null())
@@ -562,11 +651,19 @@ fn chat_refusal54() {
     let example = |id: &str, args: &str| json!({"role":"assistant","tool_calls":[
         {"id":id,"type":"function","function":{"name":"write_file","arguments":args}}
     ]});
-    for (id, args, expected) in [("", "{}", "lyon_missing_tool_id"), ("x", "{broken", "lyon_invalid_arguments"), ("x", "[]", "lyon_invalid_arguments")] {
-        let mut m = example(id, args);
-        validate_chat_reply(&mut m, None).unwrap();
-        assert_eq!(m["tool_calls"][0]["function"]["name"], expected);
-        assert!(!m.to_string().contains("write_file"));
+    for (id, args, reason) in [
+        ("", "{}", "missing tool call ID"),
+        ("x", "{broken", "invalid tool arguments"),
+        ("x", "[]", "invalid tool arguments"),
+    ] {
+        let mut message = example(id, args);
+        validate_chat_reply(&mut message, None).unwrap();
+        let call = &message["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "write_file");
+        let diag: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(diag["lyon_rejected"], reason);
+        if id.is_empty() { assert!(call["id"].as_str().unwrap().starts_with("lyon_rejected_")); }
+        if id == "x" { assert_eq!(call["id"], "x"); }
     }
     for args in ["{secret54", r#"{"k":"secret\u0035\u0034"}"#] {
         assert!(validate_chat_reply(&mut example("", args), Some("secret54")).is_err());

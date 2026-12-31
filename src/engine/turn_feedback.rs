@@ -327,3 +327,29 @@ mod round46 {
         assert!(error(&h).is_empty());
     }
 }
+
+/// Whether `text` ends with the footer of a spilled tool output: its last line is a
+/// JSON object whose `spilled` is `true`. Parsed, not searched: output that merely
+/// quotes the marker is text, and a page of a spill carries no such footer.
+pub(crate) fn spilled_footer(text: &str) -> bool {
+    text.lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .is_some_and(|footer| footer["spilled"] == true)
+}
+
+#[cfg(test)]
+mod spilled_tests {
+    use super::spilled_footer;
+
+    #[test]
+    fn structured_spilled_flag_replaces_substring_rb8() {
+        let footer = r#"{"output_id":"out-1","spilled":true,"anchor_lines":[1,2]}"#;
+        assert!(spilled_footer(&format!("L1: a\n{footer}")));
+        assert!(!spilled_footer(&format!("L1: a\n{}", footer.replace("true", "false"))));
+        // Output that quotes the marker, or ends with text after the footer, is not a spill.
+        assert!(!spilled_footer("echo \"spilled\":true\n\"spilled\":true\nL2: done"));
+        assert!(!spilled_footer("{\"spilled\":true} trailing"));
+        assert!(!spilled_footer(""));
+    }
+}

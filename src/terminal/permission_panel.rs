@@ -242,7 +242,7 @@ impl PermissionPanel {
                 self.values.sandbox = match (self.values.sandbox, forward) {
                     (WorkspaceWrite, true) | (Off, false) => ReadOnly,
                     (ReadOnly, true) | (WorkspaceWrite, false) => Off,
-                    (Off, true) | (ReadOnly, false) => WorkspaceWrite,
+                    (Off, true) | (ReadOnly, false) | (DevRestricted, _) => WorkspaceWrite,
                 };
             }
         }

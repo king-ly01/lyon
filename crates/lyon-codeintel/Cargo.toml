@@ -13,6 +13,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "process", "io-util",
 # optional feature so the release binary can stay under the 12 MiB G-02/G-04 red line. Dialects
 # without a statically linked grammar are resolved from `dlopen`ed language packs (`ts_ast`).
 tree-sitter = "0.25"
+tree-sitter-language = "0.1"
 tree-sitter-rust = { version = "0.23", optional = true }
 tree-sitter-go = { version = "0.23", optional = true }
 tree-sitter-python = { version = "0.23", optional = true }
@@ -21,7 +22,6 @@ tree-sitter-typescript = { version = "0.23.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-tree-sitter-language = "0.1"
 
 [features]
 default = ["grammars-full"]

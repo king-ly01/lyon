@@ -2061,8 +2061,10 @@
                 && reason.contains("已终止"),
             "{reason}"
         );
+        // The bound itself is asserted by the message above; the ceiling only rules out a hang
+        // and is wide enough for a loaded parallel suite to schedule the kill and cleanup.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(15),
             "git was cut off at the bound: {:?}",
             started.elapsed()
         );

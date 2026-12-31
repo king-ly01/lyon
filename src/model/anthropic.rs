@@ -417,9 +417,9 @@ impl<'a> State<'a> {
                     parts.push(json!({"kind":"text","text":piece}));
                 }
                 Block::Thinking { thinking, signature } => {
-                    if signature.is_empty() {
-                        return Err("model thinking block without signature".into());
-                    }
+                    // An unsigned thought cannot be replayed: the API refuses it, so it is
+                    // shown nowhere and the text and calls around it still stand.
+                    if signature.is_empty() { continue; }
                     parts.push(json!({"kind":"thinking","thinking":thinking,"signature":signature}));
                 }
                 Block::Redacted(data) => { parts.push(json!({"kind":"redacted_thinking","data":data})) }
@@ -440,11 +440,10 @@ impl<'a> State<'a> {
                     } else {
                         input.clone()
                     };
-                    let parsed = serde_json::from_str::<Value>(&arguments)
-                        .ok()
-                        .filter(Value::is_object)
-                        .ok_or("invalid tool call arguments")?;
-                    self.out.secrets.reject(&parsed)?;
+                    let parsed = serde_json::from_str::<Value>(&arguments).ok().filter(Value::is_object);
+                    // Malformed arguments reach the engine as the call's raw text: it answers
+                    // with a tool error the model can retry, instead of failing the stream.
+                    self.out.secrets.reject(parsed.as_ref().unwrap_or(&Value::String(arguments.clone())))?;
                     if calls.len() >= CALL_LIMIT { return Err("too many tool calls".into()); }
                     calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}));
                     parts.push(json!({"kind":"call","id":id}));

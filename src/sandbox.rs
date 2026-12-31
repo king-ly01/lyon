@@ -3,7 +3,8 @@
 //! A non-off policy is enforced by exactly one backend chosen per host: Landlock on
 //! kernels with ABI 3 or newer, bubblewrap where Landlock is missing or too old, Seatbelt
 //! on macOS. Windows has no backend that confines reads or writes to a directory, so
-//! every non-off policy refuses to run there and only `off` launches the plain shell.
+//! `workspace-write` and `read-only` refuse to run there; `dev-restricted` is the honest
+//! Windows policy: the environment is restricted, the filesystem is not isolated.
 //! [`SandboxPolicy::backend`] names the decision [`SandboxPolicy::shell`] acts on, so a
 //! status line never reports a backend that will not be used.
 use crate::{
@@ -47,9 +48,16 @@ pub enum SandboxPolicy {
     WorkspaceWrite,
     #[value(name = "read-only")]
     ReadOnly,
+    /// Environment only: basics after `env_clear`, workspace and system `PATH`, caches in
+    /// the session temp directory. No filesystem isolation, and it never claims one.
+    #[value(name = "dev-restricted")]
+    DevRestricted,
 }
 
 type Root<'a> = (&'a Path, &'a Dir);
+
+/// What `dev-restricted` is and is not, for `/doctor` and the status line.
+const DEV_RESTRICTED_NOTICE: &str = "环境受限：env 清空为基础变量、PATH 限于工作区与系统目录、构建缓存指向会话临时目录；没有目录隔离后端，文件系统不隔离，workspace-write/read-only 在此主机被拒绝";
 
 /// Why nothing is enforced on Windows: a restricted token drops privileges but leaves
 /// every directory the user can write reachable, so it is not directory isolation and is
@@ -100,6 +108,7 @@ impl SandboxPolicy {
             Self::Off => "off",
             Self::WorkspaceWrite => "workspace-write",
             Self::ReadOnly => "read-only",
+            Self::DevRestricted => "dev-restricted",
         }
     }
 
@@ -115,6 +124,9 @@ impl SandboxPolicy {
     }
 
     pub fn status(self) -> String {
+        if self == Self::DevRestricted {
+            return format!("dev-restricted · {DEV_RESTRICTED_NOTICE}");
+        }
         let backend = match self.enforced_by() {
             Ok(backend) => backend,
             Err(_) => return format!("{} · /doctor", crate::t!("{} 不可用", self.label())),
@@ -129,13 +141,19 @@ impl SandboxPolicy {
                 _ => format!("landlock ({})", self.label()),
             };
         }
-        format!("{backend} ({})", self.label())
+        let summary = format!("{backend} ({})", self.label());
+        #[cfg(target_os = "macos")]
+        let summary = format!("{summary} · {MACOS_SEATBELT_NOTICE}");
+        summary
     }
 
     /// The backend that enforces this policy, or the refusal that replaces it.
     fn enforced_by(self) -> Result<&'static str> {
         if self == Self::Off {
             return Ok("off");
+        }
+        if self == Self::DevRestricted {
+            return Ok("dev-restricted");
         }
         #[cfg(target_os = "linux")]
         return Ok(linux::select().map_err(Self::refusal)?.backend());
@@ -167,6 +185,7 @@ impl SandboxPolicy {
         text: &str,
         root: Root<'a>,
         extra: impl Iterator<Item = Root<'a>>,
+        shell_type: platform::ShellType,
     ) -> Result<Command> {
         let network = Self::network_policy();
         if network == "invalid" {
@@ -177,7 +196,7 @@ impl SandboxPolicy {
         if deny_network && self == Self::Off {
             return Err("LYON_SHELL_NETWORK=deny: network isolation unavailable".into());
         }
-        self.filesystem_shell(text, root, extra, deny_network)
+        self.filesystem_shell(text, root, extra, deny_network, shell_type)
     }
 
     /// Whether a workspace-write shell on this host writes temporary files into a private
@@ -186,8 +205,15 @@ impl SandboxPolicy {
         self == Self::WorkspaceWrite && self.backend() == "bwrap"
     }
 
-    fn filesystem_shell<'a>(self, text: &str, root: Root<'a>, extra: impl Iterator<Item = Root<'a>>, _deny_network: bool) -> Result<Command> {
-        if self == Self::Off {
+    fn filesystem_shell<'a>(
+        self,
+        text: &str,
+        root: Root<'a>,
+        extra: impl Iterator<Item = Root<'a>>,
+        _deny_network: bool,
+        shell_type: platform::ShellType,
+    ) -> Result<Command> {
+        if matches!(self, Self::Off | Self::DevRestricted) {
             #[cfg(target_os = "macos")]
             if _deny_network {
                 let mut command = Command::new(SANDBOX_EXEC);
@@ -195,7 +221,7 @@ impl SandboxPolicy {
                 wrapped_shell(&mut command, text);
                 return Ok(command);
             }
-            let mut command = platform::shell_command(text);
+            let mut command = platform::shell_command_typed(text, shell_type)?;
             command.current_dir(root.0);
             #[cfg(target_os = "linux")]
             if _deny_network {
@@ -285,25 +311,157 @@ fn seatbelt_denies_network_for_read_only_or_explicit_deny() {
 #[cfg(target_os = "macos")]
 fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>], deny_network: bool) -> Result<Command> {
     let mut command = Command::new(SANDBOX_EXEC);
-    let mut profile = String::from(
-        "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\")",
-    );
     if policy == SandboxPolicy::WorkspaceWrite {
-        profile.push_str(" (subpath \"/tmp\") (subpath \"/private/tmp\")");
         for (i, (path, _)) in roots.iter().enumerate() {
             // Parameters are data, never interpolated as Scheme source.
             let path = path.to_str().ok_or(crate::t!("沙箱路径必须是 UTF-8"))?;
             command.arg("-D").arg(format!("ROOT{i}={path}"));
-            profile.push_str(&format!(" (subpath (param \"ROOT{i}\"))"));
         }
     }
-    profile.push(')');
+    let owned: Vec<&Path> = roots.iter().map(|(path, _)| *path).collect();
+    command.current_dir(roots[0].0).args(["-p", &seatbelt_profile(policy, &owned, deny_network)]);
+    wrapped_shell(&mut command, text);
+    Ok(command)
+}
+
+/// What the Seatbelt profile on macOS enforces, spelled out for `/doctor` and the sandbox
+/// prompt: PTYs stay open for read, write and ioctl, `TIOCSTI` key injection is refused by
+/// ioctl number while `TIOCGWINSZ`/`TIOCSWINSZ` stay allowed, jobs and Apple events are
+/// refused, and the twelve credential locations are refused for both read and write.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_SEATBELT_NOTICE: &str = "Seatbelt: PTY 读写与 ioctl 已放行；TIOCSTI 注入按 ioctl 号拒绝（TIOCGWINSZ/TIOCSWINSZ 保留）；job-creation、appleevent-send 拒绝；SSH/AWS/GnuPG/kube/Docker/.netrc/.npmrc/git-credentials/password-store/gcloud/gh/Keychain 凭据读写一律拒绝";
+
+/// The credential locations every policy refuses to read and write, as Seatbelt regexes.
+#[cfg(any(target_os = "macos", test))]
+const CREDENTIAL_DENIES: [&str; 12] = [
+    "/\\.ssh(/|$)",
+    "/\\.aws(/|$)",
+    "/\\.gnupg(/|$)",
+    "/\\.kube(/|$)",
+    "/\\.docker/config\\.json$",
+    "/\\.netrc$",
+    "/\\.npmrc$",
+    "/\\.git-credentials$",
+    "/\\.password-store(/|$)",
+    "/\\.config/gcloud(/|$)",
+    "/\\.config/gh/hosts\\.yml$",
+    "/Library/Keychains(/|$)",
+];
+
+/// The Seatbelt profile for `policy`: `allow default`, the write refusal with the
+/// pseudo-terminals an interactive shell needs open (workspace-write only), the writable
+/// roots (`ROOT{i}` parameters, data never Scheme source), then the refusals that must win
+/// over every allow: `TIOCSTI` by ioctl number, job creation, Apple events, the credential
+/// locations, and the network refusal of read-only or `LYON_SHELL_NETWORK=deny`. Seatbelt
+/// lets the last matching rule win, so each refusal follows the allow it bounds.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn seatbelt_profile(policy: SandboxPolicy, roots: &[&Path], deny_network: bool) -> String {
+    const PTY: &str = "(literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\")";
+    let mut profile = String::from(
+        "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))",
+    );
+    if policy == SandboxPolicy::WorkspaceWrite {
+        for operation in ["file-read*", "file-write*", "file-ioctl"] {
+            profile.push_str(&format!("(allow {operation} {PTY})"));
+        }
+        profile.push_str("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\")");
+        for i in 0..roots.len() {
+            profile.push_str(&format!(" (subpath (param \"ROOT{i}\"))"));
+        }
+        profile.push(')');
+    }
+    profile.push_str("(deny file-ioctl (ioctl-command 0x80017472))(deny job-creation)(deny appleevent-send)");
+    for operation in ["file-read*", "file-write*"] {
+        profile.push_str(&format!("(deny {operation}"));
+        for pattern in CREDENTIAL_DENIES {
+            profile.push_str(&format!(" (regex #\"{pattern}\")"));
+        }
+        profile.push(')');
+    }
     if policy == SandboxPolicy::ReadOnly || deny_network {
         profile.push_str("(deny network*)");
     }
-    command.current_dir(roots[0].0).args(["-p", &profile]);
-    wrapped_shell(&mut command, text);
-    Ok(command)
+    profile
+}
+
+#[cfg(test)]
+#[test]
+fn macos_seatbelt() {
+    let profile = seatbelt_profile(SandboxPolicy::WorkspaceWrite, &[Path::new("/w")], false);
+    assert!(profile.starts_with("(version 1)(allow default)(deny file-write*)"));
+    assert!(profile.contains("(subpath (param \"ROOT0\"))") && !profile.contains("/w"));
+    for operation in ["file-read*", "file-write*", "file-ioctl"] {
+        let rule = format!("(allow {operation} (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\")");
+        assert!(profile.contains(&rule), "{operation}");
+    }
+    assert!(!profile.contains("network*"), "workspace-write keeps the network");
+    for (policy, deny_network) in
+        [(SandboxPolicy::ReadOnly, false), (SandboxPolicy::WorkspaceWrite, false), (SandboxPolicy::WorkspaceWrite, true)]
+    {
+        let profile = seatbelt_profile(policy, &[], deny_network);
+        assert!(profile.contains("(deny file-ioctl (ioctl-command 0x80017472))(deny job-creation)(deny appleevent-send)"));
+        for operation in ["file-read*", "file-write*"] {
+            let deny = rule(&profile, &format!("(deny {operation} "));
+            for pattern in CREDENTIAL_DENIES {
+                assert!(deny.contains(&format!("(regex #\"{pattern}\")")), "{operation} {pattern}");
+            }
+            let allow = profile.find("(allow file-write* (subpath").unwrap_or(0);
+            assert!(profile.find(&format!("(deny {operation} ")).unwrap() > allow, "refusal must follow the allow");
+        }
+        assert_eq!(profile.ends_with("(deny network*)"), policy == SandboxPolicy::ReadOnly || deny_network);
+        assert_eq!(profile.contains("ptmx"), policy == SandboxPolicy::WorkspaceWrite);
+        assert!(!profile.contains("ROOT"));
+    }
+}
+
+/// The single top-level rule of `profile` that starts with `prefix`, ending at its
+/// matching `)` so a `(/|$)` inside a regex never ends the rule early.
+#[cfg(test)]
+fn rule<'a>(profile: &'a str, prefix: &str) -> &'a str {
+    let start = profile.find(prefix).unwrap();
+    let (mut depth, mut quoted) = (0usize, false);
+    for (offset, c) in profile[start..].char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return &profile[start..start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    unreachable!("unbalanced rule")
+}
+
+#[cfg(test)]
+#[test]
+fn macos_sandbox_prompt() {
+    assert!(MACOS_SEATBELT_NOTICE.contains("TIOCSTI") && MACOS_SEATBELT_NOTICE.contains("PTY"));
+    // Only a host that really runs Seatbelt promises it; elsewhere the status stays silent.
+    assert_eq!(SandboxPolicy::WorkspaceWrite.status().contains("TIOCSTI"), cfg!(target_os = "macos"));
+}
+
+#[cfg(test)]
+#[test]
+fn dev_restricted() {
+    use clap::ValueEnum;
+    let policy = SandboxPolicy::from_str("dev-restricted", false).unwrap();
+    assert_eq!(policy, SandboxPolicy::DevRestricted);
+    assert_eq!(policy.label(), "dev-restricted");
+    assert_eq!(policy.backend(), "dev-restricted", "never reported as a filesystem backend");
+    assert_eq!(policy.effective_network_from("default"), "default");
+    let status = policy.status();
+    assert!(status.contains("dev-restricted") && status.contains("不隔离"), "{status}");
+    assert!(policy.preflight().is_none(), "{status}");
+    // The restricted policies stay honestly refused on Windows.
+    assert_eq!(
+        SandboxPolicy::WorkspaceWrite.backend() == "unavailable",
+        cfg!(windows),
+        "workspace-write must not claim a backend it lacks"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -707,7 +865,7 @@ mod linux {
         fn backend_status_and_shell_agree_on_this_kernel() {
             for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::ReadOnly] {
                 let (path, dir) = temp_root("agree");
-                let result = policy.shell("exit 0", (&path, &dir), std::iter::empty());
+                let result = policy.shell("exit 0", (&path, &dir), std::iter::empty(), crate::platform::ShellType::Auto);
                 match policy.backend() {
                     "landlock" | "bwrap" => assert!(result.is_ok(), "{policy:?}: {result:?}"),
                     "unavailable" => {
@@ -739,7 +897,7 @@ mod linux {
             let (extra, extra_dir) = temp_root("ll-extra");
             let shell = |policy: SandboxPolicy, text: String| {
                 let mut command = policy
-                    .shell(&text, (&ws, &ws_dir), std::iter::empty())
+                    .shell(&text, (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                     .unwrap();
                 run(&mut command)
             };
@@ -779,6 +937,7 @@ mod linux {
                     ),
                     (&ws, &ws_dir),
                     Some((extra.as_path(), &extra_dir)).into_iter(),
+                    crate::platform::ShellType::Auto,
                 )
                 .unwrap();
             let (ok, output) = run(&mut command);
@@ -947,7 +1106,7 @@ b.close()
             };
             let (ok, text) = run(
                 &mut SandboxPolicy::WorkspaceWrite
-                    .shell(&command("allow"), (&ws, &ws_dir), std::iter::empty())
+                    .shell(&command("allow"), (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                     .unwrap(),
             );
             assert!(ok, "allowed workspace cannot reach listeners: {text}");
@@ -963,7 +1122,7 @@ b.close()
             assert_eq!(&byte, b"x");
             let (ok, text) = run(
                 &mut SandboxPolicy::ReadOnly
-                    .shell(&command("deny"), (&ws, &ws_dir), std::iter::empty())
+                    .shell(&command("deny"), (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                     .unwrap(),
             );
             assert!(ok, "read-only did not deny every network path: {text}");
@@ -1051,7 +1210,7 @@ b.close()
                 socket_path.display()
             );
             let mut command = SandboxPolicy::WorkspaceWrite
-                .shell(&text, (&ws, &ws_dir), std::iter::empty())
+                .shell(&text, (&ws, &ws_dir), std::iter::empty(), crate::platform::ShellType::Auto)
                 .unwrap();
             let (ok, output) = run(&mut command);
             assert!(ok, "explicit deny did not deny every network path: {output}");
@@ -1078,7 +1237,7 @@ mod windows_tests {
         for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::ReadOnly] {
             assert_eq!(policy.backend(), "unavailable");
             let error = policy
-                .shell("echo ran> marker.txt", (&path, &root), std::iter::empty())
+                .shell("echo ran> marker.txt", (&path, &root), std::iter::empty(), crate::platform::ShellType::Auto)
                 .err()
                 .expect("refused");
             let error = error.to_string();
@@ -1089,7 +1248,7 @@ mod windows_tests {
             assert!(!path.join("marker.txt").exists(), "{policy:?} started a command");
         }
         let mut command = SandboxPolicy::Off
-            .shell("echo ran> marker.txt", (&path, &root), std::iter::empty())
+            .shell("echo ran> marker.txt", (&path, &root), std::iter::empty(), crate::platform::ShellType::Auto)
             .unwrap();
         let output = command.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

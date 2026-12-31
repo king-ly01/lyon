@@ -134,31 +134,97 @@ pub struct Registry {
 }
 
 fn sanitize_tool_schema(schema: &Value) -> Value {
-    let mut obj = schema
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    obj.insert("type".into(), json!("object"));
+    sanitize_schema_node(schema, true)
+}
+
+/// One schema object with the forbidden keywords dropped at this depth and every depth
+/// below (property and array item schemas), and `required` pruned to declared properties.
+/// The top level is the tool's object; a nested node keeps its own type, and an object
+/// node still lists its properties.
+fn sanitize_schema_node(schema: &Value, top: bool) -> Value {
+    let Some(map) = schema.as_object() else { return schema.clone() };
+    let mut obj = map.clone();
+    if top {
+        obj.insert("type".into(), json!("object"));
+    }
     for forbidden in ["oneOf", "anyOf", "allOf", "enum", "const", "not"] {
         obj.remove(forbidden);
     }
-    if !obj.get("properties").is_some_and(Value::is_object) {
+    let object = top || obj.get("type").and_then(Value::as_str) == Some("object");
+    if object && !obj.get("properties").is_some_and(Value::is_object) {
         obj.insert("properties".into(), json!({}));
     }
-    if let Some(props) = obj.get("properties").and_then(Value::as_object).cloned()
-        && let Some(req) = obj.get("required").and_then(Value::as_array) {
-            let filtered: Vec<Value> = req
-                .iter()
-                .filter(|v| v.as_str().is_some_and(|k| props.contains_key(k)))
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
-                obj.remove("required");
-            } else {
-                obj.insert("required".into(), Value::Array(filtered));
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for (_, value) in props.iter_mut() {
+            *value = sanitize_schema_node(value, false);
+        }
+    }
+    match obj.get_mut("items") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                *item = sanitize_schema_node(item, false);
             }
         }
+        Some(items) => *items = sanitize_schema_node(items, false),
+        None => (),
+    }
+    if object
+        && let Some(req) = obj.get("required").and_then(Value::as_array).cloned()
+        && let Some(props) = obj.get("properties").and_then(Value::as_object)
+    {
+        let filtered: Vec<Value> = req
+            .iter()
+            .filter(|v| v.as_str().is_some_and(|k| props.contains_key(k)))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            obj.remove("required");
+        } else {
+            obj.insert("required".into(), Value::Array(filtered));
+        }
+    }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::sanitize_tool_schema;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_recursive_schema_sanitize_rb7() {
+        let schema = json!({
+            "type": "object",
+            "oneOf": [{"type": "object"}],
+            "required": ["path", "ghost"],
+            "properties": {
+                "path": {"type": "string", "enum": ["a", "b"]},
+                "mode": {"anyOf": [{"type": "string"}], "type": "string"},
+                "filters": {"type": "array", "items": {"type": "object", "required": ["k", "lost"], "const": {}, "properties": {"k": {"type": "string"}}}},
+                "nested": {"type": "object", "required": ["inner"], "properties": {"inner": {"type": "number", "not": {}}}}
+            }
+        });
+        let clean = sanitize_tool_schema(&schema);
+        assert_eq!(clean["type"], "object");
+        assert!(clean.get("oneOf").is_none());
+        assert_eq!(clean["required"], json!(["path"]));
+        assert_eq!(clean["properties"]["path"]["type"], "string");
+        assert!(clean["properties"]["path"].get("enum").is_none());
+        assert!(clean["properties"]["mode"].get("anyOf").is_none());
+        assert_eq!(clean["properties"]["mode"]["type"], "string");
+        let items = &clean["properties"]["filters"]["items"];
+        assert_eq!(items["required"], json!(["k"]));
+        assert!(items.get("const").is_none());
+        assert_eq!(items["properties"]["k"]["type"], "string");
+        let nested = &clean["properties"]["nested"];
+        assert_eq!(nested["required"], json!(["inner"]));
+        assert!(nested["properties"]["inner"].get("not").is_none());
+        // A nested scalar keeps its shape; the tool's own top level is always an object
+        // listing its properties, empty when the server declared none.
+        let scalar = sanitize_tool_schema(&json!({"type": "object", "properties": {"n": {"type": "string"}}}));
+        assert_eq!(scalar["properties"]["n"]["type"], "string");
+        assert!(sanitize_tool_schema(&json!({}))["properties"].as_object().is_some_and(|p| p.is_empty()));
+    }
 }
 
 impl Registry {

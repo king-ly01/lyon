@@ -26,7 +26,9 @@ fn unified_tasks_and_shell_normalize_before_authorization() {
     assert_eq!(name, "background_run");
     assert_eq!(args, json!({"command":"echo ok"}));
     assert!(normalized("shell", json!({"command":"x","background":true,"mode":"foreground"})).is_err());
-    assert!(normalized("shell", json!({"command":"x","background":true,"timeout_secs":5})).is_err());
+    let (name, args) = normalized("shell", json!({"command":"x","background":true,"timeout_secs":5})).unwrap();
+    assert_eq!((name.as_str(), &args), ("background_run", &json!({"command":"x","timeout_secs":5})));
+    assert!(normalized("shell", json!({"command":"x","background":true,"nope":1})).is_err());
     assert!(normalized("shell", json!({"command":"","background":true})).is_err());
     assert!(normalized("shell", json!({"command":"x","background":"yes"})).is_err());
 }
@@ -983,6 +985,7 @@ use super::*;
 include!("round39.rs");
 include!("round43.rs");
 include!("round64.rs");
+include!("round72.rs");
 include!("provider_failover.rs");
 
 #[tokio::test]
@@ -4510,7 +4513,7 @@ async fn r64_free_page_at_the_exact_tool_limit_is_still_admitted() {
     // free, so the budget gate must look at `free` *after* the page is known to be
     // free: the page runs even though `charged == tool_limit`.
     let engine = fixture.writable_engine().with_max_tool_calls(1);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "inspect");
     fixture.request().await.answer(call_as("w", "write_file", json!({"path":"note.txt","content":"a\n"})));
     let next = fixture.request().await;
@@ -4540,7 +4543,7 @@ async fn r64_read_tasks_and_pagination_are_free_under_a_zero_read_cap() {
     let id = fixture.store.create("read cap zero").await.unwrap();
     let mut engine = fixture.writable_engine().with_max_tool_calls(6);
     engine.max_read_calls = Some(0);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "inspect");
     let calls = [
         call_as("t", "read_tasks", json!({})),
@@ -4565,7 +4568,7 @@ async fn r64_pagination_is_free_for_the_first_64_calls_then_charged() {
     // The 64 free calls must not burn a 1-call tool budget; the 65th is charged but
     // still fits, so it runs too.
     let engine = fixture.writable_engine().with_max_tool_calls(1);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "inspect");
     let page = |i: usize| {
         call_as(&format!("p{i}"), "read_tool_output", json!({"output_id":spill}))["tool_calls"][0]
@@ -4606,7 +4609,7 @@ async fn r64_pagination_is_not_paused_by_the_read_budget_gate() {
     let id = fixture.store.create("paging gate").await.unwrap();
     // At three quarters of the budget reads are paused, but paging back a spill is not.
     let engine = fixture.writable_engine().with_max_tool_calls(8);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "修改 input.txt");
     for index in 0..7 {
         fixture.request().await.answer(json!({"role":"assistant","content":null,
@@ -4675,7 +4678,7 @@ async fn r64_pagination_is_free_under_the_reserve_guard_and_refused_pages_keep_t
     // the workspace: it stays admitted, and the free slot is only spent on a page
     // that actually runs.
     let engine = fixture.writable_engine().with_max_tool_calls(6);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let task = start(&engine, &id, "wrap up");
     fixture.request().await.answer(call_as("w", "write_file", json!({"path":"note.txt","content":"a\n"})));
     let mut next = fixture.request().await;
@@ -4726,7 +4729,7 @@ async fn r64_free_pages_survive_the_final_verification_reserve_and_refusals_keep
         .with_permissions(Permissions { write: Level::Allow, shell: Level::Allow, ..Permissions::default() })
         .with_verification("standard", "code")
         .with_max_tool_calls(6);
-    let spill = r64_spill(&engine, &id, 300);
+    let spill = r64_spill(&engine, &id, 500);
     let page = |id: &str, line: usize| {
         call_as(id, "read_tool_output", json!({"output_id":spill,"offset_line":line}))["tool_calls"][0].clone()
     };
@@ -10040,6 +10043,42 @@ fn p1_r2_tool_router_fails_closed_and_kv_cache_guard_persists() {
     assert_eq!(stats.1, 1);
     assert_eq!(stats.2, 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn active_tool_surface_under_15_cap() {
+    use std::collections::HashSet;
+    let names = [
+        "read_file", "edit_file", "write_file", "apply_patch", "list_dir", "find_files", "grep_search", "load_skill",
+        "web_search", "web_fetch", "browser", "office_create", "shell", "desktop_windows", "desktop_observe",
+        "desktop_act", "update_tasks", "delegate", "read_tool_output", "mcp_github_issues", "recall_memory",
+        "code_symbols", "repo_map",
+    ];
+    let defs: Vec<Value> = names
+        .iter()
+        .map(|name| json!({"type": "function", "function": {"name": name, "description": format!("{name} tool"), "parameters": {"type": "object", "properties": {}}}}))
+        .collect();
+    let known: HashSet<&str> = names.iter().copied().collect();
+    let deny: Vec<String> = Vec::new();
+    // Whatever cap is asked for, the active surface stays in the 8..=15 band, holds only
+    // known names, and never repeats one.
+    for cap in [None, Some(8), Some(12), Some(15), Some(16), Some(40)] {
+        for intent in [
+            "summarise the repository",
+            "debug rust code and edit source files",
+            "desktop screenshot window restore and click",
+            "general task",
+        ] {
+            let (routed, _) = route_tool_definitions_for_intent(&defs, "t_cap", intent, &deny, cap);
+            assert!((8..=15).contains(&routed.len()), "cap={cap:?} intent={intent} routed {} tools", routed.len());
+            let mut seen = HashSet::new();
+            for def in &routed {
+                let name = def["function"]["name"].as_str().unwrap();
+                assert!(known.contains(name), "name drift: {name}");
+                assert!(seen.insert(name), "{name} routed twice");
+            }
+        }
+    }
 }
 
 #[test]

@@ -423,6 +423,26 @@ const PART_LIMIT: usize = 1024;
 /// One Gemini stream's state: candidate 0's parts in provider order, usage merged
 /// by replacement, STOP required before the stream ends and nothing but metadata
 /// after it.
+/// The arguments of a completed `partialArgs` stream: object fragments merge into one
+/// object, anything else is the JSON text they spell, which must parse to an object.
+fn assemble_fragments(fragments: Vec<Value>) -> Result<Value> {
+    if fragments.iter().all(Value::is_object) {
+        let mut merged = serde_json::Map::new();
+        for fragment in fragments {
+            merged.extend(fragment.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        return Ok(Value::Object(merged));
+    }
+    let text: String = fragments
+        .iter()
+        .map(|fragment| match fragment {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .collect();
+    serde_json::from_str(&text).ok().filter(Value::is_object).ok_or_else(|| "invalid tool call arguments".into())
+}
+
 pub(super) struct State<'a> {
     pub out: Out<'a>,
     ids: Ids,
@@ -431,6 +451,8 @@ pub(super) struct State<'a> {
     calls: Vec<Value>,
     /// Every id this reply allocated or kept, so a repeated upstream id is refused.
     allocated: Vec<String>,
+    /// The call whose `partialArgs` are still streaming: its name and fragments so far.
+    pending: Option<(String, Vec<Value>)>,
     usage: wire::Counters<5>,
     stopped: bool,
     /// The candidate stopped at its output limit; the text it produced is kept.
@@ -447,6 +469,7 @@ impl<'a> State<'a> {
             text: String::new(),
             calls: Vec::new(),
             allocated: Vec::new(),
+            pending: None,
             usage: Default::default(),
             stopped: false,
             cut: false,
@@ -470,6 +493,7 @@ impl<'a> State<'a> {
 
     pub(super) async fn finish(&mut self, tx: &Sender<Event>) -> Result<Reply> {
         if !self.stopped { return Err("truncated model stream".into()); }
+        if self.pending.is_some() { return Err("model tool call never completed".into()); }
         if self.text.is_empty() && self.calls.is_empty() { return Err("empty model response".into()); }
         self.out.end_thought(tx).await?;
         self.out.flush(tx).await?;
@@ -528,19 +552,50 @@ impl<'a> State<'a> {
     /// One part of candidate 0: thought text is progress, text is the answer, a
     /// function call is one complete structured call. Signatures are kept beside
     /// every kind, exactly as they arrived.
+    /// Gemini 3 streams long arguments as `partialArgs` chunks under `willContinue`:
+    /// they accumulate per call until the chunk that says the call is complete, and
+    /// only that chunk produces a call. A plain complete call passes through as is.
+    fn complete_call<'c>(&mut self, call: &'c Value) -> Result<Option<std::borrow::Cow<'c, Value>>> {
+        if call.get("id").is_some_and(|v| v.as_str().is_none_or(|id| id.trim().is_empty())) {
+            return Err("invalid tool call".into());
+        }
+        let continues = call.get("willContinue").and_then(Value::as_bool);
+        let fragments = match call.get("partialArgs") {
+            None => Vec::new(),
+            Some(Value::Array(fragments)) => fragments.clone(),
+            Some(_) => return Err("invalid tool call".into()),
+        };
+        if continues.is_none() && call.get("willContinue").is_some() {
+            return Err("invalid tool call".into());
+        }
+        if continues.is_none() && fragments.is_empty() {
+            return Ok(Some(std::borrow::Cow::Borrowed(call)));
+        }
+        let name = call["name"].as_str().filter(|name| !name.is_empty()).ok_or("invalid tool call")?.to_owned();
+        match &mut self.pending {
+            None => self.pending = Some((name, fragments)),
+            Some((known, seen)) if *known == name => seen.extend(fragments),
+            Some(_) => return Err("invalid tool call".into()),
+        }
+        if continues != Some(false) {
+            return Ok(None);
+        }
+        let (name, fragments) = self.pending.take().ok_or("invalid tool call")?;
+        let args = assemble_fragments(fragments)?;
+        Ok(Some(std::borrow::Cow::Owned(json!({"name": name, "args": args, "id": call["id"]}))))
+    }
+
     async fn part(&mut self, part: &Value, tx: &Sender<Event>) -> Result<()> {
         if self.parts.len() >= PART_LIMIT { return Err("too many model stream parts".into()); }
         let signature = part.get("thoughtSignature").filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
         if let Some(call) = part.get("functionCall") {
             // Do not interpret an incomplete argument stream as a complete call,
             // or silently fall through to text on a malformed oneof.
-            if !call.is_object() || part.get("text").is_some()
-                || call.get("willContinue").is_some_and(|v| v != false)
-                || call.get("partialArgs").is_some()
-                || call.get("id").is_some_and(|v| v.as_str().is_none_or(|id| id.trim().is_empty()))
-            {
+            if !call.is_object() || part.get("text").is_some() {
                 return Err("invalid tool call".into());
             }
+            let Some(completed) = self.complete_call(call)? else { return Ok(()) };
+            let call: &Value = &completed;
             self.out.end_thought(tx).await?;
             self.out.emitted = true;
             let name = call["name"].as_str().filter(|n| !n.trim().is_empty()).ok_or("invalid tool call")?;
@@ -999,6 +1054,29 @@ mod tests {
     }
 
     #[test]
+    fn partial_args_accumulate_until_the_call_completes() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let secrets = Secrets::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut state = State::new(&secrets, Ids::new(Api::Gemini, &[]), None, Instant::now());
+        // Gemini 3 streams a long argument object as fragments under `willContinue`.
+        runtime.block_on(state.part(&json!({"functionCall":{"name":"read","partialArgs":[{"path":"a"}],"willContinue":true}}), &tx)).unwrap();
+        runtime.block_on(state.part(&json!({"functionCall":{"name":"read","partialArgs":[{"full":true}],"willContinue":true}}), &tx)).unwrap();
+        assert!(state.calls.is_empty(), "nothing dispatches while the call streams");
+        // The chunk that says the call is complete emits exactly one call, fragments merged.
+        runtime.block_on(state.part(&json!({"functionCall":{"name":"read","partialArgs":[],"willContinue":false}}), &tx)).unwrap();
+        assert_eq!(state.calls.len(), 1);
+        let args: Value = serde_json::from_str(state.calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"path":"a","full":true}));
+        // Non-object fragments are the JSON text they spell, or nothing dispatches.
+        let mut state = State::new(&secrets, Ids::new(Api::Gemini, &[]), None, Instant::now());
+        runtime.block_on(state.part(&json!({"functionCall":{"name":"read","partialArgs":["{\"path\":","\"b\""],"willContinue":true}}), &tx)).unwrap();
+        runtime.block_on(state.part(&json!({"functionCall":{"name":"read","partialArgs":["}"],"willContinue":false}}), &tx)).unwrap();
+        let args: Value = serde_json::from_str(state.calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"path":"b"}));
+    }
+
+    #[test]
     fn incomplete_calls_cannot_dispatch_or_degrade_to_text() {
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let secrets = Secrets::new(None);
@@ -1006,8 +1084,6 @@ mod tests {
         for part in [
             json!({"functionCall":null,"text":"fallback"}),
             json!({"functionCall":{"name":"read","args":{}},"text":"mixed"}),
-            json!({"functionCall":{"name":"read","willContinue":true}}),
-            json!({"functionCall":{"name":"read","partialArgs":[{}]}}),
             json!({"functionCall":{"name":"read","args":null}}),
             json!({"functionCall":{"name":"read","id":42}}),
             json!({"functionCall":{"name":"  "}}),
@@ -1015,6 +1091,19 @@ mod tests {
             let mut state = State::new(&secrets, Ids::new(Api::Gemini, &[]), None, Instant::now());
             assert!(runtime.block_on(state.part(&part, &tx)).is_err(), "{part}");
             assert!(state.calls.is_empty());
+        }
+        // A streamed call that never completes is held, dispatches nothing, degrades to
+        // no text, and fails the stream at its end.
+        for part in [
+            json!({"functionCall":{"name":"read","willContinue":true}}),
+            json!({"functionCall":{"name":"read","partialArgs":[{}]}}),
+        ] {
+            let mut state = State::new(&secrets, Ids::new(Api::Gemini, &[]), None, Instant::now());
+            assert!(runtime.block_on(state.part(&part, &tx)).is_ok(), "{part}");
+            assert!(state.calls.is_empty() && state.text.is_empty(), "{part}");
+            state.stopped = true;
+            let error = runtime.block_on(state.finish(&tx)).unwrap_err().to_string();
+            assert!(error.contains("never completed"), "{error}");
         }
         let body = json!({"tools":[{"functionDeclarations":[{"name":"read_tasks"},
             {"name":"read", "parameters":{"required":["path"]}}]}]});

@@ -665,3 +665,39 @@
             "the permission check sees the path as written"
         );
     }
+
+#[test]
+fn patch_fold_preserves_blank_lines() {
+    let root = Root::new();
+    fs::write(root.0.join("a"), "one\n\ntwo\n").unwrap();
+    // A hunk whose context lost the blank line must not match: applying it would
+    // swallow the blank line the file still has.
+    let swallowed = "*** Begin Patch\n*** Update File: a\n@@\n one\n-two\n+2\n*** End Patch\n";
+    let error = root.tools().apply_patch(swallowed).unwrap_err();
+    assert!(error.to_string().contains("hunk context not found"), "{error}");
+    assert_eq!(fs::read_to_string(root.0.join("a")).unwrap(), "one\n\ntwo\n");
+    // Indentation and spacing differences are still forgiven; the blank line is kept.
+    let kept = "*** Begin Patch\n*** Update File: a\n@@\n   one\n \n two\n+three\n*** End Patch\n";
+    root.tools().apply_patch(kept).unwrap();
+    assert_eq!(fs::read_to_string(root.0.join("a")).unwrap(), "one\n\ntwo\nthree\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cow_hardlink_write_preserves_original_inode() {
+    // A workspace file with other names is replaced, never rewritten in place: the
+    // other names keep their bytes and their inode, the write is a copy-on-write.
+    let base = std::env::temp_dir().join(format!("lyon-cow-{}-{}", std::process::id(), platform::serial()));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = platform::create_absolute_dir(&base).unwrap();
+    dir.write("a", b"one\n", None).unwrap();
+    std::fs::hard_link(base.join("a"), base.join("b")).unwrap();
+    let inode = |path: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap());
+    let before = inode(&base.join("b"));
+    dir.write("a", b"two\n", None).unwrap();
+    assert_eq!(std::fs::read_to_string(base.join("a")).unwrap(), "two\n");
+    assert_eq!(std::fs::read_to_string(base.join("b")).unwrap(), "one\n");
+    assert_eq!(inode(&base.join("b")), before);
+    assert_ne!(inode(&base.join("a")), before);
+    let _ = std::fs::remove_dir_all(&base);
+}

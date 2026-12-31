@@ -15,6 +15,33 @@ fn responses_retry_boundary_checks_all_calls() {
     assert!(decoder.attempt_committed());
 }
 
+#[tokio::test]
+async fn max_tool_calls_boundary_consistent_rb4() {
+    let cap = crate::engine::MAX_TOOL_CALLS;
+    // One cap, two boundaries: the decoder accepts the index of the last call a full
+    // batch may hold and refuses the next one, which is the single call over the limit
+    // the executor refuses — so a batch of exactly `cap` calls runs, and no more.
+    assert!(crate::engine::tool_call_index_in_cap(cap as u64 - 1));
+    assert!(!crate::engine::tool_call_index_in_cap(cap as u64));
+    assert!(crate::engine::tool_batch_in_cap(cap));
+    assert!(!crate::engine::tool_batch_in_cap(cap + 1));
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let mut decoder = Decoder::default();
+    let chunk = |index: usize| {
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":index,"id":"c","type":"function","function":{"name":"read_file","arguments":"{}"}}
+        ]}}]})
+        .to_string()
+    };
+    decoder.data = chunk(cap - 1);
+    decoder.event(&tx).await.unwrap();
+    assert!(decoder.calls.contains_key(&(cap - 1)));
+    decoder.data = chunk(cap);
+    let error = decoder.event(&tx).await.unwrap_err().to_string();
+    assert!(error.contains("invalid tool index"), "{error}");
+    assert_eq!(decoder.calls.len(), 1, "the refused call is not recorded");
+}
+
 #[test]
 fn authenticated_http_is_local_only() {
     assert!(Model::new("http://example.org/v1", Some("fake".into()), "test").is_err());

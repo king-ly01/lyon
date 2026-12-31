@@ -113,7 +113,7 @@ impl Rpc {
             .map(|arg| quote(&arg))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut child = tools.shell_std(&line)?
+        let mut child = tools.shell_std(&line, crate::platform::ShellType::Auto)?
             .current_dir(&p.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

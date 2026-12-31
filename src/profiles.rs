@@ -439,6 +439,22 @@ impl Config {
         if let Some(name) = matches.values().next() {
             return self.resolve_with_model(name, spec, credential);
         }
+        // A bare `-m <model>` names no profile: a profile that lists the model in its own
+        // saved fallback chain or model-effort table is the one that knows the endpoint.
+        let named: Vec<&String> = self
+            .profiles
+            .iter()
+            .filter(|(_, profile)| {
+                profile.fallback.iter().any(|entry| entry.trim() == spec)
+                    || profile.model_efforts.contains_key(spec)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        match named.as_slice() {
+            [] => {}
+            [name] => return self.resolve_with_model(name, spec, credential),
+            _ => return Err("ambiguous model ID; specify --profile or profile/model".into()),
+        }
         if let Some((name, id)) = spec.split_once('/') && self.profiles.contains_key(name) {
             return self.resolve_with_model(name, id, credential);
         }

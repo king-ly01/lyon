@@ -2857,7 +2857,7 @@ async fn find_files_matches_sorted_and_skips_unsafe_trees() {
     }
     for args in [
         json!({"pattern":""}),
-        json!({"pattern":"x","path":"src"}),
+        json!({"pattern":"x","path":1}),
         json!({"query":"x"}),
         json!({"pattern":1}),
     ] {
@@ -3414,6 +3414,14 @@ async fn workspace_write_uses_private_tmp_and_leaves_no_residue() {
 }
 
 #[tokio::test]
+async fn shell_keeps_sigpipe_exit_code_141() {
+    let root = Root::new();
+    let tools = root.tools(false, true);
+    let result: Value = serde_json::from_str(&call(&tools, "shell", json!({"command":"yes | head -1"})).await.unwrap()).unwrap();
+    assert_eq!(result["status"], 141, "a SIGPIPE'd step reports 141, never swallowed: {result}");
+}
+
+#[tokio::test]
 async fn shell_has_clean_environment_and_correct_cwd() {
     let root = Root::new();
     let tools = root.tools(false, true);
@@ -3434,6 +3442,7 @@ async fn shell_has_clean_environment_and_correct_cwd() {
             matches!(
                 name,
                 "PATH" | "PWD" | "SHLVL" | "_" | "HOME" | "USER" | "LANG" | "TMPDIR" | "TEMP" | "TMP" | "PLAYWRIGHT_BROWSERS_PATH" | "LYON_PSTACK_CHILD"
+                    | "GOCACHE" | "CARGO_TARGET_DIR" | "NPM_CONFIG_CACHE" | "PIP_CACHE_DIR"
             ),
             "unexpected inherited variable: {name}"
         );
@@ -4086,7 +4095,8 @@ fn atomic_config_creates_private_directories_and_replaces_files_in_place() {
 
     std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
     atomic_config(&dir.join("mcp.json"), b"{}\n").unwrap();
-    assert_eq!(mode(&dir), 0o700);
+    // An existing directory keeps its mode: only directories Lyon creates are closed.
+    assert_eq!(mode(&dir), 0o755);
     assert_eq!(mode(&xdg), before);
     assert_eq!(mode(&dir.join("keys")), 0o700);
     std::fs::remove_dir_all(&xdg).unwrap();
@@ -4812,13 +4822,6 @@ async fn added_directories_are_reachable_by_alias_and_absolute_prefix_only() {
         "@".to_owned(),
         outside.0.join("secret").to_str().unwrap().to_owned(),
         format!("{}/notes.txt", outside.0.canonicalize().unwrap().display()),
-        root.0
-            .join("main.txt")
-            .canonicalize()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned(),
     ] {
         let error = read(&tools, path.clone()).await.unwrap_err();
         assert!(
@@ -4833,6 +4836,19 @@ async fn added_directories_are_reachable_by_alias_and_absolute_prefix_only() {
     for path in [at("link"), at("hard"), at("escape/secret"), at("link/")] {
         assert!(read(&tools, path.clone()).await.is_err(), "{path}");
     }
+    // A workspace-local absolute path is one spelling of the same relative path.
+    let absolute = |path: std::path::PathBuf| {
+        path.canonicalize().unwrap().to_str().unwrap().to_owned()
+    };
+    assert_eq!(read(&tools, absolute(root.0.join("main.txt"))).await.unwrap(), "1: main\n");
+    assert_eq!(
+        read(&tools, format!(r"\\?\{}", absolute(root.0.join("main.txt")))).await.unwrap(),
+        "1: main\n"
+    );
+    assert_eq!(
+        read(&tools, absolute(extra.0.join("sub/deep.txt"))).await.unwrap(),
+        "1: deep\n"
+    );
     assert_eq!(
         std::fs::read_to_string(outside.0.join("secret")).unwrap(),
         "SECRET"
@@ -5172,3 +5188,62 @@ async fn r64_overwriting_a_file_over_the_write_limit_is_refused_before_any_chang
 
 #[cfg(all(test, windows))]
 mod windows;
+
+#[test]
+fn unified_shell_background_with_timeout_and_aliases() {
+    let mut call = serde_json::json!({"type":"function","function":{"name":"shell","arguments":serde_json::json!({
+        "command":"make","background":true,"timeout_secs":30,
+        "sandbox_permissions":"require_escalated","justification":"slow build","cwd":"sub"
+    }).to_string()}});
+    crate::engine::normalize_unified_call(&mut call).unwrap();
+    assert_eq!(call["function"]["name"], "background_run");
+    let args: serde_json::Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["timeout_secs"], 30);
+    assert_eq!(args["cwd"], "sub");
+    assert_eq!(args["justification"], "slow build");
+    assert!(args.get("background").is_none());
+    let mut extra = serde_json::json!({"type":"function","function":{"name":"shell","arguments":serde_json::json!({"command":"make","background":true,"nope":1}).to_string()}});
+    assert!(crate::engine::normalize_unified_call(&mut extra).is_err());
+    let map = serde_json::json!({"pattern":"*.rs","path":"src"}).as_object().unwrap().clone();
+    crate::tools::files::validate("find_files", &map).unwrap();
+    let unknown = serde_json::json!({"pattern":"*.rs","root":"src"}).as_object().unwrap().clone();
+    assert!(crate::tools::files::validate("find_files", &unknown).is_err());
+    assert_eq!(crate::tools::files::find_scope(Some("src")).unwrap().as_deref(), Some("src/"));
+    assert_eq!(crate::tools::files::find_scope(None).unwrap(), None);
+    let input = serde_json::json!({"input":"*** Begin Patch\n"});
+    crate::tools::files::validate("apply_patch", input.as_object().unwrap()).unwrap();
+    assert_eq!(crate::tools::files::patch_argument(&input).unwrap(), "*** Begin Patch\n");
+    let patch = serde_json::json!({"patch":"*** Begin Patch\n"});
+    assert_eq!(crate::tools::files::patch_argument(&patch).unwrap(), "*** Begin Patch\n");
+    assert!(crate::tools::files::patch_argument(&serde_json::json!({})).is_err());
+}
+
+#[test]
+fn workspace_absolute_and_extended_path_normalization() {
+    let root = if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\work\ws")
+    } else {
+        std::path::PathBuf::from("/work/ws")
+    };
+    let file = if cfg!(windows) {
+        r"C:\work\ws\sub\note.txt".to_owned()
+    } else {
+        "/work/ws/sub/note.txt".to_owned()
+    };
+    let cases = [
+        (file.clone(), "sub/note.txt"),
+        (format!(r"\\?\{file}"), "sub/note.txt"),
+        (r"@lib\src\x.rs".to_owned(), "@lib/src/x.rs"),
+    ];
+    for (spelling, expected) in cases {
+        let mut args = serde_json::json!({"path": spelling});
+        crate::tools::files::normalize_call_path(&root, &mut args);
+        assert_eq!(args["path"], expected, "{spelling}");
+    }
+    let mut untouched = serde_json::json!({"path": "sub/note.txt"});
+    crate::tools::files::normalize_call_path(&root, &mut untouched);
+    assert_eq!(untouched["path"], "sub/note.txt");
+    let map = serde_json::json!({"path": file}).as_object().unwrap().clone();
+    assert!(crate::tools::files::validate("read_file", &map).is_ok());
+}

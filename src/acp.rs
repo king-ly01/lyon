@@ -86,6 +86,40 @@ impl AcpRuntimeState {
         self.next_req_seq += 1;
         format!("{prefix}_{}", self.next_req_seq)
     }
+
+    /// Finalizes one finished turn. The completed entry is removed so the `Engine`
+    /// (and with it the pinned `Tools`/`Dir` FDs and HTTP client) is dropped at
+    /// completion instead of being retained in `active_turns` forever. A stale
+    /// completion of an already-replaced turn leaves the current turn untouched.
+    fn finish_turn(&mut self, session_id: &str, turn_id: &str, cancelled: bool) -> Option<String> {
+        if !self
+            .active_turns
+            .get(session_id)
+            .is_some_and(|a| a.turn_id == turn_id)
+        {
+            return None;
+        }
+        self.active_turns.remove(session_id);
+        self.pending_approvals
+            .retain(|_, p| !(p.session_id == session_id && p.turn_id == turn_id));
+        self.pending_questions
+            .retain(|_, p| !(p.session_id == session_id && p.turn_id == turn_id));
+        if cancelled {
+            return None;
+        }
+        let next = self
+            .followups
+            .get_mut(session_id)
+            .and_then(VecDeque::pop_front);
+        if self
+            .followups
+            .get(session_id)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.followups.remove(session_id);
+        }
+        next
+    }
 }
 
 pub(crate) struct LyonAcpHandler {
@@ -425,30 +459,11 @@ impl LyonAcpHandler {
 
             let next_followup = {
                 let mut guard = state_run.lock().unwrap_or_else(|e| e.into_inner());
-                let is_current = guard
-                    .active_turns
-                    .get(&sid_run)
-                    .is_some_and(|a| a.turn_id == tid_run);
-                if is_current {
-                    if let Some(active) = guard.active_turns.get_mut(&sid_run) {
-                        active.running = false;
-                        active.steering.close();
-                    }
-                    guard
-                        .pending_approvals
-                        .retain(|_, p| !(p.session_id == sid_run && p.turn_id == tid_run));
-                    guard
-                        .pending_questions
-                        .retain(|_, p| !(p.session_id == sid_run && p.turn_id == tid_run));
-                }
-                if cancelled_run.load(Ordering::Acquire) || !is_current {
-                    None
-                } else {
-                    guard
-                        .followups
-                        .get_mut(&sid_run)
-                        .and_then(VecDeque::pop_front)
-                }
+                guard.finish_turn(
+                    &sid_run,
+                    &tid_run,
+                    cancelled_run.load(Ordering::Acquire),
+                )
             };
 
             match res {
@@ -752,9 +767,10 @@ impl SessionHandler for LyonAcpHandler {
         let turn_id = active.turn_id.clone();
         active.cancelled.store(true, Ordering::Release);
         active.steering.close();
-        if let Some(ref job) = active.engine_job {
+        if let Some(job) = active.engine_job.take() {
             let _ = job.try_cancel();
         }
+        active.task = None;
         active.running = false;
         guard
             .pending_approvals
@@ -872,7 +888,7 @@ impl SessionHandler for LyonAcpHandler {
                 .filter_map(|active| {
                     active.cancelled.store(true, Ordering::Release);
                     active.steering.close();
-                    if let Some(ref job) = active.engine_job {
+                    if let Some(job) = active.engine_job.take() {
                         let _ = job.try_cancel();
                     }
                     active.running = false;
@@ -912,4 +928,97 @@ pub(crate) fn run_stdio(
     let mut server = AcpServer::new(handler).with_events(event_rx);
     rt.block_on(server.run_stdio())
         .map_err(|e| format!("acp server error: {e}").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Serializes the FD-counting tests: both build engines and stores, and the
+    /// global `/proc/self/fd` count is only meaningful while no sibling test does.
+    static FD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lyon_acp_fd_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp root");
+        dir
+    }
+
+    /// A real turn holding a real `Engine` that owns `Tools` (pinned `Dir` FD), plus a
+    /// probe reporting how many handles to that `Dir` still exist.
+    fn engine_turn(root: &Path, rt: &tokio::runtime::Runtime) -> (ActiveTurn, impl Fn() -> usize) {
+        let tools = Tools::new(root, true, true).expect("tools");
+        let dir = Arc::clone(&tools.root);
+        let store = Store::open(&root.join("unit.db")).expect("store");
+        let model = Model::new("http://127.0.0.1:1/v1", None, "test").expect("model");
+        let engine = Engine::new(model, store, Some(tools.clone()), 4)
+            .expect("engine")
+            .local(tools);
+        let job = engine.cancellable_job();
+        let steering = job.steering().clone();
+        drop(engine);
+        (
+            ActiveTurn {
+                turn_id: "turn_x".to_owned(),
+                steering,
+                engine_job: Some(job),
+                running: true,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                task: Some(rt.spawn(async {})),
+            },
+            move || Arc::strong_count(&dir),
+        )
+    }
+
+    #[test]
+    fn finishing_a_turn_releases_engine_and_tools() {
+        let _lock = FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let root = temp_root("finish");
+        let (active, retained) = engine_turn(&root, &rt);
+        let mut state = AcpRuntimeState::default();
+        state.active_turns.insert("s1".to_owned(), active);
+        assert!(retained() > 1, "engine must hold the Tools root while running");
+
+        let next = state.finish_turn("s1", "turn_x", false);
+
+        assert_eq!(next, None);
+        assert!(!state.active_turns.contains_key("s1"), "completed turn entry retained");
+        assert_eq!(retained(), 1, "Engine/Tools retained after turn completion");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_sessions_do_not_leak_engine_fds() {
+        let _lock = FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let root = temp_root("repeat");
+        let mut state = AcpRuntimeState::default();
+        #[cfg(target_os = "linux")]
+        let fd_before = std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
+
+        for i in 0..16 {
+            let (active, retained) = engine_turn(&root, &rt);
+            let sid = format!("session_{i}");
+            state.active_turns.insert(sid.clone(), active);
+            assert!(retained() > 1, "session {i} engine did not own Tools");
+            state.finish_turn(&sid, "turn_x", false);
+            assert!(!state.active_turns.contains_key(&sid), "session {i} entry retained");
+            assert_eq!(retained(), 1, "session {i} leaked Engine/Tools");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let fd_after = std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
+            assert!(
+                fd_after.saturating_sub(fd_before) <= 4,
+                "fd leak across repeated sessions: {fd_before} -> {fd_after}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

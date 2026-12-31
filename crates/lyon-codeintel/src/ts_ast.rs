@@ -9,7 +9,7 @@
 //! Grammar tables are optional Cargo features (`grammar-go`, `grammar-rust`, ...): the release
 //! binary links only the enabled tables and resolves every other dialect from a language pack
 //! shared library (`$LYON_GRAMMAR_DIR/libtree-sitter-<lang>.so`, falling back to
-//! `~/.local/share/lyon/grammars/`) via `dlopen`. A dialect that is neither built in nor installed
+//! and the platform user directory) via `dlopen` or `LoadLibraryA`. A dialect that is neither built in nor installed
 //! yields `None` here, so `repomap` transparently falls back to the line scanner.
 
 use std::collections::HashSet;
@@ -51,10 +51,7 @@ pub fn dialect_for(lang: SourceLang, ext: Option<&str>) -> Option<AstDialect> {
 /// Grammar table for `dialect`: the statically linked feature build when enabled, otherwise a
 /// dynamically loaded language pack, otherwise `None` so the caller can fall back.
 fn grammar(dialect: AstDialect) -> Option<tree_sitter::Language> {
-    let language = builtin_grammar(dialect);
-    #[cfg(unix)]
-    let language = language.or_else(|| dynamic_grammar(dialect));
-    language
+    builtin_grammar(dialect).or_else(|| dynamic_grammar(dialect))
 }
 
 /// Statically linked grammar for `dialect`, present only when its Cargo feature is enabled.
@@ -83,7 +80,6 @@ fn builtin_grammar(dialect: AstDialect) -> Option<tree_sitter::Language> {
 }
 
 /// Resolves `dialect` from a language pack shared library, memoized for the process lifetime.
-#[cfg(unix)]
 fn dynamic_grammar(dialect: AstDialect) -> Option<tree_sitter::Language> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -101,7 +97,6 @@ fn dynamic_grammar(dialect: AstDialect) -> Option<tree_sitter::Language> {
 }
 
 /// Language-pack file stem and exported symbol suffix for `dialect`.
-#[cfg(unix)]
 fn dyn_lang_name(dialect: AstDialect) -> &'static str {
     match dialect {
         AstDialect::Rust => "rust",
@@ -113,62 +108,125 @@ fn dyn_lang_name(dialect: AstDialect) -> &'static str {
     }
 }
 
-/// Directories searched for `libtree-sitter-<lang>.so` language packs.
-#[cfg(unix)]
+/// The shared-library suffix of a language pack on this platform.
+const PACK_EXT: &str = if cfg!(windows) {
+    "dll"
+} else if cfg!(target_os = "macos") {
+    "dylib"
+} else {
+    "so"
+};
+
+/// `libtree-sitter-<lang>.<so|dylib|dll>`: the file a language pack is installed as.
+fn pack_filename(lang: &str) -> String {
+    format!("libtree-sitter-{lang}.{PACK_EXT}")
+}
+
+/// Directories searched for language packs: `LYON_GRAMMAR_DIR` first, then the per-user
+/// share directory of each platform.
 fn grammar_search_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LYON_GRAMMAR_DIR") {
         dirs.push(std::path::PathBuf::from(dir));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(std::path::PathBuf::from(home).join(".local/share/lyon/grammars"));
-    }
+    let user = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("lyon").join("grammars"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Library/Application Support/lyon/grammars"))
+    } else {
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share/lyon/grammars"))
+    };
+    dirs.extend(user);
     dirs
 }
 
-/// `dlopen`s `libtree-sitter-<lang>.so` from the grammar directories and wraps its exported
-/// `tree_sitter_<lang>` entry point in a [`tree_sitter::Language`].
+/// A loaded language pack library. The handle is kept open for the rest of the process:
+/// the returned [`tree_sitter::Language`] points into the mapped grammar tables and
+/// would dangle after the library were unloaded.
 #[cfg(unix)]
-fn load_language_pack(lang: &str) -> Option<tree_sitter::Language> {
-    use std::ffi::CString;
+type PackHandle = *mut std::ffi::c_void;
 
-    let filename = format!("libtree-sitter-{lang}.so");
-    let symbol = CString::new(format!("tree_sitter_{lang}")).ok()?;
+/// Opens a language pack with `dlopen`, resolving every symbol eagerly without polluting
+/// the global namespace.
+///
+/// # Safety
+/// `path` must be NUL-terminated.
+#[cfg(unix)]
+unsafe fn open_pack(path: *const std::ffi::c_char) -> Option<PackHandle> {
+    let handle = unsafe { libc::dlopen(path, libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    (!handle.is_null()).then_some(handle)
+}
+
+/// # Safety
+/// `handle` comes from [`open_pack`]; `symbol` is NUL-terminated.
+#[cfg(unix)]
+unsafe fn pack_symbol(handle: PackHandle, symbol: *const std::ffi::c_char) -> Option<unsafe extern "C" fn() -> *const ()> {
+    let sym = unsafe { libc::dlsym(handle, symbol) };
+    (!sym.is_null()).then(|| unsafe { std::mem::transmute(sym) })
+}
+
+#[cfg(windows)]
+type PackHandle = *mut std::ffi::c_void;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn LoadLibraryA(file_name: *const u8) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+}
+
+/// Opens a language pack with `LoadLibraryA`, the ASCII entry point, so no path
+/// conversion is needed.
+///
+/// # Safety
+/// `path` must be NUL-terminated.
+#[cfg(windows)]
+unsafe fn open_pack(path: *const u8) -> Option<PackHandle> {
+    let handle = unsafe { LoadLibraryA(path) };
+    (!handle.is_null()).then_some(handle)
+}
+
+/// # Safety
+/// `handle` comes from [`open_pack`]; `symbol` is NUL-terminated.
+#[cfg(windows)]
+unsafe fn pack_symbol(handle: PackHandle, symbol: *const u8) -> Option<unsafe extern "C" fn() -> *const ()> {
+    let sym = unsafe { GetProcAddress(handle, symbol) };
+    (!sym.is_null()).then(|| unsafe { std::mem::transmute(sym) })
+}
+
+/// Loads `libtree-sitter-<lang>.<ext>` from the grammar directories (`dlopen` on Unix,
+/// `LoadLibraryA` on Windows) and wraps its exported `tree_sitter_<lang>` entry point.
+fn load_language_pack(lang: &str) -> Option<tree_sitter::Language> {
+    let filename = pack_filename(lang);
     for dir in grammar_search_dirs() {
-        let Ok(path) = dir.join(&filename).into_os_string().into_string() else {
-            continue;
+        let path = dir.join(&filename);
+        let Some(bytes) = path.as_os_str().to_str().map(str::as_bytes) else { continue };
+        let mut c_path = Vec::with_capacity(bytes.len() + 1);
+        c_path.extend_from_slice(bytes);
+        c_path.push(0);
+        #[cfg(unix)]
+        let handle = {
+            // SAFETY: `c_path` is NUL-terminated and alive for the call.
+            let path = c_path.as_ptr().cast::<std::ffi::c_char>();
+            unsafe { open_pack(path) }?
         };
-        let Ok(c_path) = CString::new(path) else {
-            continue;
-        };
-        // SAFETY: `c_path` is NUL-terminated and outlives the `dlopen` call; `RTLD_NOW |
-        // RTLD_LOCAL` resolves every symbol eagerly without polluting the global namespace.
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            continue;
-        }
-        // SAFETY: `handle` comes from a successful `dlopen` above and `symbol` is NUL-terminated.
-        let sym = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
-        if sym.is_null() {
-            // SAFETY: `handle` was returned by `dlopen` above and nothing references it after this.
-            unsafe { libc::dlclose(handle) };
-            continue;
-        }
-        // SAFETY: every tree-sitter grammar exports `tree_sitter_<lang>` with the C ABI
-        // `unsafe extern "C" fn() -> *const TSLanguage`, which is exactly what the non-null
-        // `dlsym` result above points to.
-        let language_fn: unsafe extern "C" fn() -> *const () =
-            unsafe { std::mem::transmute(sym) };
+        #[cfg(windows)]
+        // SAFETY: `c_path` is NUL-terminated and alive for the call.
+        let handle = unsafe { open_pack(c_path.as_ptr()) }?;
+        let mut c_symbol = format!("tree_sitter_{lang}").into_bytes();
+        c_symbol.push(0);
+        #[cfg(unix)]
+        // SAFETY: `handle` comes from `open_pack`; `c_symbol` is NUL-terminated.
+        let language_fn = unsafe { pack_symbol(handle, c_symbol.as_ptr().cast()) };
+        #[cfg(windows)]
+        // SAFETY: as above.
+        let language_fn = unsafe { pack_symbol(handle, c_symbol.as_ptr()) };
+        let Some(language_fn) = language_fn else { continue };
         // SAFETY: calling the entry point validates that the library really exports a grammar
         // table before the function pointer is wrapped in a `Language`.
         if unsafe { language_fn() }.is_null() {
-            // SAFETY: as above; nothing references the library after this call.
-            unsafe { libc::dlclose(handle) };
             continue;
         }
-        // The `dlopen` handle is intentionally kept open for the rest of the process: the
-        // returned `Language` points into the mapped grammar tables and would dangle after
-        // `dlclose`.
+        // The handle is intentionally leaked: see [`dynamic_grammar`].
         return Some(tree_sitter::Language::new(unsafe {
             tree_sitter_language::LanguageFn::from_raw(language_fn)
         }));
@@ -464,5 +522,29 @@ fn with_closure() -> u32 {
     #[test]
     fn language_pack_lookup_without_a_shared_library_returns_none() {
         assert!(load_language_pack("lyon-no-such-grammar").is_none());
+    }
+
+    #[test]
+    fn language_pack_file_name_per_platform() {
+        let ext = if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        assert_eq!(pack_filename("python"), format!("libtree-sitter-python.{ext}"));
+        assert_eq!(dyn_lang_name(AstDialect::Tsx), "tsx");
+    }
+
+    #[cfg(feature = "grammars-full")]
+    #[test]
+    fn every_dialect_resolves_a_builtin_grammar() {
+        for dialect in [AstDialect::Rust, AstDialect::Go, AstDialect::Python, AstDialect::JavaScript, AstDialect::TypeScript, AstDialect::Tsx] {
+            let src = match dialect {
+                AstDialect::Rust => "pub fn a() {}",
+                AstDialect::Go => "package a\nfunc a() {}",
+                AstDialect::Python => "def a():\n    pass",
+                AstDialect::JavaScript => "function a() {}",
+                AstDialect::TypeScript => "function a(): void {}",
+                AstDialect::Tsx => "function a() { return <b/>; }",
+            };
+            let parsed = parse(src, dialect).expect("grammar is linked");
+            assert!(parsed.defs.iter().any(|def| def.name == "a"), "{dialect:?}: {:?}", parsed.defs);
+        }
     }
 }

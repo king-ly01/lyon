@@ -49,6 +49,9 @@ const DEFAULT_WAIT: Duration = Duration::from_secs(30);
 /// The longest `action: "wait"` holds a call, whatever `timeout_secs` asks for; the task
 /// itself keeps running and a later call sees how it ended.
 const MAX_WAIT: Duration = Duration::from_secs(600);
+/// How long the pipes may stay open past the child's exit, held by a grandchild that
+/// inherited them, before the task settles without them (Go's `WaitDelay`).
+const DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 /// Why a record from a previous run has no exit status.
 const INTERRUPTED: &str = "The original Lyon host did not record a final status. Execution \
     and side effects are unknown; verify the process and artifacts before retrying. \
@@ -259,10 +262,17 @@ impl Tasks {
                 .filter(|s| !s.trim().is_empty())
         };
         if name == "background_run" {
-            if args.len() != 1 {
+            if args.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "command" | "timeout_secs" | "sandbox_permissions" | "justification" | "cwd"
+                )
+            }) {
                 return Err("invalid background tool arguments".into());
             }
-            return self.start(session, tools, text("command").ok_or("missing command")?);
+            let cwd = text("cwd");
+            let timeout = args.get("timeout_secs").and_then(Value::as_u64);
+            return self.start(session, tools, text("command").ok_or("missing command")?, cwd, timeout);
         }
         if name != "manage_task"
             || args
@@ -287,7 +297,19 @@ impl Tasks {
         }
     }
 
-    fn start(self: &Arc<Self>, session: &str, tools: &Tools, command: &str) -> Result<String> {
+    fn start(
+        self: &Arc<Self>,
+        session: &str,
+        tools: &Tools,
+        command: &str,
+        cwd: Option<&str>,
+        timeout: Option<u64>,
+    ) -> Result<String> {
+        let command = match cwd {
+            Some(cwd) => format!("{}{}", cd_prefix(tools, cwd)?, command),
+            None => command.to_owned(),
+        };
+        let command = command.as_str();
         let slot = self.slot(session);
         let mut guard = lock(&slot);
         let tasks = self.session(session, &slot, &mut guard)?;
@@ -319,6 +341,15 @@ impl Tasks {
         };
         let id = task.id.clone();
         tasks.tasks.push(task);
+        drop(guard);
+        if let Some(seconds) = timeout {
+            let this = Arc::clone(self);
+            let (session, task_id) = (session.to_owned(), id.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds.max(1))).await;
+                let _ = this.status(&session, true, &task_id);
+            });
+        }
         Ok(json!({"task_id":id,"status":"running"}).to_string())
     }
 
@@ -830,20 +861,32 @@ impl Task {
         };
         let session = session.to_owned();
         tokio::spawn(async move {
-            tokio::join!(
-                async {
-                    let exit = child.wait().await;
-                    let mut state = lock(&state);
-                    if state.status == Status::Running {
-                        state.code = exit.as_ref().ok().and_then(|status| status.code());
-                        state.status = if exit.is_ok() { Status::Exited } else { Status::Failed };
-                        state.finished_at = Some(crate::log::now_ms());
-                    }
-                    state.tree.take();
-                },
-                drain(stdout, &state),
-                drain(stderr, &state)
-            );
+            // Go's `WaitDelay`: both pipes are read for as long as the child runs, and
+            // once it has exited they get DRAIN_DEADLINE to reach EOF, so a grandchild
+            // that inherited the write end cannot hold the task open.
+            let mut stdout = spawn_drain(stdout, &state);
+            let mut stderr = spawn_drain(stderr, &state);
+            let exit = child.wait().await;
+            let drained = tokio::time::timeout(DRAIN_DEADLINE, async { tokio::join!(&mut stdout, &mut stderr) })
+                .await
+                .is_ok();
+            if !drained {
+                stdout.abort();
+                stderr.abort();
+                // A cancelled reader ends before the status is final, so the output
+                // never grows past the exit the record reports.
+                let _ = tokio::join!(stdout, stderr);
+            }
+            // The terminal status, and only it, is set once every readable byte is in.
+            {
+                let mut state = lock(&state);
+                if state.status == Status::Running {
+                    state.code = exit.as_ref().ok().and_then(|status| status.code());
+                    state.status = if exit.is_ok() { Status::Exited } else { Status::Failed };
+                    state.finished_at = Some(crate::log::now_ms());
+                }
+                state.tree.take();
+            }
             // The registry may be gone (the session was cleared or Lyon is exiting):
             // then nobody is left to tell, and nothing is written.
             if let Some(tasks) = owner.upgrade() {
@@ -855,6 +898,16 @@ impl Task {
         });
         Ok(task)
     }
+}
+
+/// The pipe reader as its own task, so the exit path can bound how long a
+/// grandchild that inherited the write end may hold the terminal status back.
+fn spawn_drain(
+    pipe: impl AsyncRead + Unpin + Send + 'static,
+    state: &Arc<Mutex<State>>,
+) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move { drain(pipe, &state).await })
 }
 
 async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
@@ -877,3 +930,20 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
 
 #[cfg(test)]
 mod tests;
+
+/// A background task starts in the workspace root, so an explicit `cwd` becomes an
+/// absolute, quoted `cd` in front of the command.
+fn cd_prefix(tools: &Tools, cwd: &str) -> Result<String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() || cwd.contains(['\n', '\r', '\0']) {
+        return Err("invalid cwd".into());
+    }
+    let path = std::path::Path::new(cwd);
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { tools.root_path().join(path) };
+    let text = absolute.to_string_lossy();
+    Ok(if cfg!(windows) {
+        format!("cd /d \"{}\" && ", text.replace('"', ""))
+    } else {
+        format!("cd '{}' && ", text.replace('\'', "'\\''"))
+    })
+}
